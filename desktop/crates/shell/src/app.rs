@@ -564,6 +564,7 @@ impl App {
                     disk_activity: widget == Some(Element::Disk) || disk_bar && self.st.cfg.bar.disk == DiskShows::Activity,
                     gpu: widget == Some(Element::Gpu) || bar && self.st.cfg.bar.order.contains(&Element::Gpu),
                     cpu_heat: widget == Some(Element::Cpu) || bar && self.st.cfg.bar.order.contains(&Element::Cpu),
+                    vram: widget == Some(Element::Memory) || bar && self.st.cfg.bar.order.contains(&Element::Memory),
                     top: match widget {
                         Some(Element::Memory) => Some(os::stats::By::Memory),
                         Some(Element::Cpu) => Some(os::stats::By::Cpu),
@@ -1057,7 +1058,7 @@ impl App {
                 }
                 st.stats = s;
                 if let Some(t) = top {
-                    st.top = t;
+                    (st.top, st.top_vram) = t;
                 }
                 self.dirty |= topic::STATS;
             }
@@ -1805,6 +1806,7 @@ impl App {
             }
             What::Widget(Element::Memory | Element::Cpu | Element::Gpu | Element::Disk | Element::Network) => {
                 self.st.top.clear();
+                self.st.top_vram.clear();
                 self.later(Tick::Stats, 0);
             }
             What::Settings(_) => {

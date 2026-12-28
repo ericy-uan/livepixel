@@ -86,6 +86,22 @@ fn main() {
                 let t = Instant::now();
                 println!("{:#?} in {:?}", s.top(4, livepixel_platform::stats::By::Cpu, &Default::default()), t.elapsed());
             }
+            "vram" => {
+                let mut card = livepixel_platform::gpu::Memory::default();
+                card.sample();
+                for _ in 0..2 {
+                    let t = Instant::now();
+                    println!("{:?} in {:?}", card.sample(), t.elapsed());
+                    let t = Instant::now();
+                    let takers = card.takers();
+                    println!("{} processes in {:?}", takers.len(), t.elapsed());
+                    let (ram, vram) = stats::Sampler::default().top_memory(6, &takers);
+                    for p in ram.iter().chain(&vram) {
+                        println!("  {} RAM {} MB, VRAM {} MB", p.exe.rsplit('\\').next().unwrap_or_default(), p.memory >> 20, p.vram >> 20);
+                    }
+                    wait(1000);
+                }
+            }
             "clip" => println!(
                 "{}",
                 match clipboard::read(0) {

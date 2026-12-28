@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
+thread_local!(static WIDE: std::cell::Cell<f32> = const { std::cell::Cell::new(1920.0) });
+
+/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [width=1707] [wall=picture.jpg] [accent=#rrggbb]`
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -40,7 +42,21 @@ pub fn run(args: &[String]) -> Result<()> {
         gfx.shared.set_locale(livepixel_core::i18n::tag());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
-        if has("livepixel"){crate::host::configure(&mut st.cfg);}
+        if has("livepixel") {
+            crate::host::configure(&mut st.cfg);
+        }
+        if has("plain-memory") {
+            st.stats.vram = None;
+        }
+        if has("ai") {
+            st.cfg.bar.order.push(Element::Ai);
+        }
+        if has("idle") {
+            (st.code, st.track) = (None, None);
+        }
+        if let Some(w) = val("width").and_then(|s| s.parse().ok()) {
+            WIDE.set(w);
+        }
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
@@ -324,7 +340,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             }
             _ => {}
         }
-        let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let mut ctx = Ctx { apps: 10, monitor: 1, w: WIDE.get(), h: 1080.0 };
         let whole = list.is_empty();
         let parts: Vec<(What, Rect)> = if whole {
             layout::elements(&st, sh, &mut ctx, None).into_iter().map(|(i, r)| (What::Element(i), r)).collect()
@@ -462,9 +478,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
 }
 fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
-    let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let mut ctx = Ctx { apps: 10, monitor: 1, w: WIDE.get(), h: 1080.0 };
     let (w, h) = match list.first() {
-        None => (1920.0, 130.0),
+        None => (ctx.w, 130.0),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
             (s.0 + 80.0, s.1 + 80.0)
@@ -624,7 +640,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
     let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };
-    st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4, gpu: Some(0.36), cpu_heat: Some(71.0), gpu_heat: Some(65.0) };
+    st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4, gpu: Some(0.36), cpu_heat: Some(71.0), gpu_heat: Some(65.0), vram: Some((6 * GB + 400 * (GB >> 10), 8 * GB)) };
     os::gpu::find();
     st.gpu = (0..HISTORY).map(|i| 0.2 + 0.25 * (i as f32 * 0.22).sin().abs()).collect();
     st.cpu = (0..HISTORY).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 } + if i % 60 > 40 && i % 60 < 52 { 0.4 } else { 0.0 }).collect();
@@ -633,7 +649,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.traffic = (0..HISTORY).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
         .iter()
-        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20, gpu: p.1 * 1.6 })
+        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20, gpu: p.1 * 1.6, vram: 0 })
+        .collect();
+    st.top_vram = [("explorer", 2300), ("regedit", 1100), ("hh", 640), ("notepad", 210), ("write", 95), ("splwow64", 40)]
+        .iter()
+        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), vram: p.1 << 20, ..Default::default() })
         .collect();
     let utc = os::util::now();
     let note = |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note {

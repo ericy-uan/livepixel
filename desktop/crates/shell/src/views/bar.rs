@@ -109,6 +109,10 @@ fn with_heat(load: String, heat: Option<f32>) -> String {
 fn detail(st: &State, i: Element) -> String {
     let s = &st.stats;
     match i {
+        Element::Memory if s.mem_total > 0 && s.vram.is_some_and(|v| v.1 > 0) => {
+            let part = |name, (used, total): (u64, u64)| format!("{name} {}, {}", percent(used as f32 / total as f32), bytes(used));
+            format!("{}, {}", part("RAM", (s.mem_used, s.mem_total)), part("VRAM", s.vram.unwrap_or((0, 1))))
+        }
         Element::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Element::Cpu => with_heat(percent(s.cpu), s.cpu_heat),
         Element::Gpu => with_heat(s.gpu.map_or(String::new(), percent), s.gpu_heat),
@@ -291,6 +295,32 @@ fn gauge(f: &mut Flow, v: f32, glyph: char, col: Color, track: Color) {
     });
 }
 
+/// How strong the line between two halves of one element is.
+pub const DIVIDER: f32 = 0.16;
+/// A kind of memory: its ring, and how much that is below the percentage, like the temperature of the CPU.
+/// Two of them take hardly more room than one did, or the bar would have to leave something out for them.
+fn store(f: &mut Flow, used: u64, total: u64, like: &str, icon: impl FnOnce(&mut Ui, Rect, Color)) {
+    let c = f.c;
+    let v = if total > 0 { used as f32 / total as f32 } else { 0.0 };
+    f.add(24.0, |ui, r| {
+        ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, v, load_color(&c, v), c.track);
+        icon(ui, r, c.dim);
+    });
+    f.gap(5.0);
+    let (number, much) = (percent(v), short(used));
+    let wide = |s: &str, size, weight| f.sh.measure(s, size, weight, None).0;
+    let w = wide(&number, 12.5, 600).max(wide(&percent(0.88), 12.5, 600)).max(wide(&much, 10.5, 500)).max(wide(like, 10.5, 500)).ceil() + 1.0;
+    f.add(w, |ui, r| {
+        ui.text(&number, rect(r.x, r.cy() - 16.0, r.w, 17.0), 12.5, 600, c.text);
+        ui.text(&much, rect(r.x, r.cy() + 0.5, r.w, 14.0), 10.5, 500, c.dim);
+    });
+}
+/// Gigabytes with a digit after the point only while there are few.
+fn short(n: u64) -> String {
+    let gb = n as f64 / 1073741824.0;
+    let s = if gb < 9.95 { format!("{gb:.1}") } else { format!("{gb:.0}") };
+    format!("{} {}", if livepixel_core::i18n::decimal_comma() { s.replace('.', ",") } else { s }, tr("GB"))
+}
 /// Where something turns amber and where it is red, 0-1.
 pub type Marks = (f32, f32);
 pub const BUSY: Marks = (0.75, 0.90);
@@ -527,6 +557,18 @@ fn element(f: &mut Flow, st: &State, ctx: Ctx, i: Element) {
     match i {
         Element::Memory => {
             let s = &st.stats;
+            if let Some((used, total)) = s.vram {
+                f.x = 9.0;
+                store(f, s.mem_used, s.mem_total, "88 GB", |ui, r, col| ui.p.icon(g::MEMORY, r, 10.0, col));
+                f.gap(6.0);
+                f.add(1.0, |ui, r| ui.p.fill(rect(r.x, 9.0, 1.0, r.h - 18.0), 0.5, c.text.alpha(DIVIDER)));
+                f.gap(7.0);
+                store(f, used, total, "8.8 GB", |ui, r, col| {
+                    ui.p.cool("graphics-card", r, 12.5, col);
+                });
+                f.gap(8.0);
+                return;
+            }
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
             gauge(f, v, g::MEMORY, load_color(&c, v), c.track);
             f.gap(8.0);

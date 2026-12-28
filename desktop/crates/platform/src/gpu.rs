@@ -158,9 +158,26 @@ pub struct Memory {
     card: Option<(String, u64)>,
     buf: Vec<u64>,
     name: String,
+    /// The same for each program, opened when first asked for.
+    each: Option<Query>,
+    each_failed: Option<Instant>,
 }
 
 impl Memory {
+    /// Bytes on that card per process. Empty without counters.
+    pub fn takers(&mut self) -> HashMap<u32, u64> {
+        let mut all = HashMap::new();
+        if self.each.is_none() && self.each_failed.is_none_or(|at| at.elapsed() >= RETRY) {
+            self.each = open(w!(r"\GPU Process Memory(*)\Dedicated Usage"));
+            self.each_failed = self.each.is_none().then(Instant::now);
+        }
+        if let (Some(q), Some((luid, _))) = (&self.each, &self.card) {
+            each(q.query, q.counter, PDH_FMT_LARGE, &mut self.buf, &mut self.name, |name, v| {
+                taker(&mut all, name, luid, unsafe { v.Anonymous.largeValue });
+            });
+        }
+        all
+    }
     /// Bytes in use by all programs, and in total. `None` without counters or memory of its own.
     pub fn sample(&mut self) -> Option<(u64, u64)> {
         if self.query.is_none() || self.card.is_none() {
@@ -250,6 +267,14 @@ fn one(all: &mut HashMap<u32, f64>, instance: &str, value: f64) {
     }
 }
 
+/// `pid_1234_luid_0x00000000_0x0000C5F8_phys_0`: what one process has on one card.
+fn taker(all: &mut HashMap<u32, u64>, instance: &str, luid: &str, bytes: i64) {
+    let Some((pid, card)) = instance.strip_prefix("pid_").and_then(|s| s.split_once('_')) else { return };
+    if let (Ok(pid), true, true) = (pid.parse(), bytes > 0, card.to_ascii_lowercase().starts_with(luid)) {
+        *all.entry(pid).or_default() += bytes as u64;
+    }
+}
+
 /// 0-1, from percentages.
 fn busiest(sums: &HashMap<String, f64>) -> f32 {
     (sums.values().copied().fold(0.0, f64::max) / 100.0).clamp(0.0, 1.0) as f32
@@ -298,6 +323,22 @@ mod tests {
         let mut s = Sampler { each: HashMap::from([(12, 70.0)]), readings: 2, ..Default::default() };
         assert_eq!(s.take_loads(), HashMap::from([(12, 0.35)]));
         assert!(s.take_loads().is_empty());
+    }
+
+    #[test]
+    fn memory_counts_for_its_process_on_the_main_card_only() {
+        let mut all = HashMap::new();
+        let luid = "luid_0x00000000_0x0000c5f8";
+        for (name, bytes) in [
+            ("pid_12_luid_0x00000000_0x0000C5F8_phys_0", 500),
+            ("pid_12_luid_0x00000000_0x0000C5F8_phys_1", 20),
+            ("pid_12_luid_0x00000000_0x0000AAAA_phys_0", 900),
+            ("pid_7_luid_0x00000000_0x0000C5F8_phys_0", 0),
+            ("luid_0x00000000_0x0000C5F8_phys_0", 3),
+        ] {
+            taker(&mut all, name, luid, bytes);
+        }
+        assert_eq!(all, HashMap::from([(12, 520)]));
     }
 
     #[test]

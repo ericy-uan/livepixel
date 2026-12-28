@@ -36,13 +36,16 @@ pub struct Stats {
     /// Degrees Celsius. `None` when nobody asked or there is no sensor.
     pub cpu_heat: Option<f32>,
     pub gpu_heat: Option<f32>,
+    /// Bytes in use on the graphics card and its size. `None` when nobody asked or it has none of its own.
+    pub vram: Option<(u64, u64)>,
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Process {
     pub exe: String,
     pub cpu: f32,
     pub memory: u64,
     pub gpu: f32,
+    pub vram: u64,
 }
 /// What the list of programs goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +53,7 @@ pub enum By {
     Memory,
     Cpu,
     Gpu,
+    Vram,
 }
 
 /// How long disks and the list of programs stay as they are while the rest is read more often.
@@ -114,7 +118,7 @@ impl Sampler {
             self.disks = disks.then(|| (now, disk_activity, list.clone()));
             list
         };
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, gpu: None, cpu_heat: None, gpu_heat: None }
+        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, gpu: None, cpu_heat: None, gpu_heat: None, vram: None }
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.
@@ -138,12 +142,21 @@ impl Sampler {
 
     /// The hungriest programs, processes of one program added together. By the graphics card only those that use it.
     pub fn top(&mut self, n: usize, by: By, gpu: &HashMap<u32, f32>) -> Vec<Process> {
+        hungriest(&self.programs(by, gpu, &HashMap::new()), n, by)
+    }
+    /// The programs with the most memory, and those with the most on the graphics card, from one look at them.
+    pub fn top_memory(&mut self, n: usize, vram: &HashMap<u32, u64>) -> (Vec<Process>, Vec<Process>) {
+        let all = self.programs(By::Memory, &HashMap::new(), vram);
+        (hungriest(&all, n, By::Memory), hungriest(&all, n, By::Vram))
+    }
+
+    fn programs(&mut self, by: By, gpu: &HashMap<u32, f32>, vram: &HashMap<u32, u64>) -> Vec<Process> {
         let now = Instant::now();
         // When the widget was closed (e.g. with no stats element on the bar), old deltas are stale.
         if self.top_at.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(5)) {
             self.clear_top();
         }
-        let mut by_exe: HashMap<String, (f32, u64, f32)> = HashMap::new();
+        let mut by_exe: HashMap<String, Process> = HashMap::new();
         let mut seen = HashMap::with_capacity(self.per_process.len());
         let (_, total) = cpu_times();
         let dt = total.saturating_sub(self.process_total).max(1);
@@ -155,6 +168,7 @@ impl Sampler {
             while more {
                 let pid = e.th32ProcessID;
                 let drawn = gpu.get(&pid).copied();
+                let held = vram.get(&pid).copied();
                 if by == By::Gpu && drawn.is_none() {
                     more = Process32NextW(s, &mut e).is_ok();
                     continue;
@@ -171,17 +185,20 @@ impl Sampler {
                     let cpu = process_cpu(self.per_process.get(&pid).copied(), created, used, dt);
                     seen.insert(pid, (created, used));
                     if !exe.is_empty() {
-                        let entry = by_exe.entry(exe).or_insert((0.0, 0, 0.0));
-                        entry.0 += cpu;
-                        entry.1 += c.PrivateUsage as u64;
-                        entry.2 += drawn.unwrap_or(0.0);
+                        let entry = by_exe.entry(exe).or_default();
+                        entry.cpu += cpu;
+                        entry.memory += c.PrivateUsage as u64;
+                        entry.gpu += drawn.unwrap_or(0.0);
+                        entry.vram += held.unwrap_or(0);
                     }
-                } else if let Some(v) = drawn.filter(|_| pid > 4) {
+                } else if pid > 4 && (drawn.is_some() || held.is_some()) {
                     // Windows' own, such as the one that puts the desktop together, keep their path to themselves.
                     let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
                     let name = String::from_utf16_lossy(&e.szExeFile[..len]);
                     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-                    by_exe.entry(format!(r"{root}\System32\{name}")).or_insert((0.0, 0, 0.0)).2 += v;
+                    let entry = by_exe.entry(format!(r"{root}\System32\{name}")).or_default();
+                    entry.gpu += drawn.unwrap_or(0.0);
+                    entry.vram += held.unwrap_or(0);
                 }
                 more = Process32NextW(s, &mut e).is_ok();
             }
@@ -190,15 +207,19 @@ impl Sampler {
         self.per_process = seen;
         self.process_total = total;
         self.top_at = Some(now);
-        let mut out: Vec<Process> = by_exe.into_iter().map(|(exe, (cpu, memory, gpu))| Process { exe, cpu, memory, gpu: gpu.min(1.0) }).collect();
-        match by {
-            By::Memory => out.sort_by_key(|p| std::cmp::Reverse(p.memory)),
-            By::Cpu => out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory))),
-            By::Gpu => out.sort_by(|a, b| b.gpu.total_cmp(&a.gpu).then(b.memory.cmp(&a.memory))),
-        }
-        out.truncate(n);
-        out
+        by_exe.into_iter().map(|(exe, p)| Process { exe, gpu: p.gpu.min(1.0), ..p }).collect()
     }
+}
+
+fn hungriest(all: &[Process], n: usize, by: By) -> Vec<Process> {
+    let mut out: Vec<&Process> = all.iter().filter(|p| by != By::Vram || p.vram > 0).collect();
+    match by {
+        By::Memory => out.sort_by_key(|p| std::cmp::Reverse(p.memory)),
+        By::Cpu => out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory))),
+        By::Gpu => out.sort_by(|a, b| b.gpu.total_cmp(&a.gpu).then(b.memory.cmp(&a.memory))),
+        By::Vram => out.sort_by_key(|p| std::cmp::Reverse(p.vram)),
+    }
+    out.into_iter().take(n).cloned().collect()
 }
 
 /// `Intel(R) Core(TM) i7-14650HX` and `NVIDIA GeForce RTX 5070 Laptop GPU` as people write them.
@@ -326,6 +347,15 @@ mod tests {
         assert!(s.per_process.is_empty());
         assert_eq!(s.process_total, 0);
         assert!(s.top_at.is_none());
+    }
+    #[test]
+    fn lists_go_by_what_they_are_about() {
+        let one = |exe: &str, memory, vram| Process { exe: exe.into(), memory, vram, ..Default::default() };
+        let all = [one("a", 5, 0), one("b", 3, 9), one("c", 4, 10)];
+        let names = |by| hungriest(&all, 2, by).into_iter().map(|p| p.exe).collect::<String>();
+        assert_eq!((names(By::Memory), names(By::Vram)), ("ac".into(), "cb".into()));
+        // Only programs that have something on the card.
+        assert_eq!(hungriest(&all, 9, By::Vram).len(), 2);
     }
     #[test]
     fn sample_skips_disks_and_clears_drive_history_when_unused() {

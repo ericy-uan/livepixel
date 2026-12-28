@@ -401,6 +401,8 @@ pub struct State {
     pub gpu_heat: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
+    /// Those with the most memory of the graphics card, next to `top` in the panel of the memory.
+    pub top_vram: Vec<os::stats::Process>,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
@@ -494,6 +496,7 @@ impl State {
             gpu_heat: Default::default(),
             traffic: Default::default(),
             top: vec![],
+            top_vram: vec![],
             notes: vec![],
             notes_denied: false,
             toast: None,

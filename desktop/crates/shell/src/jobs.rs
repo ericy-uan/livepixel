@@ -34,7 +34,8 @@ pub enum Msg {
     Notes(os::notify::Event),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    /// The second list is of the memory of the graphics card, and only there with the first by memory.
+    Stats(os::stats::Stats, Option<(Vec<os::stats::Process>, Vec<os::stats::Process>)>),
     Copied(Copied),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
@@ -203,6 +204,7 @@ pub struct StatsAsk {
     pub disk_activity: bool,
     pub gpu: bool,
     pub cpu_heat: bool,
+    pub vram: bool,
     pub top: Option<os::stats::By>,
 }
 
@@ -214,6 +216,7 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
         let mut s = os::stats::Sampler::default();
         let mut gpu: Option<os::gpu::Sampler> = None;
         let (mut cpu_heat, mut gpu_heat) = (None, None);
+        let mut vram: Option<os::gpu::Memory> = None;
         // When the programs were listed, and by what.
         let mut listed: Option<(Instant, os::stats::By)> = None;
         while let Ok(mut ask) = rx.recv() {
@@ -233,12 +236,22 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
             } else {
                 cpu_heat = None;
             }
+            if ask.vram {
+                now.vram = vram.get_or_insert_with(os::gpu::Memory::default).sample();
+            } else {
+                vram = None;
+            }
             let list = match ask.top {
                 Some(m) if listed.is_some_and(|l| l.1 == m && l.0.elapsed() < os::stats::SLOW) => None,
                 Some(m) => {
                     listed = Some((Instant::now(), m));
+                    if m == os::stats::By::Memory {
+                        let takers = vram.as_mut().map(|v| v.takers()).unwrap_or_default();
+                        link.send(Msg::Stats(now, Some(s.top_memory(6, &takers))));
+                        continue;
+                    }
                     let loads = gpu.as_mut().map(|g| g.take_loads()).unwrap_or_default();
-                    Some(s.top(6, m, &loads))
+                    Some((s.top(6, m, &loads), vec![]))
                 }
                 None => {
                     listed = None;

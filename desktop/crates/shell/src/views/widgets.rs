@@ -28,6 +28,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             (cols * 236.0 + 20.0, (n.div_ceil(4) as f32 * 176.0 + 20.0 + keys).min(max))
         }
         What::Widget(i) => match i {
+            Element::Memory if st.stats.vram.is_some() => (620.0, PAD * 2.0 + 30.0 + 92.0 + TOP as f32 * 38.0),
             Element::Memory | Element::Cpu | Element::Gpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + TOP as f32 * 38.0),
             Element::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Element::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
@@ -72,9 +73,21 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Element::Memory => {
             let s = &st.stats;
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
-            title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
-            big(ui, &mut a, v);
-            top(ui, a, By::Memory);
+            let Some((used, total)) = s.vram else {
+                title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
+                big(ui, &mut a, v);
+                return top(ui, a, By::Memory);
+            };
+            // The computer's own on the left, the graphics card's on the right.
+            ui.p.fill(rect(a.cx() - 0.5, a.y, 1.0, a.h), 0.5, c.text.alpha(DIVIDER));
+            let held = used as f32 / total.max(1) as f32;
+            for (mut a, name, used, total, v, by) in [(0, "RAM", s.mem_used, s.mem_total, v, By::Memory), (1, "VRAM", used, total, held, By::Vram)]
+                .map(|(i, name, used, total, v, by)| (a.columns(2, 36.0)[i], name, used, total, v, by))
+            {
+                title(ui, &mut a, name, &format!("{} / {}", bytes(used), bytes(total)));
+                big(ui, &mut a, v);
+                top(ui, a, by);
+            }
         }
         Element::Cpu => {
             title(ui, &mut a, os::stats::processor().unwrap_or(tr("Processor")), "");
@@ -201,7 +214,7 @@ fn share(v: f32) -> String {
 }
 fn top(ui: &mut Ui, mut a: Rect, by: By) {
     let (st, c) = (ui.st, ui.c);
-    for p in st.top.iter().take(TOP) {
+    for p in if by == By::Vram { &st.top_vram } else { &st.top }.iter().take(TOP) {
         let mut r = a.cut_top(38.0);
         ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
         r.cut_left(10.0);
@@ -209,6 +222,7 @@ fn top(ui: &mut Ui, mut a: Rect, by: By) {
             By::Memory => bytes(p.memory),
             By::Cpu => share(p.cpu),
             By::Gpu => share(p.gpu),
+            By::Vram => bytes(p.vram),
         };
         ui.right(&much, r.cut_right(74.0), 12.5, 600, c.text);
         ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
