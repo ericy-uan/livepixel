@@ -1,0 +1,1876 @@
+use crate::{backing::Way, stage::{Bars, Entry, Stage}};
+use livepixel_motion::Motion;
+use windows::Win32::Foundation::RECT;
+use crate::{
+    activity::{self, count, Task},
+    alerts::*,
+    capture,
+    clock::*,
+    draw::*,
+    mixer, monitor,
+    ring::Ring,
+    shell,
+    system::*,
+};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+use windows::Win32::Foundation::{HWND, POINT};
+
+pub const WIDTH: f32 = 456.;
+pub const HEIGHT: f32 = 228.;
+
+/// Pages, in the order of the tabs.
+pub const MUSIC: usize = 0;
+pub const MIXER: usize = 1;
+pub const SHELF: usize = 2;
+pub const TIMER: usize = 3;
+const SYSTEM: usize = 4;
+const CODEX: usize = 5;
+const CLAUDE: usize = 6;
+const TABS: [(&str, &str); 7] = [
+    ("\u{e90b}", "Music"),
+    ("\u{e767}", "Mixer"),
+    ("\u{e8b7}", "File shelf"),
+    ("\u{e917}", "Timer"),
+    ("\u{e9d9}", "System"),
+    (CHIP, "Codex"),
+    // It has a mark of its own.
+    ("", "Claude"),
+];
+const CHIP: &str = "\u{e950}";
+/// From one tab to the next.
+const TAB: f32 = 34.;
+/// What one AI at work takes in the compact view.
+const WORK: f32 = 76.;
+/// The pages that show one task at a time.
+pub fn ai(page: usize) -> bool {
+    page == CODEX || page == CLAUDE
+}
+/// Where every slider of the mixer starts.
+pub const MIX_X: f32 = 52.;
+/// How long they are.
+pub const MIX_W: f32 = 248.;
+/// Apps shown at once, below the master. The shelf shows as many files.
+pub const MIX_ROWS: usize = 3;
+/// Top of the master's row.
+const MIX_TOP: f32 = 44.;
+/// From one row to the next.
+const MIX_STEP: f32 = 33.;
+/// How often CPU and RAM are read while they are on screen.
+const STATS: Duration = Duration::from_millis(200);
+const PLAY: &str = "\u{e768}";
+const PAUSE: &str = "\u{e769}";
+const MUTE: &str = "\u{e74f}";
+const SOUND: &str = "\u{e767}";
+const RESET: &str = "\u{e72c}";
+const PREV: &str = "\u{e892}";
+const NEXT: &str = "\u{e893}";
+
+pub enum Alert {
+    Meter(&'static str, String, u8),
+    Note(Notification),
+    Message(String),
+}
+pub struct Model {
+    /// Of Codex and of Claude, in the order of their tabs.
+    pub tasks: [Vec<Task>; 2],
+    activity: [std::sync::mpsc::Receiver<Vec<Task>>; 2],
+    working: [bool; 2],
+    pub incoming: std::sync::mpsc::Receiver<String>,
+    pub sys: Services,
+    pub track: Track,
+    wave: crate::wave::Wave,
+    levels: [f32; 13],
+    pub cover: Option<Cover>,
+    pub audio: Option<Audio>,
+    pub brightness: Option<u8>,
+    pub battery: Power,
+    pub stats: Usage,
+    monitor: monitor::Monitor,
+    pub more: monitor::Reading,
+    /// The whole system tab was on screen, not only the small view.
+    full: Cell<bool>,
+    pub timer: Timer,
+    pub files: Vec<String>,
+    pub rows: Vec<mixer::Row>,
+    pub ring: Ring,
+    pub event: Option<(Alert, Instant)>,
+    pub listen: Option<ListenerTask>,
+    pub track_time: Instant,
+    pub sampled: Instant,
+    measured: Instant,
+    /// CPU and RAM were on screen since the last poll.
+    seen: Cell<bool>,
+    /// What the time itself changes on screen: the clock, the timer, running tasks and limits that ran out.
+    minute: String,
+    left: u64,
+    aged: (usize, usize),
+    pub revision: u64,
+    pub hidden: bool,
+    pub reload: bool,
+    pub percent: bool,
+    pub request: Option<(String, String)>,
+    clock: crate::shared::Shared,
+    pub prefs: livepixel::Prefs,
+}
+impl Model {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            tasks: [vec![], vec![]],
+            activity: [activity::watch(), activity::watch_claude()],
+            working: [false; 2],
+            incoming: capture::watch(),
+            sys: Services::start(),
+            track: Track::default(),
+            wave: crate::wave::Wave::new(),
+            levels: [0.; 13],
+            cover: None,
+            audio: None,
+            brightness: None,
+            battery: power(),
+            stats: Usage::default(),
+            monitor: monitor::Monitor::new(),
+            more: monitor::Reading::default(),
+            full: Cell::new(false),
+            timer: Timer::default(),
+            files: vec![],
+            rows: vec![],
+            ring: Ring::new(),
+            event: None,
+            listen: None,
+            track_time: now,
+            sampled: now - Duration::from_secs(2),
+            measured: now - STATS,
+            seen: Cell::new(true),
+            minute: String::new(),
+            left: 0,
+            aged: (0, 0),
+            revision: 1,
+            hidden: false,
+            request: None,
+            clock: crate::shared::Shared::default(),
+            prefs: livepixel::Prefs::load(),
+            reload: false,
+            percent: std::fs::read_to_string(Self::prefs()).is_ok_and(|v| v.trim() == "percent"),
+        }
+    }
+    /// Listen for notifications, or stop, as the settings say.
+    pub fn notices(&mut self) {
+        if !self.prefs.previews {
+            self.listen = None;
+            if matches!(self.event, Some((Alert::Note(_), _))) {
+                self.event = None
+            }
+        } else if self.listen.is_none() {
+            self.listen = crate::alerts::start();
+            if self.listen.is_none() {
+                self.message("Notification access unavailable")
+            }
+        }
+    }
+    pub fn alert(&mut self, a: Alert, ms: u64) {
+        self.event = Some((a, Instant::now() + Duration::from_millis(ms)));
+        self.revision += 1
+    }
+    pub fn message(&mut self, s: &str) {
+        self.alert(Alert::Message(s.into()), 3000)
+    }
+    pub fn poll(&mut self, now: Instant, mixing: bool) {
+        let levels = self
+            .wave
+            .get(if self.track.playing && self.prefs.bars && !self.hidden {
+                &self.track.source
+            } else {
+                ""
+            });
+        // While it plays the bars are redrawn anyway. This is for the moment they drop.
+        if !self.track.playing && levels != self.levels {
+            self.revision += 1
+        }
+        self.levels = levels;
+        while let Ok(file) = self.incoming.try_recv() {
+            self.files.retain(|old| *old != file);
+            self.files.insert(0, file);
+            self.revision += 1;
+            if self.prefs.shelf_alerts && !matches!(self.event, Some((Alert::Note(_), _))) {
+                self.message("OpenCapture  ·  Added to shelf")
+            }
+        }
+        for (i, done) in ["Codex  ·  Task updated", "Claude  ·  Task updated"].iter().enumerate() {
+            while let Ok(list) = self.activity[i].try_recv() {
+                self.tasks[i] = if self.prefs.codex { list } else { vec![] };
+                // A long step without news is not the end of it.
+                let running = self.tasks[i].first().is_some_and(|t| t.status == "Running");
+                if std::mem::replace(&mut self.working[i], running) && !running && self.prefs.codex {
+                    self.message(done)
+                }
+                self.revision += 1;
+            }
+        }
+        if self.event.as_ref().is_some_and(|e| now >= e.1) {
+            self.event = None;
+            self.revision += 1
+        }
+        while let Ok(v) = self.sys.updates.try_recv() {
+            match v {
+                Update::Media(t) => {
+                    if t.title != self.track.title || t.artist != self.track.artist {
+                        self.track_time = now
+                    }
+                    Cover::update(&mut self.cover, &t.art);
+                    self.track = t;
+                }
+                Update::Audio(a) => {
+                    if self.audio.is_some() && self.audio != Some(a) {
+                        self.alert(
+                            Alert::Meter(
+                                if a.muted { MUTE } else { SOUND },
+                                if a.muted {
+                                    "Muted".into()
+                                } else {
+                                    format!("{}%", a.volume)
+                                },
+                                if a.muted { 0 } else { a.volume },
+                            ),
+                            1300,
+                        )
+                    }
+                    self.audio = Some(a)
+                }
+                Update::Bright(v) => {
+                    if self.brightness.is_some() {
+                        self.alert(Alert::Meter("\u{e706}", format!("{v}%"), v), 1400)
+                    }
+                    self.brightness = Some(v)
+                }
+            }
+            self.revision += 1
+        }
+        if let Some(n) = self.listen.as_ref().and_then(|l| l.rx.try_recv().ok()) {
+            if let Some(n) = n {
+                self.alert(Alert::Note(n), 5500)
+            } else {
+                self.listen = None;
+                self.message("Notification access unavailable")
+            }
+        }
+        if self.seen.replace(false) && now.duration_since(self.measured) >= STATS {
+            // Whole steps, so that slow ticks still average the same rate.
+            self.measured += STATS;
+            if now.duration_since(self.measured) >= STATS {
+                self.measured = now
+            }
+            if self.stats.sample() {
+                self.revision += 1
+            }
+            if self.full.replace(false) {
+                let more = self.monitor.look(&self.prefs.stats);
+                if more != self.more {
+                    self.more = more;
+                    self.revision += 1
+                }
+            }
+        }
+        if now.duration_since(self.sampled) >= Duration::from_secs(1) {
+            self.sampled = now;
+            if mixing {
+                let rows = mixer::rows().unwrap_or_default();
+                if rows != self.rows {
+                    self.revision += 1
+                }
+                self.rows = rows
+            }
+            let p = power();
+            if let Some(v) = p.battery {
+                if self.battery.plugged != p.plugged
+                    || (p.battery != self.battery.battery
+                        && ((!p.plugged && [5, 10, 20].contains(&v)) || v == 100))
+                {
+                    let state = if v == 100 && p.plugged {
+                        "Fully charged"
+                    } else if p.charging {
+                        "Charging"
+                    } else if p.plugged {
+                        "Plugged in"
+                    } else if v <= 20 {
+                        "Low battery"
+                    } else {
+                        "On battery"
+                    };
+                    self.alert(Alert::Message(format!("{state}  ·  {v}%")), 2400);
+                }
+            }
+            self.battery = p;
+            let unix = activity::epoch();
+            let tasks = || self.tasks.iter().flatten();
+            let limits = tasks().flat_map(|t| t.limits.iter().flatten());
+            let aged = (
+                tasks().filter(|t| t.running()).count(),
+                limits.filter(|l| l.reset <= unix).count(),
+            );
+            if aged.0 > 0 || aged != self.aged {
+                self.aged = aged;
+                self.revision += 1
+            }
+        }
+        if let Some(t) = self.clock.changed() {
+            // The taskbar may notice the end a moment earlier.
+            let over = t.is_none() && self.timer.watch.start.is_some() && self.timer.left(now) <= 1;
+            self.timer.adopt(t.as_ref(), now);
+            if over {
+                self.alert(Alert::Message("Timer finished".into()), 6000)
+            }
+            self.revision += 1
+        }
+        if self.timer.tick(now) {
+            self.clock.publish(None);
+            self.alert(Alert::Message("Timer finished".into()), 6000)
+        }
+        let (minute, left) = (time(), self.timer.left(now));
+        if minute != self.minute || left != self.left {
+            self.minute = minute;
+            self.left = left;
+            self.revision += 1
+        }
+    }
+    fn prefs() -> std::path::PathBuf {
+        std::env::current_exe()
+            .unwrap_or_default()
+            .with_file_name("LivePixel.ram.txt")
+    }
+    /// Tell the taskbar about a timer that was changed here.
+    pub fn share_timer(&mut self, now: Instant) {
+        self.clock.publish(self.timer.shared(now));
+        self.revision += 1
+    }
+    /// Read the shared timer at once instead of at the next look.
+    pub fn timer_changed(&mut self) {
+        self.clock.look_now()
+    }
+    /// What the wheel does on the timer page: one minute a notch, also while it runs.
+    pub fn wind(&mut self, notches: i64, now: Instant) {
+        if self.timer.wind(notches, now) {
+            self.share_timer(now)
+        }
+    }
+    /// A running or paused timer has a place in the compact view.
+    fn countdown(&self) -> bool {
+        self.timer.active()
+    }
+    pub fn toggle_ram(&mut self) {
+        self.percent = !self.percent;
+        if std::fs::write(Self::prefs(), if self.percent { "percent" } else { "gb" }).is_err() {
+            self.message("RAM setting changed for this session")
+        }
+    }
+    /// One entry of the system tab.
+    fn stat(&self, key: &str) -> Stat {
+        let r = &self.more;
+        let part = |v: f32| (format!("{:.0}%", v * 100.), Some(v));
+        let none = || ("–".to_string(), Some(0.));
+        let bytes = |(used, total): (u64, u64)| {
+            let v = used as f32 / total.max(1) as f32;
+            let gb = used as f64 / 1_073_741_824.;
+            (if self.percent { part(v).0 } else if gb < 99.5 { format!("{gb:.1} GB") } else { format!("{gb:.0} GB") }, Some(v))
+        };
+        let (mut second, mut heat, mut color) = (None, None, INK);
+        let (name, (value, level)) = match key {
+            "cpu" => {
+                heat = r.cpu_heat;
+                color = signal(self.stats.cpu as f32, 75., 90., INK);
+                ("CPU", part(self.stats.cpu as f32 / 100.))
+            }
+            "gpu" => {
+                heat = r.gpu_heat;
+                color = signal(r.gpu.unwrap_or(0.) * 100., 75., 90., INK);
+                ("GPU", r.gpu.map_or_else(none, part))
+            }
+            "vram" => ("VRAM", r.vram.map_or_else(none, bytes)),
+            "ram" => ("RAM", (self.stats.memory(self.percent), Some(self.stats.ram as f32 / 100.))),
+            "network" => {
+                second = Some(format!("↑ {}", monitor::speed(r.up)));
+                ("Network", (format!("↓ {}", monitor::speed(r.down)), None))
+            }
+            "disk" => (
+                "Storage",
+                r.disk.map_or_else(none, |(used, total)| {
+                    let left = total.saturating_sub(used) as f64 / 1_073_741_824.;
+                    if left < 50.5 {
+                        color = signal(100., 1., 2., INK)
+                    }
+                    (format!("{left:.0} GB left"), Some(used as f32 / total.max(1) as f32))
+                }),
+            ),
+            "activity" => ("Disk use", r.busy.map_or_else(none, part)),
+            "battery" => ("Battery", self.battery.battery.map_or_else(none, |v| part(v as f32 / 100.))),
+            _ => ("Uptime", (monitor::uptime(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }), None)),
+        };
+        Stat { name, value, level, second, heat, color }
+    }
+    /// The tasks of one page.
+    fn page(&self, page: usize) -> &[Task] {
+        page.checked_sub(CODEX).and_then(|i| self.tasks.get(i)).map_or(&[], |t| t)
+    }
+    /// Which AI is working right now, and on what.
+    fn at_work(&self) -> impl Iterator<Item = (usize, &Task)> {
+        self.tasks.iter().enumerate().filter_map(|(i, list)| Some((CODEX + i, list.iter().find(|t| t.running())?)))
+    }
+    pub fn compact_size(&self) -> (f32, f32) {
+        match self.event {
+            Some((Alert::Note(_), _)) => (360., 82.),
+            Some((Alert::Meter(..), _)) => (224., 40.),
+            Some((Alert::Message(_), _)) => (306., 42.),
+            None => {
+                let base = if self.track.title.is_empty() {
+                    226.
+                } else {
+                    150.
+                };
+                let activity = WORK * self.at_work().count() as f32;
+                let timer = if self.countdown() { 70. } else { 0. };
+                (base + activity + timer, 36.)
+            }
+        }
+    }
+}
+
+struct Stat {
+    name: &'static str,
+    value: String,
+    /// 0-1, for the bar.
+    level: Option<f32>,
+    /// A line in place of the bar.
+    second: Option<String>,
+    /// Degrees Celsius.
+    heat: Option<f32>,
+    color: u32,
+}
+/// Columns and rows of the system tab.
+fn grid(n: usize) -> (usize, usize) {
+    let cols = match n {
+        1 => 1,
+        2..=6 => 2,
+        _ => 3,
+    };
+    (cols, n.div_ceil(cols))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Hit {
+    #[default]
+    None,
+    Tab(usize),
+    Slot(usize),
+    Back,
+    Forward,
+    Toggle,
+    Seek,
+    Volume,
+    Mute,
+    Set(u64),
+    Less,
+    More,
+    Start,
+    Reset,
+    Row(usize),
+    Silence(usize),
+    File(usize),
+    Up,
+    Down,
+    Output,
+    Notice,
+}
+impl Hit {
+    pub fn slider(self) -> bool {
+        matches!(self, Self::Volume | Self::Seek | Self::Row(_))
+    }
+}
+pub struct View {
+    pub hwnd: HWND,
+    shape: crate::glass::Shape,
+    pub screen: shell::Screen,
+    pub page: usize,
+    pub offset: usize,
+    pub hover: Hit,
+    pub w: f32,
+    pub h: f32,
+    pub opened: bool,
+    pub shown: bool,
+    pub press: Option<(Hit, POINT)>,
+    velocity: (f32, f32),
+    last: Instant,
+    inside: Instant,
+    last_draw: Instant,
+    stamp: u64,
+    /// The state of the glass it was painted with.
+    look: u64,
+    pub pinned: bool,
+    back: crate::backing::Backing,
+    stage: Option<Stage>,
+    /// Open or not, the page, and the size the glass is going to.
+    goal: Option<(bool, usize, (f32, f32))>,
+    /// How much glow the ink needs on what is behind, and when that was looked at.
+    glow: f32,
+    looked: Option<Instant>,
+}
+fn spring(value: &mut f32, velocity: &mut f32, target: f32, dt: f32) {
+    let step = dt / 4.;
+    for _ in 0..4 {
+        *velocity += ((target - *value) * 765. - *velocity * 43.) * step;
+        *value += *velocity * step;
+    }
+    if (*value - target).abs() < 0.18 && velocity.abs() < 5. {
+        *value = target;
+        *velocity = 0.
+    }
+}
+impl View {
+    pub fn new(hwnd: HWND, screen: shell::Screen) -> Self {
+        let now = Instant::now();
+        Self {
+            hwnd,
+            shape: crate::glass::Shape::default(),
+            screen,
+            page: 0,
+            offset: 0,
+            hover: Hit::None,
+            w: 150.,
+            h: 36.,
+            opened: false,
+            shown: false,
+            press: None,
+            velocity: (0., 0.),
+            last: now,
+            inside: now,
+            last_draw: now,
+            stamp: 0,
+            look: 0,
+            pinned: false,
+            back: Default::default(),
+            stage: None,
+            goal: None,
+            glow: 0.,
+            looked: None,
+        }
+    }
+    pub fn pos(&self) -> POINT {
+        POINT {
+            x: self.screen.center - (self.w * self.screen.scale * 0.5).round() as i32,
+            y: self.screen.top,
+        }
+    }
+    pub fn local(&self, p: POINT) -> (f32, f32) {
+        let o = self.pos();
+        (
+            (p.x - o.x) as f32 / self.screen.scale,
+            (p.y - o.y) as f32 / self.screen.scale,
+        )
+    }
+    pub fn expanded(&self) -> bool {
+        self.w > 445. && self.h > 218.
+    }
+    pub fn hit(&self, p: POINT, m: &Model) -> Hit {
+        let (x, y) = self.local(p);
+        if !self.expanded() {
+            return if matches!(m.event, Some((Alert::Note(_), _))) {
+                Hit::Notice
+            } else {
+                Hit::None
+            };
+        }
+        hit(x, y, self.page, self.offset, m)
+    }
+    pub fn update(&mut self, now: Instant, p: POINT, m: &Model, paint: &Painter) -> bool {
+        let (x, y) = self.local(p);
+        let inside = crate::glass::contains(x, y, self.w, self.h)
+            || (m.prefs.top == 0 && y >= 0. && y <= 1. && x >= 0. && x <= self.w);
+        let note = matches!(m.event, Some((Alert::Note(_), _)));
+        if note && self.press.is_none() {
+            self.opened = false;
+            self.inside = now;
+        } else if inside || self.press.is_some() || self.pinned {
+            self.inside = now;
+            if !self.opened && !note {
+                self.opened = true;
+                self.page = MUSIC;
+                self.offset = 0;
+            }
+        } else if now.duration_since(self.inside)
+            >= Duration::from_millis(m.prefs.close_delay as u64)
+        {
+            self.opened = false
+        }
+        if ai(self.page) {
+            self.offset = self.offset.min(m.page(self.page).len().saturating_sub(1))
+        }
+        if self.page == MIXER {
+            self.offset = self.offset.min(m.rows.len().saturating_sub(MIX_ROWS))
+        }
+        if self.page == SHELF {
+            self.offset = self.offset.min(m.files.len().saturating_sub(1))
+        }
+        let silent = m.track.title.is_empty();
+        let stats = if self.opened {
+            self.page == SYSTEM || (self.page == MUSIC && silent)
+        } else {
+            silent && m.event.is_none()
+        };
+        if stats {
+            m.seen.set(true);
+            if self.opened {
+                m.full.set(true)
+            }
+        }
+        let target = if self.opened {
+            (WIDTH, HEIGHT)
+        } else {
+            m.compact_size()
+        };
+        let dt = now.duration_since(self.last).as_secs_f32().min(0.04);
+        self.last = now;
+        if crate::glass::live() {
+            // The mouse goes by where the glass is heading. How it gets there is the compositor's business.
+            (self.w, self.h) = target;
+            self.velocity = (0., 0.);
+            let hover = if inside { self.hit(p, m) } else { Hit::None };
+            let active = if self.opened { self.page == MUSIC && m.track.playing } else { !silent && m.event.is_none() };
+            return self.glide(now, m, paint, hover, active);
+        }
+        (self.stage, self.goal) = (None, None);
+        let moving = (self.w, self.h) != target;
+        if moving && !m.prefs.motion {
+            (self.w, self.h) = target;
+            self.velocity = (0., 0.);
+        } else if moving {
+            spring(&mut self.w, &mut self.velocity.0, target.0, dt);
+            spring(&mut self.h, &mut self.velocity.1, target.1, dt)
+        }
+        let hover = if inside { self.hit(p, m) } else { Hit::None };
+        let active = if self.opened {
+            self.page == MUSIC && m.track.playing
+        } else {
+            !silent && m.event.is_none()
+        };
+        let look = crate::glass::revision();
+        let redraw = self.hover != hover
+            || self.stamp != m.revision
+            || self.look != look
+            || !self.shown
+            || moving
+            || (active && now.duration_since(self.last_draw).as_millis() >= 48);
+        self.hover = hover;
+        if redraw {
+            if let Some(c) = paint.surface(self.w, self.h, self.screen.scale) {
+                c.pill(self.w, self.h);
+                if self.expanded() {
+                    c.shift((self.w - WIDTH) / 2., (self.h - HEIGHT) / 2.);
+                    self.panel(&c, m, now)
+                } else {
+                    let (cw, ch) = m.compact_size();
+                    if self.w >= cw - 3. && self.h >= ch - 3. {
+                        c.shift((self.w - cw) / 2., (self.h - ch) / 2.);
+                        compact(&c, m, now)
+                    }
+                }
+                if c.present(self.hwnd, self.pos()) {
+                    self.back.place(
+                        self.hwnd,
+                        self.pos(),
+                        (self.w, self.h),
+                        (self.h / 2.).min(crate::glass::RADIUS),
+                        self.screen.scale,
+                    );
+                    self.shape
+                        .sync(self.hwnd, self.w, self.h, self.screen.scale);
+                    self.last_draw = now;
+                    self.stamp = m.revision;
+                    self.look = look;
+                }
+            }
+        }
+        moving
+    }
+    /// Look at what is behind now and then, and just before opening. True when the glow has to change.
+    fn look_behind(&mut self, now: Instant, fresh: bool) -> bool {
+        let was_open = self.goal.is_some_and(|g| g.0);
+        let opening = self.opened && !was_open && fresh;
+        let due = self.looked.is_none_or(|t| now.duration_since(t) > Duration::from_millis(1200));
+        // Open it covers what it would have to look at, and on the way back it is still too large.
+        if !(opening || (!self.opened && !fresh && due)) {
+            return false;
+        }
+        let k = self.screen.scale;
+        let block = |(w, h): (f32, f32)| {
+            let half = (w * k / 2.) as i32;
+            RECT { left: self.screen.center - half, top: self.screen.top, right: self.screen.center + half, bottom: self.screen.top + (h * k) as i32 }
+        };
+        let light = if opening {
+            crate::behind::around(block(self.goal.map_or((226., 36.), |g| g.2)), Some(block((self.w, self.h))))
+        } else {
+            crate::behind::around(block((self.w, self.h)), None)
+        };
+        self.looked = Some(now);
+        let want = light.map_or(0., |l| crate::behind::need(l, crate::glass::dark()));
+        let change = (want - self.glow).abs() > 0.08 || (want == 0.) != (self.glow == 0.);
+        if change {
+            self.glow = want
+        }
+        change
+    }
+    /// On live glass: set the movement off once, and paint only when something on the page changes. True while it moves.
+    fn glide(&mut self, now: Instant, m: &Model, paint: &Painter, hover: Hit, active: bool) -> bool {
+        let look = crate::glass::revision();
+        let goal = (self.opened, if self.opened { self.page } else { 0 }, (self.w, self.h));
+        let anew = self.look != look || !self.shown || self.stage.is_none();
+        let fresh = anew || self.goal != Some(goal);
+        let lit = self.look_behind(now, fresh);
+        let redraw = fresh || lit || self.hover != hover || self.stamp != m.revision || (active && now.duration_since(self.last_draw).as_millis() >= 48);
+        self.hover = hover;
+        let scale = self.screen.scale;
+        if redraw {
+            let motion = Motion { reduced: !m.prefs.motion, ..Default::default() };
+            let was = self.goal;
+            let resized = anew || was.is_none_or(|g| g.2 != goal.2);
+            if resized {
+                let Some(c) = paint.surface(self.w, self.h, scale) else { return false };
+                c.touch();
+                if !c.present(self.hwnd, self.pos()) {
+                    return false;
+                }
+                self.shape.sync(self.hwnd, self.w, self.h, scale);
+                let way = Way {
+                    anchor: (0.5, 0.),
+                    from: None,
+                    spring: if self.opened { motion.panel() } else { motion.retreat() },
+                };
+                if !self.back.glide(self.hwnd, self.pos(), (self.w, self.h), (self.h / 2.).min(crate::glass::RADIUS), scale, way) {
+                    self.stage = None;
+                    return false;
+                }
+            }
+            if self.stage.as_ref().is_none_or(|s| s.stale(&self.back)) {
+                self.stage = Stage::new(&self.back)
+            }
+            let Some(c) = paint.surface(self.w, self.h, scale) else { return false };
+            // The bars move on a layer of their own, so what they need is laid down here.
+            if m.prefs.bars && !m.track.title.is_empty() {
+                if self.opened && self.page == MUSIC {
+                    c.bed(330., 63., 61., 30., 0.22)
+                } else if !self.opened && m.event.is_none() {
+                    c.bed(122., 11., 20., 14., 0.22)
+                }
+            }
+            if self.opened {
+                self.panel(&c, m, now)
+            } else {
+                compact(&c, m, now)
+            }
+            let ink = c.lit(self.glow);
+            drop(c);
+            let light = resized.then(|| paint.surface(self.w, self.h, scale)).flatten().map(|c| {
+                c.pill(self.w, self.h);
+                c.pixels()
+            });
+            if let Some(s) = &mut self.stage {
+                let done = if fresh {
+                    let entry = Entry {
+                        motion,
+                        // Opening uncovers the page as the glass grows; closing lets the glass get small first.
+                        after: Duration::from_millis(match was {
+                            Some((true, ..)) if !self.opened => 90,
+                            Some((false, ..)) if self.opened => 45,
+                            _ => 0,
+                        }),
+                        slide: match was {
+                            Some((true, from, _)) if self.opened && from != self.page => 18. * scale * if self.page > from { 1. } else { -1. },
+                            _ => 0.,
+                        },
+                    };
+                    s.turn(&self.back, &ink, light.as_ref(), &entry)
+                } else {
+                    s.paint(&ink)
+                };
+                if done.is_err() {
+                    // The graphics device went away: all of it is made again.
+                    if let Some(g) = crate::backing::gfx() {
+                        g.recover();
+                    }
+                    self.stage = None
+                }
+            }
+            self.goal = Some(goal);
+            self.last_draw = now;
+            self.stamp = m.revision;
+            self.look = look;
+        }
+        if let Some(s) = &mut self.stage {
+            let music = m.prefs.bars && !m.track.title.is_empty();
+            let bars = |x: f32, middle: f32, tall: f32, step: f32, wide: f32, n, color| Bars { x: x * scale, middle: middle * scale, tall: tall * scale, step: step * scale, wide: wide * scale, n, color };
+            let want = match (self.opened, self.page, music) {
+                (true, MUSIC, true) => Some(bars(330., 78., 50., 4.7, 2.8, 13, INK)),
+                (false, _, true) if m.event.is_none() => Some(bars(122., 18., 21., 4., 2.5, 5, ACCENT)),
+                _ => None,
+            };
+            let _ = s.wave(want);
+            // A little longer than until the next levels: they never arrive and stop, they run into one another.
+            let time = Duration::from_millis(95);
+            if self.opened {
+                s.levels(&m.levels, time)
+            } else {
+                s.levels(&crate::wave::few(&m.levels), time)
+            }
+        }
+        let moving = self.back.follow(now, scale);
+        let fading = self.stage.as_mut().is_some_and(|s| s.tidy(now));
+        moving || fading
+    }
+    /// Above other topmost windows, with the glass right behind.
+    pub fn raise(&self) {
+        shell::top(self.hwnd);
+        self.back.under(self.hwnd)
+    }
+    pub fn hide(&mut self) {
+        self.back.hide()
+    }
+    fn panel(&self, c: &Canvas, m: &Model, now: Instant) {
+        // Continuous U-shaped surround. Space the actions along the two arcs and three straight segments.
+        c.inset();
+        let n = m.ring.slots.len();
+        for i in 0..n {
+            let (x, y, _, _) = band((i as f32 + 0.5) / n as f32);
+            let on = self.hover == Hit::Slot(i);
+            let (_, icon) = m.ring.info(i);
+            if on {
+                let (outer, inner) = section(i, n);
+                c.segment(&outer, &inner, if n > 14 { 6. } else { 9. });
+            }
+            c.icon(
+                icon,
+                x,
+                y,
+                if n > 16 { 17. } else { 19. },
+                if on { ACCENT } else { INK },
+            );
+            if i > 0 {
+                let (x, y, a, b) = band(i as f32 / n as f32);
+                c.line(
+                    x - a * 10.,
+                    y - b * 10.,
+                    x + a * 10.,
+                    y + b * 10.,
+                    0x302b4058,
+                    1.15,
+                );
+                c.line(
+                    x - a * 10. + b,
+                    y - b * 10. - a,
+                    x + a * 10. + b,
+                    y + b * 10. - a,
+                    0xc9ffffff,
+                    1.,
+                );
+            }
+        }
+        c.shift(48., 0.);
+        for (i, (icon, _)) in TABS.iter().enumerate() {
+            let x = 26. + TAB * i as f32;
+            if self.page == i || self.hover == Hit::Tab(i) {
+                c.lens(x - 17., 7., 34., 30., 13.);
+            }
+            mark(c, i, icon, x, 22., 16., if self.page == i { ACCENT } else { INK });
+        }
+        let label;
+        let title: &str = match self.hover {
+            Hit::Tab(i) => TABS[i].1,
+            Hit::Slot(i) => {
+                label = m.ring.info(i).0;
+                &label
+            }
+            Hit::Output => "Output settings",
+            _ => TABS[self.page].1,
+        };
+        c.text(
+            title,
+            249.,
+            22.,
+            98.,
+            12.,
+            BOLD,
+            if matches!(self.hover, Hit::Slot(_)) {
+                ACCENT
+            } else {
+                DIM
+            },
+            true,
+        );
+
+        match self.page {
+            MUSIC => self.music(c, m, now),
+            MIXER => self.mixer(c, m),
+            SHELF => self.shelf(c, m),
+            TIMER => self.timing(c, m, now),
+            CODEX | CLAUDE => self.agent(c, m.page(self.page)),
+            _ => self.stats(c, m),
+        }
+    }
+    fn button(&self, c: &Canvas, hit: Hit, cx: f32, cy: f32, s: &str, major: bool) {
+        let size = if major { 36. } else { 30. };
+        let hot = self.hover == hit;
+        if major || hot {
+            c.lens(cx - size / 2., cy - size / 2., size, size, size / 2.);
+        }
+        c.icon(
+            s,
+            cx,
+            cy,
+            if major { 17. } else { 15. },
+            if hot { ACCENT } else { INK },
+        );
+    }
+    /// One task of Codex or Claude.
+    fn agent(&self, c: &Canvas, tasks: &[Task]) {
+        let Some(t) = tasks.get(self.offset) else {
+            c.text(
+                &format!("No {} activity", TABS[self.page].1),
+                10.,
+                106.,
+                340.,
+                15.,
+                BOLD,
+                DIM,
+                true,
+            );
+            return;
+        };
+        c.text(&t.name, 15., 64., 264., 14., BOLD, INK, false);
+        c.text(
+            &format!("{}/{}", self.offset + 1, tasks.len()),
+            277.,
+            64.,
+            44.,
+            11.,
+            REG,
+            DIM,
+            true,
+        );
+        let age = (if t.running() {
+            activity::epoch()
+        } else {
+            t.finished
+        })
+        .saturating_sub(t.started);
+        let mut line = format!(
+            "{}   ·   {}",
+            t.state(),
+            if t.turn_tokens > 0 {
+                format!("{} this turn", count(t.turn_tokens))
+            } else if t.tokens > 0 {
+                format!("{} tokens", count(t.tokens))
+            } else {
+                "No usage".into()
+            }
+        );
+        if age > 0 && t.started > 0 {
+            line.push_str(&format!("   ·   {}", format_time(age)))
+        }
+        c.text(
+            &line,
+            15.,
+            86.,
+            303.,
+            12.,
+            BOLD,
+            if t.running() { MINT } else { DIM },
+            false,
+        );
+        if t.context > 0 {
+            c.text(
+                &format!(
+                    "Thread {}    ·    Context {:.0}%",
+                    count(t.tokens),
+                    100. * t.used as f64 / t.context as f64
+                ),
+                15.,
+                108.,
+                187.,
+                11.,
+                REG,
+                DIM,
+                false,
+            );
+            c.bar(
+                205.,
+                108.,
+                97.,
+                t.used as f32 / t.context as f32,
+                ACCENT,
+                false,
+            );
+        } else if t.used > 0 {
+            // Claude does not say how much would fit.
+            c.text(&format!("Session {}    ·    Context {}", count(t.tokens), count(t.used)), 15., 108., 303., 11., REG, DIM, false);
+        }
+        for (i, l) in t.limits.iter().enumerate() {
+            let y = 130. + 22. * i as f32;
+            if let Some(l) = l {
+                c.text(
+                    &l.label(),
+                    15.,
+                    y,
+                    139.,
+                    11.5,
+                    BOLD,
+                    if l.used >= 85. { signal(100., 1., 2., INK) } else { ACCENT },
+                    false,
+                );
+                c.text(&l.reset_time(), 161., y, 151., 11.5, REG, INK, false);
+            } else {
+                c.text(
+                    if i == 0 {
+                        "Short-term limit unavailable"
+                    } else {
+                        "Weekly limit unavailable"
+                    },
+                    15.,
+                    y,
+                    293.,
+                    11.,
+                    REG,
+                    DIM,
+                    false,
+                )
+            }
+        }
+        if self.offset > 0 {
+            self.button(c, Hit::Up, 333., 64., "\u{e70e}", false)
+        }
+        if self.offset + 1 < tasks.len() {
+            self.button(c, Hit::Down, 333., 151., "\u{e70d}", false)
+        }
+    }
+    fn music(&self, c: &Canvas, m: &Model, now: Instant) {
+        let t = &m.track;
+        let a = m.audio.unwrap_or_default();
+        if t.title.is_empty() {
+            self.stats(c, m);
+            return;
+        }
+        c.art(&m.cover, 17., 49., 59.);
+        let phase = now.duration_since(m.track_time).as_secs_f32();
+        c.marquee(
+            &t.title,
+            84.,
+            78.,
+            if m.prefs.bars { 189. } else { 253. },
+            phase,
+            16.,
+        );
+        for i in 0..if m.prefs.bars && !crate::glass::live() { 13 } else { 0 } {
+            let p = i as f32;
+            let height = 3. + 47. * m.levels[i];
+            c.rect(282. + p * 4.7, 78. - height / 2., 2.8, height, 1.4, INK);
+        }
+        c.bar(
+            61.,
+            122.,
+            238.,
+            if t.duration > 0. {
+                (t.position / t.duration) as f32
+            } else {
+                0.
+            },
+            ACCENT,
+            t.seek && self.hover == Hit::Seek,
+        );
+        c.text(
+            &format_time(t.position as u64),
+            8.,
+            122.,
+            51.,
+            11.,
+            REG,
+            DIM,
+            true,
+        );
+        c.text(
+            &format_time(t.duration as u64),
+            301.,
+            122.,
+            51.,
+            11.,
+            REG,
+            DIM,
+            true,
+        );
+        self.button(c, Hit::Back, 34., 151., PREV, false);
+        self.button(
+            c,
+            Hit::Toggle,
+            81.,
+            151.,
+            if t.playing { PAUSE } else { PLAY },
+            true,
+        );
+        self.button(c, Hit::Forward, 128., 151., NEXT, false);
+        self.button(
+            c,
+            Hit::Mute,
+            182.,
+            151.,
+            if a.muted { MUTE } else { SOUND },
+            false,
+        );
+        c.bar(
+            207.,
+            151.,
+            123.,
+            if a.muted { 0. } else { a.volume as f32 / 100. },
+            INK,
+            true,
+        );
+    }
+    fn stats(&self, c: &Canvas, m: &Model) {
+        let list = &m.prefs.stats;
+        if list.is_empty() {
+            c.text("Choose what to show in Settings", 10., 107., 340., 13., REG, DIM, true);
+            return;
+        }
+        let (cols, rows) = grid(list.len());
+        let wide = (328. - 22. * (cols - 1) as f32) / cols as f32;
+        let step = 43f32.min(134. / rows as f32);
+        let top = 110. - step * rows as f32 / 2.;
+        for (i, key) in list.iter().enumerate() {
+            let x = 16. + (wide + 22.) * (i % cols) as f32;
+            let y = top + step * (i / cols) as f32;
+            let s = m.stat(key);
+            c.text(s.name, x - 2., y + 11., wide * 0.6, 12., BOLD, DIM, false);
+            match &s.second {
+                // Three columns leave no room for a name and a speed side by side.
+                Some(second) if cols == 3 => {
+                    let short = |t: &str| t.replace(" ", "").replace("b/s", "");
+                    let both = format!("{}  {}", short(&s.value), short(second));
+                    c.right(&both, x + wide, y + 27., wide, 12., BOLD, INK)
+                }
+                Some(second) => {
+                    c.right(&s.value, x + wide, y + 11., wide * 0.75, 12.5, BOLD, INK);
+                    c.right(second, x + wide, y + 27., wide, 12.5, BOLD, INK)
+                }
+                None => c.right(if cols == 3 { s.value.trim_end_matches(" left") } else { &s.value }, x + wide, y + 11., wide * 0.75, 12.5, BOLD, s.color),
+            }
+            if let Some(t) = s.heat {
+                let words = if cols == 3 { format!("{t:.0}°") } else { format!("{t:.0} °C") };
+                c.right(&words, x + wide - 42., y + 11., 44., 12., BOLD, signal(t, 60., 80., DIM));
+            }
+            if let Some(v) = s.level {
+                c.bar(x, y + 27., wide, v.clamp(0., 1.), if s.color != INK { s.color } else if i % 2 == 0 { ACCENT } else { MINT }, false)
+            }
+        }
+    }
+    fn timing(&self, c: &Canvas, m: &Model, now: Instant) {
+        let running = m.timer.watch.start.is_some();
+        c.text(
+            &format_time(m.timer.left(now)),
+            12.,
+            82.,
+            220.,
+            38.,
+            BOLD,
+            if m.timer.finished { MINT } else { INK },
+            true,
+        );
+        if m.timer.active() {
+            c.bar(
+                24.,
+                132.,
+                197.,
+                m.timer.left(now) as f32 / m.timer.seconds.max(1) as f32,
+                ACCENT,
+                false,
+            )
+        } else {
+            for (i, s) in ["−", "5 min", "15 min", "25 min", "+"].iter().enumerate() {
+                let x = 17. + i as f32 * 46.;
+                let k = match i {
+                    0 => Hit::Less,
+                    4 => Hit::More,
+                    _ => Hit::Set([0, 5, 15, 25][i]),
+                };
+                if self.hover == k {
+                    c.lens(x, 122., 43., 28., 11.);
+                } else {
+                    c.rect(x, 122., 43., 28., 11., 0x48ffffff)
+                }
+                c.text(s, x, 136., 43., 11.5, BOLD, INK, true);
+            }
+        }
+        self.button(
+            c,
+            Hit::Start,
+            274.,
+            107.,
+            if running { PAUSE } else { PLAY },
+            true,
+        );
+        self.button(c, Hit::Reset, 323., 107., RESET, false);
+    }
+    fn pages(&self, c: &Canvas, n: usize) {
+        if self.offset > 0 {
+            self.button(c, Hit::Up, 333., 64., "\u{e70e}", false)
+        }
+        if self.offset + MIX_ROWS < n {
+            self.button(c, Hit::Down, 333., 151., "\u{e70d}", false)
+        }
+    }
+    fn shelf(&self, c: &Canvas, m: &Model) {
+        if m.files.is_empty() {
+            c.icon("\u{e8b7}", 180., 96., 26., ACCENT);
+            c.text(
+                "Drop files here",
+                10.,
+                131.,
+                340.,
+                15.,
+                BOLD,
+                INK,
+                true,
+            );
+            return;
+        }
+        for (i, file) in m.files.iter().enumerate().skip(self.offset).take(MIX_ROWS) {
+            let cy = 64. + (i - self.offset) as f32 * 42.;
+            if self.hover == Hit::File(i) {
+                c.rect(12., cy - 18., 298., 36., 11., FAINT)
+            }
+            let name = std::path::Path::new(file)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or(file);
+            c.icon("\u{e8a5}", 31., cy, 17., ACCENT);
+            c.text(name, 49., cy, 255., 13., BOLD, INK, false);
+        }
+        self.pages(c, m.files.len())
+    }
+    fn mixer(&self, c: &Canvas, m: &Model) {
+        let master = m.audio.unwrap_or_default();
+        self.channel(c, 0, "Master", master, &None, Hit::Mute);
+        let shown = m.rows.iter().enumerate().skip(self.offset).take(MIX_ROWS);
+        for (n, (i, row)) in shown.enumerate() {
+            let a = Audio {
+                volume: row.level,
+                muted: row.muted,
+            };
+            self.channel(c, n + 1, &row.name, a, row.icon, Hit::Silence(i));
+        }
+        if m.rows.is_empty() {
+            c.text("Nothing is playing", 10., 126., 340., 13., REG, DIM, true)
+        }
+        self.button(c, Hit::Output, 333., 107., "\u{e713}", false);
+        self.pages(c, m.rows.len());
+    }
+    /// One row of the mixer. Its picture is the mute button.
+    fn channel(&self, c: &Canvas, n: usize, name: &str, a: Audio, icon: &Option<Cover>, mute: Hit) {
+        let y = mix_top(n);
+        if a.muted || self.hover == mute || icon.is_none() {
+            let glyph = if a.muted { MUTE } else { SOUND };
+            self.button(c, mute, 30., y + 16., glyph, false);
+        } else {
+            c.art(icon, 18., y + 4., 24.);
+        }
+        c.text(name, MIX_X - 2., y + 9., 208., 12., BOLD, INK, false);
+        // Text is not measured here, but digits are all equally wide.
+        let (value, wide) = if a.muted {
+            ("Muted".into(), 32.)
+        } else {
+            let s = format!("{}%", a.volume);
+            let wide = 9. + 6. * (s.len() - 1) as f32;
+            (s, wide)
+        };
+        c.text(&value, MIX_X + MIX_W - wide - 8., y + 9., wide + 16., 11., REG, DIM, true);
+        let level = if a.muted { 0. } else { a.volume as f32 / 100. };
+        c.bar(MIX_X, y + 24., MIX_W, level, ACCENT, true);
+    }
+}
+/// Top of a row of the mixer: 0 is the master, the apps follow.
+fn mix_top(n: usize) -> f32 {
+    MIX_TOP + MIX_STEP * n as f32
+}
+/// The row at this height.
+fn mix_row(y: f32) -> Option<usize> {
+    let n = ((y - MIX_TOP) / MIX_STEP).floor();
+    (0. ..=MIX_ROWS as f32).contains(&n).then_some(n as usize)
+}
+/// The picture of a page.
+fn mark(c: &Canvas, page: usize, icon: &str, x: f32, y: f32, px: f32, color: u32) {
+    if page == CLAUDE {
+        c.spark(x, y, px, color)
+    } else {
+        c.icon(icon, x, y, px, color)
+    }
+}
+fn compact(c: &Canvas, m: &Model, now: Instant) {
+    if m.event.is_none() && m.countdown() {
+        // At the far end, after the Codex count.
+        let x = m.compact_size().0 - 70.;
+        c.line(x, 10., x, 26., 0x5522374c, 1.);
+        c.icon("\u{e917}", x + 13., 18., 12., INK);
+        c.text(
+            &format_time(m.timer.left(now)),
+            x + 21.,
+            18.,
+            46.,
+            12.,
+            BOLD,
+            if m.timer.watch.start.is_some() { INK } else { DIM },
+            false,
+        );
+    }
+    if m.event.is_none() {
+        for (n, (page, t)) in m.at_work().enumerate() {
+            let x = if m.track.title.is_empty() { 224. } else { 148. } + WORK * n as f32;
+            c.rect(x, 8., 1., 20., 0.5, FAINT);
+            mark(c, page, CHIP, x + 16., 18., 14., MINT);
+            let tokens = if t.turn_tokens > 0 { t.turn_tokens } else { t.tokens };
+            let tokens = if tokens > 0 { count(tokens) } else { "Active".into() };
+            c.text(&tokens, x + 27., 18., WORK - 28., 11., BOLD, INK, false);
+        }
+    }
+    match &m.event {
+        Some((Alert::Note(n), _)) => {
+            c.text(&n.app, 17., 17., 327., 11., BOLD, ACCENT, false);
+            c.text(&n.title, 17., 39., 327., 14., BOLD, INK, false);
+            c.text(&n.body, 17., 61., 327., 12., REG, DIM, false)
+        }
+        Some((Alert::Meter(icon, label, v), _)) => {
+            c.icon(icon, 24., 20., 16., INK);
+            c.bar(45., 20., 111., *v as f32 / 100., ACCENT, false);
+            c.text(label, 162., 20., 55., 12., BOLD, INK, true)
+        }
+        Some((Alert::Message(label), _)) => c.text(label, 8., 21., 290., 14., BOLD, INK, true),
+        None if !m.track.title.is_empty() => {
+            c.art(&m.cover, 7., 6., 24.);
+            let elapsed = now.duration_since(m.track_time).as_secs_f32();
+            c.marquee(
+                &m.track.title,
+                36.,
+                18.,
+                if m.prefs.bars { 79. } else { 103. },
+                elapsed,
+                12.,
+            );
+            let few = crate::wave::few(&m.levels);
+            for i in 0..if m.prefs.bars && !crate::glass::live() { 5 } else { 0 } {
+                let height = 2.6 + 18.4 * few[i];
+                c.rect(
+                    122. + i as f32 * 4.,
+                    18. - height / 2.,
+                    2.5,
+                    height,
+                    1.25,
+                    ACCENT,
+                )
+            }
+        }
+        _ => {
+            c.text(&time(), 7., 18., 51., 14., BOLD, INK, true);
+            for x in [61., 131.] {
+                c.line(x, 11., x, 25., 0x5522374c, 1.);
+                c.line(x + 1., 11., x + 1., 25., 0xc8ffffff, 1.);
+            }
+            c.text(
+                &format!("CPU {}%", m.stats.cpu),
+                63.,
+                18.,
+                67.,
+                12.,
+                BOLD,
+                INK,
+                true,
+            );
+            c.text(
+                &format!("RAM {}", m.stats.memory(m.percent)),
+                132.,
+                18.,
+                89.,
+                12.,
+                BOLD,
+                INK,
+                true,
+            );
+        }
+    }
+}
+// Unit normal and centre along the U. The inverse projection shares the same arc lengths.
+const ARC: f32 = 48. * std::f32::consts::FRAC_PI_2;
+const LEG: f32 = 152.;
+const TOTAL: f32 = 2. * (LEG + ARC) + 312.;
+fn band(t: f32) -> (f32, f32, f32, f32) {
+    let mirror = t > 0.5;
+    let d = if mirror { 1. - t } else { t } * TOTAL;
+    let (x, y, a, b) = if d < LEG {
+        (24., 4. + d, 1., 0.)
+    } else if d < LEG + ARC {
+        let angle = (d - LEG) / 48.;
+        let (s, c) = angle.sin_cos();
+        (72. - 48. * c, 156. + 48. * s, c, -s)
+    } else {
+        (72. + d - LEG - ARC, 204., 0., -1.)
+    };
+    if mirror {
+        (WIDTH - x, y, -a, b)
+    } else {
+        (x, y, a, b)
+    }
+}
+fn band_index(x: f32, y: f32, n: usize) -> Option<usize> {
+    let mirror = x > WIDTH / 2.;
+    let x = if mirror { WIDTH - x } else { x };
+    let d = if y < 156. {
+        if x >= 48. {
+            return None;
+        }
+        (y - 4.).max(0.)
+    } else if x < 72. {
+        if (72. - x).hypot(y - 156.) < 24. {
+            return None;
+        }
+        LEG + (y - 156.).atan2(72. - x) * 48.
+    } else {
+        if y < 180. {
+            return None;
+        }
+        LEG + ARC + x - 72.
+    };
+    let distance = if mirror { TOTAL - d } else { d };
+    Some(((distance / TOTAL * n as f32) as usize).min(n - 1))
+}
+type Side = Vec<(f32, f32)>;
+/// The two long sides of a whole section, from the pill's outline to the lip of the middle.
+fn section(i: usize, n: usize) -> (Side, Side) {
+    // A little air next to the dividers. The two ends go on up to the top edge.
+    let (gap, end) = (1.5 / TOTAL, 2. / TOTAL);
+    let from = if i == 0 { -end } else { i as f32 / n as f32 + gap };
+    let to = if i + 1 == n { 1. + end } else { (i + 1) as f32 / n as f32 - gap };
+    let steps = ((to - from) * TOTAL / 3.).ceil().max(28.) as usize;
+    (0..=steps)
+        .map(|k| {
+            let (x, y, a, b) = band(from + (to - from) * k as f32 / steps as f32);
+            let at = |reach: f32| (x + a * reach, y + b * reach);
+            // The outline is nearer at the top corners and further out at the bottom ones.
+            let (mut inside, mut outside) = (21., -48.);
+            for _ in 0..12 {
+                let middle = (inside + outside) / 2.;
+                let p = at(middle);
+                if crate::glass::contains(p.0 - 1.5, p.1 - 1.5, WIDTH - 3., HEIGHT - 3.) {
+                    inside = middle
+                } else {
+                    outside = middle
+                }
+            }
+            (at(inside), at(21.))
+        })
+        .unzip()
+}
+fn hit(x: f32, y: f32, page: usize, off: usize, m: &Model) -> Hit {
+    if let Some(i) = band_index(x, y, m.ring.slots.len()) {
+        return Hit::Slot(i);
+    }
+    let x = x - 48.;
+    if y < 41. {
+        return if (9.0..9. + TAB * TABS.len() as f32).contains(&x) {
+            Hit::Tab(((x - 9.) / TAB) as usize)
+        } else {
+            Hit::None
+        };
+    }
+    match page {
+        0 if !m.track.title.is_empty() => {
+            if (111.0..135.).contains(&y) && (54.0..307.).contains(&x) && m.track.seek {
+                return Hit::Seek;
+            }
+            if y > 134. {
+                return match x as i32 {
+                    12..=56 => Hit::Back,
+                    57..=104 => Hit::Toggle,
+                    105..=152 => Hit::Forward,
+                    163..=200 => Hit::Mute,
+                    201..=342 => Hit::Volume,
+                    _ => Hit::None,
+                };
+            }
+        }
+        CODEX | CLAUDE => {
+            if x > 315. {
+                return if y < 85. && off > 0 {
+                    Hit::Up
+                } else if y > 130. && off + 1 < m.page(page).len() {
+                    Hit::Down
+                } else {
+                    Hit::None
+                };
+            }
+        }
+        MIXER | SHELF => {
+            let n = if page == MIXER {
+                m.rows.len()
+            } else {
+                m.files.len()
+            };
+            if x > 315. {
+                return if y < 85. && off > 0 {
+                    Hit::Up
+                } else if y > 130. && off + MIX_ROWS < n {
+                    Hit::Down
+                } else if page == MIXER && (85.0..=130.).contains(&y) {
+                    Hit::Output
+                } else {
+                    Hit::None
+                };
+            }
+            if page == SHELF {
+                let i = off + ((y - 43.) / 42.) as usize;
+                if i < n && i < off + MIX_ROWS {
+                    return Hit::File(i);
+                }
+            } else if let Some(row) = mix_row(y) {
+                let picture = x < 48.;
+                if !picture && y < mix_top(row) + 15. {
+                    return Hit::None;
+                }
+                if row == 0 {
+                    return if picture { Hit::Mute } else { Hit::Volume };
+                }
+                let i = off + row - 1;
+                if i < n {
+                    return if picture { Hit::Silence(i) } else { Hit::Row(i) };
+                }
+            }
+        }
+        TIMER => {
+            if (84.0..131.).contains(&y) {
+                if (251.0..298.).contains(&x) {
+                    return Hit::Start;
+                }
+                if (299.0..346.).contains(&x) {
+                    return Hit::Reset;
+                }
+            }
+            if !m.timer.active()
+                && (119.0..153.).contains(&y)
+                && (17.0..247.).contains(&x)
+            {
+                return [
+                    Hit::Less,
+                    Hit::Set(5),
+                    Hit::Set(15),
+                    Hit::Set(25),
+                    Hit::More,
+                ][((x - 17.) / 46.) as usize];
+            }
+        }
+        _ => {}
+    }
+    Hit::None
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn memory_modes() {
+        let mut usage = Usage::default();
+        usage.used_bytes = 20 * 1_073_741_824;
+        usage.ram = 62;
+        assert_eq!(usage.memory(false), "20.0 GB");
+        assert_eq!(usage.memory(true), "62%");
+    }
+    #[test]
+    fn spring_settles() {
+        let (mut w, mut v) = (150., 0.);
+        for _ in 0..50 {
+            spring(&mut w, &mut v, WIDTH, 0.016);
+            assert!(w < 470.)
+        }
+        assert_eq!(w, WIDTH);
+    }
+    #[test]
+    fn band_segments_do_not_overlap() {
+        for n in 1..=20 {
+            for i in 0..n {
+                let (x, y, a, b) = band((i as f32 + 0.5) / n as f32);
+                for r in [-15., 0., 15.] {
+                    assert_eq!(band_index(x + r * a, y + r * b, n), Some(i));
+                }
+            }
+            assert_eq!(band_index(228., 110., n), None);
+        }
+    }
+    #[test]
+    fn highlight_fills_its_section() {
+        for n in 1..=20 {
+            let (mut left, mut top) = (WIDTH, HEIGHT);
+            for i in 0..n {
+                let (outer, inner) = section(i, n);
+                assert_eq!(outer.len(), inner.len());
+                for (one, other) in outer.iter().zip(&inner) {
+                    // Pulled in a little from both sides.
+                    for k in [0.02, 0.98] {
+                        let x = one.0 + (other.0 - one.0) * k;
+                        let y = one.1 + (other.1 - one.1) * k;
+                        assert!(crate::glass::contains(x, y, WIDTH, HEIGHT));
+                        assert_eq!(band_index(x, y, n), Some(i), "{i} of {n} at {x}, {y}");
+                    }
+                    left = left.min(one.0);
+                    top = top.min(one.1);
+                }
+            }
+            assert!(left < 2. && top < 2.5);
+        }
+    }
+    #[test]
+    fn mixer_rows_match_their_hits() {
+        for n in 0..=MIX_ROWS {
+            assert_eq!(mix_row(mix_top(n) + 0.5), Some(n));
+            assert_eq!(mix_row(mix_top(n) + MIX_STEP - 0.5), Some(n));
+        }
+        assert_eq!(mix_row(MIX_TOP - 1.), None);
+        assert_eq!(mix_row(mix_top(MIX_ROWS + 1) + 0.5), None);
+        assert!(mix_top(MIX_ROWS + 1) <= 180.);
+    }
+}
+#[test]
+#[ignore = "Renders test fixtures with the Windows graphics stack"]
+fn render_fixtures() {
+    unsafe {
+        use windows::Win32::{Graphics::GdiPlus::*, System::Ole::*};
+        OleInitialize(None).unwrap();
+        let mut token = 0;
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            GdiplusStartup(&mut token, &input, std::ptr::null_mut()).0,
+            0
+        );
+        {
+            let paint = Painter::new();
+            crate::fill::fixture(&paint);
+            let mut m = Model::new();
+            let now = Instant::now();
+            m.tasks[1] = vec![Task {
+                name: "Tidy up the taskbar".into(),
+                status: "Running".into(),
+                updated: activity::epoch(),
+                started: activity::epoch() - 754,
+                tokens: 91_300_000,
+                turn_tokens: 12_400_000,
+                used: 143_000,
+                limits: [(88., 300), (14., 10080)].map(|(used, minutes)| Some(activity::Limit { used, minutes, reset: 0, seen: activity::epoch() - 900 })),
+                ..Default::default()
+            }];
+            m.tasks[0] = vec![Task {
+                name: "Build LivePixel".into(),
+                status: "Running".into(),
+                updated: activity::epoch(),
+                tokens: 47200,
+                used: 12700,
+                context: 128000,
+                limits: [
+                    Some(activity::Limit {
+                        used: 22.,
+                        minutes: 300,
+                        reset: activity::epoch() + 4400,
+                        seen: 0,
+                    }),
+                    Some(activity::Limit {
+                        used: 17.,
+                        minutes: 10080,
+                        reset: activity::epoch() + 345600,
+                        seen: 0,
+                    }),
+                ],
+                ..Default::default()
+            }];
+            crate::editor::fixture(&paint);
+            let mut v = View::new(
+                HWND::default(),
+                shell::Screen {
+                    center: 0,
+                    top: 0,
+                    scale: 1.,
+                },
+            );
+            m.levels = [
+                0.08, 0.36, 0.65, 0.79, 0.45, 0.7, 1., 0.52, 0.26, 0.54, 0.83, 0.61, 0.32,
+            ];
+            m.track = Track {
+                title: "Blue hour in the city".into(),
+                artist: "Example artist".into(),
+                playing: true,
+                position: 74.,
+                duration: 207.,
+                seek: true,
+                ..Default::default()
+            };
+            m.audio = Some(Audio {
+                volume: 62,
+                muted: false,
+            });
+            m.rows = mixer::rows().unwrap_or_default();
+            m.stats.sample();
+            m.more = monitor::Reading {
+                gpu: Some(0.37),
+                vram: Some((6_550_000_000, 12_880_000_000)),
+                down: 4_620_000.,
+                up: 318_000.,
+                disk: Some((512_000_000_000, 1_000_000_000_000)),
+                busy: Some(0.12),
+                cpu_heat: Some(84.),
+                gpu_heat: Some(66.),
+            };
+            m.timer.preset(15);
+            for (theme, dark) in [("light", false), ("dark", true)] {
+                crate::glass::preview(dark, true);
+                for page in 0..TABS.len() {
+                    v.page = page;
+                    v.hover = [Hit::Slot(5), Hit::Tab(0), Hit::Slot(0), Hit::Set(15), Hit::Slot(3), Hit::None, Hit::None][page];
+                    let c = paint.surface(WIDTH, HEIGHT, 1.5).unwrap();
+                    c.pill(WIDTH, HEIGHT);
+                    v.panel(&c, &m, now);
+                    c.save(&format!("page{page}-{theme}.bmp"))
+                }
+                m.prefs.stats = livepixel::STATS.map(str::to_string).into();
+                v.page = SYSTEM;
+                let c = paint.surface(WIDTH, HEIGHT, 1.5).unwrap();
+                c.pill(WIDTH, HEIGHT);
+                v.panel(&c, &m, now);
+                c.save(&format!("stats-{theme}.bmp"));
+                m.prefs.stats = livepixel::Prefs::default().stats;
+                let c = paint.surface(320., 320., 1.5).unwrap();
+                crate::wheel::fixture(&c);
+                c.save(&format!("wheel-{theme}.bmp"));
+            }
+            crate::glass::preview(false, true);
+            m.timer.toggle(now);
+            let draw = |m: &Model, name: &str| {
+                let (cw, ch) = m.compact_size();
+                let c = paint.surface(cw, ch, 1.5).unwrap();
+                c.pill(cw, ch);
+                compact(&c, m, now);
+                c.save(name)
+            };
+            draw(&m, "ai.bmp");
+            m.tasks = [vec![], vec![]];
+            draw(&m, "small0.bmp");
+            m.track = Track::default();
+            draw(&m, "small1.bmp");
+        }
+        GdiplusShutdown(token);
+        OleUninitialize();
+    }
+}
+/// Plays the radial menu and the opening of the island on a plain window of its own and takes pictures on the way.
+#[test]
+#[ignore = "Shows windows for a few seconds"]
+fn live_motion() {
+    unsafe {
+        use windows::Win32::{Graphics::GdiPlus::*, System::Ole::*, UI::WindowsAndMessaging::*};
+        std::env::set_var("LIVEPIXEL_TEST", "1");
+        assert!(shell::register());
+        OleInitialize(None).unwrap();
+        let mut token = 0;
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        assert_eq!(GdiplusStartup(&mut token, &input, std::ptr::null_mut()).0, 0);
+        assert!(crate::backing::start(), "live glass");
+        {
+            let paint = Painter::new();
+            let screen = shell::screens()[0];
+            let k = screen.scale;
+            let (w, h) = ((620. * k) as i32, (440. * k) as i32);
+            let at = POINT { x: screen.center - w / 2, y: screen.top + (260. * k) as i32 };
+            let area = RECT { left: at.x, top: at.y, right: at.x + w, bottom: at.y + h };
+            let pump = |until: Instant, each: &mut dyn FnMut()| {
+                let mut msg = MSG::default();
+                while Instant::now() < until {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    each();
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            };
+            let ground = shell::window(at.x, at.y).unwrap();
+            let items: Vec<(String, String)> = include_str!("../LivePixel.shortcuts.txt")
+                .lines()
+                .filter(|v| v.contains(" = ") && !v.starts_with('#'))
+                .skip(1)
+                .take(8)
+                .filter_map(|l| l.split_once(" = ").map(|(a, b)| (a.into(), b.into())))
+                .collect();
+            let bindings = crate::shortcuts::Bindings::sample(items);
+            let mut m = Model::new();
+            m.prefs = livepixel::Prefs { opacity: 10, ..Default::default() };
+            crate::glass::apply(&m.prefs);
+            m.track = Track { title: "Blue hour in the city".into(), artist: "Example artist".into(), playing: true, position: 74., duration: 207., ..Default::default() };
+            m.levels = [0.08, 0.36, 0.65, 0.79, 0.45, 0.7, 1., 0.52, 0.26, 0.54, 0.83, 0.61, 0.32];
+            for (name, color) in [("white", 0xffffffffu32), ("dark", 0xff2a3a4a)] {
+                let c = paint.surface(w as f32, h as f32, 1.).unwrap();
+                c.wash(color);
+                assert!(c.present(ground, at));
+                let _ = ShowWindow(ground, SW_SHOWNOACTIVATE);
+                shell::top(ground);
+                pump(Instant::now() + Duration::from_millis(120), &mut || {});
+                let mut wheel = crate::wheel::Wheel::new(shell::window(0, 0).unwrap());
+                let middle = POINT { x: at.x + w / 2, y: at.y + h / 2 };
+                let t = Instant::now();
+                wheel.start_at(middle, &paint, &bindings);
+                println!("{name}: radial menu set off in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
+                for ms in [70u64, 140, 220, 330, 1000] {
+                    pump(t + Duration::from_millis(ms), &mut || {});
+                    crate::behind::shoot(area, &format!("live-wheel-{name}-{ms:04}.bmp"));
+                }
+                wheel.update(POINT { x: middle.x + (110. * k) as i32, y: middle.y }, &paint, &bindings);
+                pump(t + Duration::from_millis(1500), &mut || {});
+                crate::behind::shoot(area, &format!("live-wheel-{name}-pick.bmp"));
+                wheel.close(&bindings, false);
+                pump(Instant::now() + Duration::from_millis(250), &mut || {
+                    wheel.leaving();
+                });
+                let _ = DestroyWindow(wheel.hwnd);
+                let mut v = View::new(shell::window(at.x, at.y).unwrap(), shell::Screen { center: middle.x, top: at.y + (20. * k) as i32, scale: k });
+                let out = POINT { x: at.x, y: at.y + h };
+                m.prefs.close_delay = 0;
+                let step = |v: &mut View, p: POINT| {
+                    let t = Instant::now();
+                    v.update(Instant::now(), p, &m, &paint);
+                    if !v.shown {
+                        let _ = ShowWindow(v.hwnd, SW_SHOWNOACTIVATE);
+                        v.raise();
+                        v.shown = true;
+                    }
+                    t.elapsed().as_secs_f32() * 1000.
+                };
+                pump(Instant::now() + Duration::from_millis(400), &mut || {
+                    step(&mut v, out);
+                });
+                crate::behind::shoot(area, &format!("live-island-{name}-0000.bmp"));
+                let t = Instant::now();
+                let mut worst = 0f32;
+                let inside = POINT { x: middle.x, y: at.y + (30. * k) as i32 };
+                for ms in [60u64, 120, 200, 320, 900] {
+                    pump(t + Duration::from_millis(ms), &mut || worst = worst.max(step(&mut v, inside)));
+                    crate::behind::shoot(area, &format!("live-island-{name}-{ms:04}.bmp"));
+                }
+                println!("{name}: slowest step of the island while opening {worst:.1} ms");
+                v.hide();
+                let _ = DestroyWindow(v.hwnd);
+            }
+            let _ = DestroyWindow(ground);
+        }
+        crate::backing::finish();
+        GdiplusShutdown(token);
+        OleUninitialize();
+    }
+}

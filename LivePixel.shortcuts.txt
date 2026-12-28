@@ -1,0 +1,24 @@
+# Right-click the dynamic island and choose Reload config after saving.
+# Use XButton1, XButton2 or a shortcut such as Ctrl+Space.
+trigger = XButton2
+
+# Set 1 to 16 wheel entries clockwise from the top. Format is Name = action.
+[wheel]
+Explorer = open:explorer.exe
+Snip folder = captures
+Calculator = open:calc.exe
+Clipboard = keys:Win+V
+Play / pause = keys:MediaPlayPause
+Settings = open:ms-settings:
+Notepad = open:notepad.exe
+Task Manager = open:taskmgr.exe
+
+# Uncomment a line below to enable a shortcut. Use | to chain actions.
+[hotkeys]
+# Ctrl+Alt+N = open:notepad.exe
+# Ctrl+Alt+G = open:https://github.com/
+# Ctrl+Alt+T = text:Thanks for your time!
+# Ctrl+Alt+J = open:notepad.exe | wait:800 | text:Hello from LivePixel | keys:Enter
+# Ctrl+Shift+F10 = keys:Ctrl+Shift+Esc
+# Ctrl+Alt+V = videos
+

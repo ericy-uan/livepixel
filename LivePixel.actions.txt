@@ -1,0 +1,8 @@
+spotify:
+captures
+clipboard
+explorer.exe
+calc.exe
+notifications
+ms-settings:sound
+ms-settings:display

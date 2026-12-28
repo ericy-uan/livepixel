@@ -1,0 +1,1288 @@
+//! A premultiplied BGRA surface shared by GDI+ and a layered window.
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ptr::null_mut,
+    // GDI+ has an `Ok` of its own.
+    result::Result::Ok,
+    sync::Arc,
+};
+use windows::{
+    core::{w, BOOL, PCWSTR},
+    Win32::{
+        Foundation::*,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::*,
+            GdiPlus::*,
+        },
+        System::Com::IStream,
+        UI::{Shell::SHCreateMemStream, WindowsAndMessaging::*},
+    },
+};
+
+pub const INK: u32 = 0xff111c2b;
+pub const DIM: u32 = 0xff3a485a;
+pub const FAINT: u32 = 0x331d324e;
+pub const ACCENT: u32 = 0xff204f77;
+pub const MINT: u32 = 0xff12605d;
+/// Amber from `amber` on, running into red at `red`; otherwise as it is.
+pub fn signal(v: f32, amber: f32, red: f32, calm: u32) -> u32 {
+    if v.round() < amber {
+        return calm;
+    }
+    let t = ((v - amber) / (red - amber)).clamp(0., 1.);
+    let part = |from: f32, to: f32| (from + (to - from) * t) as u32;
+    (crate::glass::SIGNAL << 24) | (part(255., 255.) << 16) | (part(189., 92.) << 8) | part(46., 88.)
+}
+// Keep one copy of the title. Pause at both ends of a long name.
+fn title_offset(full: f32, available: f32, t: f32) -> f32 {
+    let range = (full - available).max(0.);
+    let leg = range + 32.;
+    let p = (t * 27.).rem_euclid(2. * leg);
+    (p.min(2. * leg - p) - 32.).clamp(0., range)
+}
+pub const REG: usize = 0;
+pub const BOLD: usize = 1;
+pub const ICON: usize = 2;
+const HAN: usize = 3;
+type Sheet = ((i32, i32, u32, u32, bool, bool, u64), std::rc::Rc<Vec<u32>>);
+// Lighting is worked out once for each size. Only an animation needs new ones.
+thread_local! {static SHEETS:std::cell::RefCell<Vec<Sheet>>=const{std::cell::RefCell::new(vec![])};}
+/// Latin faces have no Chinese, Japanese or Korean signs, and the stand-in GDI+ picks is a poor one.
+fn han(text: &[u16]) -> bool {
+    text.iter().any(|c| matches!(c, 0x2e80..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0xff00..=0xffef))
+}
+/// A soft glow around everything in a picture: dark behind light ink, light behind dark ink.
+fn glow((w, h, px): &mut (u32, u32, Vec<u8>), beds: &[([f32; 4], f32)], reach: f32, strength: f32, light: bool) {
+    let (w, h) = (*w as usize, *h as usize);
+    let r = (reach.round() as usize).max(1);
+    if strength <= 0.01 || w == 0 || h == 0 {
+        return;
+    }
+    // Only ink glows, not the thin glass that lies under it.
+    let mut a: Vec<f32> = px.chunks_exact(4).map(|p| ((p[3] as f32 / 255. - 0.5) * 2.).max(0.)).collect();
+    for ([x, y, bw, bh], v) in beds {
+        for row in y.max(0.) as usize..((y + bh).ceil().max(0.) as usize).min(h) {
+            for col in x.max(0.) as usize..((x + bw).ceil().max(0.) as usize).min(w) {
+                a[row * w + col] = *v
+            }
+        }
+    }
+    let mut b = vec![0f32; a.len()];
+    // Three runs of a box each way come close enough to a round blur.
+    let run = |from: &[f32], to: &mut [f32], lines: usize, len: usize, step: usize, next: usize| {
+        for line in 0..lines {
+            let at = |i: usize| line * next + i * step;
+            let mut sum: f32 = (0..r.min(len)).map(|i| from[at(i)]).sum();
+            for i in 0..len {
+                if i + r < len {
+                    sum += from[at(i + r)]
+                }
+                if i > r {
+                    sum -= from[at(i - r - 1)]
+                }
+                to[at(i)] = sum.max(0.) / (2 * r + 1) as f32
+            }
+        }
+    };
+    for _ in 0..3 {
+        run(&a, &mut b, h, w, 1, w);
+        run(&b, &mut a, w, h, w, 1);
+    }
+    for (p, spread) in px.chunks_exact_mut(4).zip(a) {
+        let own = p[3] as f32 / 255.;
+        let add = (1. - (-spread * 4.2).exp()) * strength * (1. - own);
+        let add = (add * 255. + 0.5) as u8;
+        p[3] = p[3].saturating_add(add);
+        if light {
+            for c in &mut p[..3] {
+                *c = c.saturating_add(add)
+            }
+        }
+    }
+}
+pub struct Cover {
+    image: *mut GpImage,
+    _stream: IStream,
+    data: Arc<Vec<u8>>,
+    src: (i32, i32, i32),
+}
+impl Drop for Cover {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDisposeImage(self.image);
+        }
+    }
+}
+impl Cover {
+    pub fn update(current: &mut Option<Self>, data: &Option<Arc<Vec<u8>>>) {
+        if current.as_ref().map(|c| &c.data) == data.as_ref() {
+            return;
+        }
+        *current = data.as_ref().and_then(|bytes| unsafe {
+            let stream = SHCreateMemStream(Some(bytes))?;
+            let mut image = null_mut();
+            GdipCreateBitmapFromStream(&stream, &mut image);
+            if image.is_null() {
+                return None;
+            }
+            let (mut w, mut h) = (0, 0);
+            GdipGetImageWidth(image.cast(), &mut w);
+            GdipGetImageHeight(image.cast(), &mut h);
+            let size = w.min(h);
+            if size == 0 || u64::from(w) * u64::from(h) > 24_000_000 {
+                GdipDisposeImage(image.cast());
+                return None;
+            }
+            Some(Self {
+                image: image.cast(),
+                _stream: stream,
+                data: bytes.clone(),
+                src: (
+                    ((w - size) / 2) as i32,
+                    ((h - size) / 2) as i32,
+                    size as i32,
+                ),
+            })
+        });
+    }
+}
+/// Where and how one layout goes into a memory DC.
+struct Spot {
+    dc: HDC,
+    /// The pixels that may change. Only these are copied to Direct2D and back.
+    area: RECT,
+    scale: f32,
+    /// In pixels, after the scale.
+    moved: (f32, f32),
+    origin: (f32, f32),
+    clip: Option<D2D_RECT_F>,
+    color: D2D1_COLOR_F,
+}
+/// Text the way the taskbar draws it: DirectWrite layouts, drawn by Direct2D.
+struct Glyphs {
+    factory: ID2D1Factory,
+    target: RefCell<Option<ID2D1DCRenderTarget>>,
+    write: IDWriteFactory,
+    /// Figures of equal width, so clocks do not wobble.
+    tabular: IDWriteTypography,
+    /// Small text, large text, icons, Chinese.
+    faces: [PCWSTR; 4],
+    formats: RefCell<HashMap<(u32, usize, bool, bool), IDWriteTextFormat>>,
+    #[cfg(test)]
+    drawn: Cell<usize>,
+}
+impl Glyphs {
+    fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let tabular = write.CreateTypography()?;
+            tabular.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            })?;
+            let mut fonts: Option<IDWriteFontCollection> = None;
+            write.GetSystemFontCollection(&mut fonts, false)?;
+            let known = |name: PCWSTR| {
+                let (mut i, mut found) = (0, BOOL(0));
+                fonts
+                    .as_ref()
+                    .is_some_and(|f| f.FindFamilyName(name, &mut i, &mut found).is_ok())
+                    && found.as_bool()
+            };
+            let faces = [
+                (w!("Segoe UI Variable Text"), w!("Segoe UI")),
+                (w!("Segoe UI Variable Display"), w!("Segoe UI")),
+                (w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")),
+                (w!("Microsoft YaHei UI"), w!("Segoe UI")),
+            ]
+            .map(|(face, other)| if known(face) { face } else { other });
+            Ok(Self {
+                factory: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+                target: Default::default(),
+                write,
+                tabular,
+                faces,
+                formats: Default::default(),
+                #[cfg(test)]
+                drawn: Default::default(),
+            })
+        }
+    }
+    fn format(
+        &self,
+        px: f32,
+        font: usize,
+        chinese: bool,
+        center: bool,
+    ) -> windows::core::Result<IDWriteTextFormat> {
+        let key = (px.to_bits(), font, chinese, center);
+        if let Some(f) = self.formats.borrow().get(&key) {
+            return Ok(f.clone());
+        }
+        let face = match font {
+            ICON => 2,
+            _ if chinese => 3,
+            _ if px >= 18. => 1,
+            _ => 0,
+        };
+        unsafe {
+            let f = self.write.CreateTextFormat(
+                self.faces[face],
+                None,
+                DWRITE_FONT_WEIGHT(if font == BOLD { 600 } else { 400 }),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                px,
+                if chinese { w!("zh-CN") } else { w!("") },
+            )?;
+            f.SetTextAlignment(if center {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            })?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if font != ICON {
+                let dots = self.write.CreateEllipsisTrimmingSign(&f)?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                };
+                f.SetTrimming(&trimming, &dots)?;
+            }
+            let mut kept = self.formats.borrow_mut();
+            // Sizes that follow an animation would pile up.
+            if kept.len() >= 64 {
+                kept.clear();
+            }
+            kept.insert(key, f.clone());
+            Ok(f)
+        }
+    }
+    /// One line, centred in a height of four times its size so that no script is cut.
+    fn layout(
+        &self,
+        text: &[u16],
+        px: f32,
+        font: usize,
+        center: bool,
+        w: f32,
+    ) -> windows::core::Result<IDWriteTextLayout> {
+        let format = self.format(px, font, font != ICON && han(text), center)?;
+        unsafe {
+            let l = self.write.CreateTextLayout(text, &format, w, 4. * px)?;
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.len() as u32,
+            };
+            l.SetTypography(&self.tabular, all)?;
+            Ok(l)
+        }
+    }
+    fn measure(&self, text: &[u16], px: f32, font: usize) -> Option<f32> {
+        let layout = self.layout(text, px, font, false, 1e5).ok()?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut m).ok()? };
+        Some(m.widthIncludingTrailingWhitespace)
+    }
+    fn target(&self) -> windows::core::Result<ID2D1DCRenderTarget> {
+        if let Some(t) = self.target.borrow().as_ref() {
+            return Ok(t.clone());
+        }
+        let wanted = D2D1_RENDER_TARGET_PROPERTIES {
+            // The pixels are in main memory; the graphics card would only add two copies.
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.,
+            dpiY: 96.,
+            ..Default::default()
+        };
+        unsafe {
+            let t = self.factory.CreateDCRenderTarget(&wanted)?;
+            // ClearType needs an opaque ground.
+            t.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            *self.target.borrow_mut() = Some(t.clone());
+            Ok(t)
+        }
+    }
+    fn attempt(&self, layout: &IDWriteTextLayout, spot: &Spot) -> windows::core::Result<()> {
+        unsafe {
+            let t = self.target()?;
+            t.BindDC(spot.dc, &spot.area)?;
+            let brush = t.CreateSolidColorBrush(&spot.color, None)?;
+            // The crate of these two types is not a dependency, so they cannot be named.
+            let mut place = D2D1_BRUSH_PROPERTIES::default().transform;
+            (place.M11, place.M22) = (spot.scale, spot.scale);
+            place.M31 = spot.moved.0 - spot.area.left as f32;
+            place.M32 = spot.moved.1 - spot.area.top as f32;
+            let mut origin = D2D1_ELLIPSE::default().point;
+            (origin.X, origin.Y) = spot.origin;
+            t.BeginDraw();
+            t.SetTransform(&place);
+            if let Some(clip) = &spot.clip {
+                t.PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            t.DrawTextLayout(origin, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            if spot.clip.is_some() {
+                t.PopAxisAlignedClip();
+            }
+            t.EndDraw(None, None)
+        }
+    }
+    fn draw(&self, layout: &IDWriteTextLayout, spot: &Spot) -> bool {
+        for _ in 0..2 {
+            let Err(e) = self.attempt(layout, spot) else {
+                #[cfg(test)]
+                self.drawn.set(self.drawn.get() + 1);
+                return true;
+            };
+            self.target.take();
+            if e.code() != D2DERR_RECREATE_TARGET {
+                break;
+            }
+        }
+        false
+    }
+}
+pub struct Painter {
+    families: [*mut GpFontFamily; 4],
+    formats: [*mut GpStringFormat; 2],
+    /// Without it text is drawn by GDI+.
+    glyphs: Option<Glyphs>,
+}
+impl Painter {
+    pub fn new() -> Self {
+        unsafe {
+            let families = [
+                w!("Segoe UI"),
+                w!("Segoe UI Semibold"),
+                w!("Segoe Fluent Icons"),
+                w!("Microsoft YaHei UI"),
+            ]
+            .map(|name| {
+                let mut f = null_mut();
+                GdipCreateFontFamilyFromName(name, null_mut(), &mut f);
+                f
+            });
+            let formats = [StringAlignmentNear, StringAlignmentCenter].map(|align| {
+                let mut f = null_mut();
+                GdipCreateStringFormat(StringFormatFlagsNoWrap.0, 0, &mut f);
+                GdipSetStringFormatAlign(f, align);
+                GdipSetStringFormatLineAlign(f, StringAlignmentCenter);
+                GdipSetStringFormatTrimming(f, StringTrimmingEllipsisCharacter);
+                f
+            });
+            Self {
+                families,
+                formats,
+                glyphs: Glyphs::new().ok(),
+            }
+        }
+    }
+    pub fn surface(&self, w: f32, h: f32, scale: f32) -> Option<Canvas<'_>> {
+        unsafe {
+            let size = SIZE {
+                cx: (w * scale).round() as i32,
+                cy: (h * scale).round() as i32,
+            };
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size.cx,
+                    biHeight: -size.cy,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let dib = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, dib.into());
+            let mut bmp = null_mut();
+            // PixelFormat32bppPARGB, as required by AC_SRC_ALPHA.
+            GdipCreateBitmapFromScan0(
+                size.cx,
+                size.cy,
+                size.cx * 4,
+                0xE200B,
+                Some(bits.cast()),
+                &mut bmp,
+            );
+            let mut g = null_mut();
+            GdipGetImageGraphicsContext(bmp.cast(), &mut g);
+            let canvas = Canvas {
+                bits: bits.cast(),
+                scale,
+                moved: Cell::new((0., 0.)),
+                beds: Default::default(),
+                size,
+                dib,
+                dc,
+                old,
+                bmp,
+                g,
+                painter: self,
+            };
+            if g.is_null() {
+                return None;
+            }
+            GdipGraphicsClear(g, 0);
+            GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
+            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+            GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+            Some(canvas)
+        }
+    }
+}
+impl Drop for Painter {
+    fn drop(&mut self) {
+        unsafe {
+            for f in self.families {
+                GdipDeleteFontFamily(f);
+            }
+            for f in self.formats {
+                GdipDeleteStringFormat(f);
+            }
+        }
+    }
+}
+pub struct Canvas<'a> {
+    bits: *mut u8,
+    scale: f32,
+    /// The sum of all `shift` calls, in pixels.
+    moved: Cell<(f32, f32)>,
+    /// Places that glow in their own way: x, y, width, height in pixels, and how much ink counts there.
+    beds: std::cell::RefCell<Vec<([f32; 4], f32)>>,
+    size: SIZE,
+    dib: HBITMAP,
+    dc: HDC,
+    old: HGDIOBJ,
+    bmp: *mut GpBitmap,
+    g: *mut GpGraphics,
+    painter: &'a Painter,
+}
+impl Drop for Canvas<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.g.is_null() {
+                GdipDeleteGraphics(self.g);
+            }
+            if !self.bmp.is_null() {
+                GdipDisposeImage(self.bmp.cast());
+            }
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.dib.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+unsafe fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
+    let mut p = null_mut();
+    GdipCreatePath(FillModeWinding, &mut p);
+    let d = (r * 2.).min(w).min(h);
+    for (a, b, start) in [
+        (x, y, 180.),
+        (x + w - d, y, 270.),
+        (x + w - d, y + h - d, 0.),
+        (x, y + h - d, 90.),
+    ] {
+        GdipAddPathArc(p, a, b, d, d, start, 90.);
+    }
+    GdipClosePathFigure(p);
+    p
+}
+/// A line without its first and last `r`.
+fn trim(line: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
+    let cut = |points: &mut Vec<(f32, f32)>| {
+        let mut left = r;
+        while points.len() > 1 {
+            let (p, q) = (points[points.len() - 1], points[points.len() - 2]);
+            let d = (p.0 - q.0).hypot(p.1 - q.1);
+            if d > left {
+                let k = left / d;
+                let last = points.len() - 1;
+                points[last] = (p.0 + (q.0 - p.0) * k, p.1 + (q.1 - p.1) * k);
+                return;
+            }
+            left -= d;
+            points.pop();
+        }
+    };
+    let mut points = line.to_vec();
+    cut(&mut points);
+    points.reverse();
+    cut(&mut points);
+    points.reverse();
+    points
+}
+impl Canvas<'_> {
+    pub fn blit(mut self, dc: HDC) {
+        unsafe {
+            GdipDeleteGraphics(self.g);
+            self.g = null_mut();
+            GdipDisposeImage(self.bmp.cast());
+            self.bmp = null_mut();
+            let _ = AlphaBlend(
+                dc,
+                0,
+                0,
+                self.size.cx,
+                self.size.cy,
+                self.dc,
+                0,
+                0,
+                self.size.cx,
+                self.size.cy,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            );
+        }
+    }
+    /// The finished picture, premultiplied BGRA.
+    /// What is drawn, with a glow around it as strong as `by`.
+    pub fn lit(&self, by: f32) -> (u32, u32, Vec<u8>) {
+        let mut px = self.pixels();
+        glow(&mut px, &self.beds.borrow(), 4. * self.scale, by, !crate::glass::dark());
+        px
+    }
+    /// Here ink counts as `v` for the glow, whatever is drawn.
+    pub fn bed(&self, x: f32, y: f32, w: f32, h: f32, v: f32) {
+        let (s, (dx, dy)) = (self.scale, self.moved.get());
+        self.beds.borrow_mut().push(([x * s + dx, y * s + dy, w * s, h * s], v))
+    }
+    pub fn pixels(&self) -> (u32, u32, Vec<u8>) {
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            let _ = GdiFlush();
+            let n = (self.size.cx * self.size.cy * 4) as usize;
+            (self.size.cx as u32, self.size.cy as u32, std::slice::from_raw_parts(self.bits, n).to_vec())
+        }
+    }
+    /// Invisible, but there for the mouse.
+    pub fn touch(&self) {
+        self.wash(0x01000000)
+    }
+    pub fn wash(&self, color: u32) {
+        unsafe {
+            GdipGraphicsClear(self.g, color);
+        }
+    }
+    pub fn present(mut self, hwnd: HWND, point: POINT) -> bool {
+        unsafe {
+            GdipDeleteGraphics(self.g);
+            self.g = null_mut();
+            GdipDisposeImage(self.bmp.cast());
+            self.bmp = null_mut();
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                BlendFlags: 0,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&point),
+                Some(&self.size),
+                Some(self.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok()
+        }
+    }
+    pub fn rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+        if w >= 0.2 && h >= 0.2 {
+            self.rect_raw(x, y, w, h, r, crate::glass::neutral(color))
+        }
+    }
+    fn gradient(&self, bounds: [f32; 4], radius: f32, stops: &[u32], mode: LinearGradientMode) {
+        unsafe {
+            let [x, y, w, h] = bounds;
+            let rect = RectF {
+                X: x,
+                Y: y,
+                Width: w,
+                Height: h,
+            };
+            let mut brush = null_mut();
+            GdipCreateLineBrushFromRect(
+                &rect,
+                stops[0],
+                stops[stops.len() - 1],
+                mode,
+                WrapModeTileFlipXY,
+                &mut brush,
+            );
+            if brush.is_null() {
+                return;
+            }
+            let pos: Vec<f32> = (0..stops.len())
+                .map(|i| i as f32 / (stops.len() - 1) as f32)
+                .collect();
+            let stops: Vec<_> = stops.iter().copied().map(crate::glass::neutral).collect();
+            GdipSetLinePresetBlend(brush, stops.as_ptr(), pos.as_ptr(), pos.len() as i32);
+            let path = rounded(x, y, w, h, radius);
+            GdipFillPath(self.g, brush.cast(), path);
+            GdipDeletePath(path);
+            GdipDeleteBrush(brush.cast());
+        }
+    }
+    /// The whole surface becomes one piece of glass. Call it before anything else is drawn.
+    pub fn pill(&self, w: f32, h: f32) {
+        self.sheet(w, h, !crate::glass::live())
+    }
+    /// Glass for an ordinary window, where nothing is blurred behind it.
+    pub fn slab(&self, w: f32, h: f32) {
+        self.sheet(w, h, true)
+    }
+    fn sheet(&self, w: f32, h: f32, opaque: bool) {
+        let radius = if w == h {
+            w / 2.
+        } else {
+            (h * 0.5).min(crate::glass::RADIUS)
+        };
+        let (cx, cy) = (self.size.cx, self.size.cy);
+        let key = (
+            cx,
+            cy,
+            self.scale.to_bits(),
+            radius.to_bits(),
+            opaque,
+            crate::glass::dark(),
+            crate::glass::revision(),
+        );
+        let pixels = SHEETS.with_borrow_mut(|kept| {
+            if let Some(found) = kept.iter().find(|s| s.0 == key) {
+                return found.1.clone();
+            }
+            let made = std::rc::Rc::new(crate::glass::sheet(
+                cx as usize,
+                cy as usize,
+                self.scale,
+                radius,
+                opaque,
+            ));
+            if kept.len() >= 6 {
+                kept.remove(0);
+            }
+            kept.push((key, made.clone()));
+            made
+        });
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits.cast(), pixels.len());
+        }
+    }
+    /// A raised piece of glass: what is chosen or under the pointer.
+    pub fn lens(&self, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.rect_raw(x, y + 0.7, w, h, r, 0x05000000);
+        self.gradient(
+            [x, y, w, h],
+            r,
+            &[0xf4ffffff, 0x8cffffff, 0xb4ffffff],
+            LinearGradientModeForwardDiagonal,
+        );
+        self.gradient(
+            [x + 1., y + 1., w - 2., h - 2.],
+            r - 1.,
+            &[0x8cffffff, 0x52ffffff, 0x38ffffff, 0x66ffffff],
+            LinearGradientModeVertical,
+        );
+    }
+    /// One whole step of a band, given by its two long sides, with rounded corners.
+    pub fn segment(&self, one: &[(f32, f32)], other: &[(f32, f32)], r: f32) {
+        unsafe {
+            let mut path = null_mut();
+            GdipCreatePath(FillModeWinding, &mut path);
+            let (a, b) = (trim(one, r), trim(other, r));
+            let toward = |from: (f32, f32), to: (f32, f32)| {
+                let d = (to.0 - from.0).hypot(to.1 - from.1).max(0.01);
+                let k = (r / d).min(0.5);
+                (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k)
+            };
+            let turn = |p: (f32, f32), c: (f32, f32), q: (f32, f32)| {
+                let near = |e: (f32, f32)| (e.0 + (c.0 - e.0) * 0.56, e.1 + (c.1 - e.1) * 0.56);
+                let (m, n) = (near(p), near(q));
+                GdipAddPathBezier(path, p.0, p.1, m.0, m.1, n.0, n.1, q.0, q.1);
+            };
+            let run = |line: &mut dyn Iterator<Item = &(f32, f32)>| {
+                let points: Vec<_> = line.map(|p| PointF { X: p.0, Y: p.1 }).collect();
+                GdipAddPathLine2(path, points.as_ptr(), points.len() as i32);
+            };
+            let (a0, a1) = (one[0], one[one.len() - 1]);
+            let (b0, b1) = (other[0], other[other.len() - 1]);
+            run(&mut a.iter());
+            turn(a[a.len() - 1], a1, toward(a1, b1));
+            turn(toward(b1, a1), b1, b[b.len() - 1]);
+            run(&mut b.iter().rev());
+            turn(b[0], b0, toward(b0, a0));
+            turn(toward(a0, b0), a0, a[0]);
+            GdipClosePathFigure(path);
+            self.raise(path);
+            GdipDeletePath(path);
+        }
+    }
+    // The look of `lens` for any outline.
+    unsafe fn raise(&self, path: *mut GpPath) {
+        let mut bounds = RectF::default();
+        GdipGetPathWorldBounds(path, &mut bounds, null_mut(), null_mut());
+        let mut brush = null_mut();
+        let ends = [0xe0ffffffu32, 0x92ffffff, 0xacffffff].map(crate::glass::neutral);
+        GdipCreateLineBrushFromRect(
+            &bounds,
+            ends[0],
+            ends[2],
+            LinearGradientModeForwardDiagonal,
+            WrapModeTileFlipXY,
+            &mut brush,
+        );
+        if !brush.is_null() {
+            GdipSetLinePresetBlend(brush, ends.as_ptr(), [0f32, 0.55, 1.].as_ptr(), 3);
+            GdipFillPath(self.g, brush.cast(), path);
+            GdipDeleteBrush(brush.cast());
+        }
+        for (color, width) in [(0x06000000u32, 1.2), (0xe6ffffff, 0.9)] {
+            let mut pen = null_mut();
+            let color = if color & 0xffffff == 0 { color } else { crate::glass::neutral(color) };
+            GdipCreatePen1(color, width, UnitPixel, &mut pen);
+            GdipDrawPath(self.g, pen, path);
+            GdipDeletePen(pen);
+        }
+    }
+    fn rect_raw(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+        unsafe {
+            let p = rounded(x, y, w, h, r);
+            let mut brush = null_mut();
+            GdipCreateSolidFill(color, &mut brush);
+            GdipFillPath(self.g, brush.cast(), p);
+            GdipDeleteBrush(brush.cast());
+            GdipDeletePath(p);
+        }
+    }
+    pub fn line(&self, x: f32, y: f32, x2: f32, y2: f32, col: u32, width: f32) {
+        unsafe {
+            let mut pen = null_mut();
+            GdipCreatePen1(crate::glass::neutral(col), width, UnitPixel, &mut pen);
+            GdipDrawLine(self.g, pen, x, y, x2, y2);
+            GdipDeletePen(pen);
+        }
+    }
+    /// The mark of Claude: rays around a point.
+    pub fn spark(&self, cx: f32, cy: f32, px: f32, col: u32) {
+        for i in 0..11 {
+            let (s, c) = (std::f32::consts::TAU * i as f32 / 11.).sin_cos();
+            let far = px * if i % 2 == 0 { 0.5 } else { 0.43 };
+            self.line(cx + s * px * 0.1, cy - c * px * 0.1, cx + s * far, cy - c * far, col, px * 0.095);
+        }
+    }
+    /// The sunken middle of the expanded island, open at the top.
+    pub fn inset(&self) {
+        unsafe {
+            let outline = |grow: f32| {
+                let mut p = null_mut();
+                GdipCreatePath(FillModeWinding, &mut p);
+                let (l, r, b, d) = (48. - grow, 408. + grow, 180. + grow, 48. + 2. * grow);
+                GdipAddPathLine(p, l, 1.2, l, b - d / 2.);
+                GdipAddPathArc(p, l, b - d, d, d, 180., -90.);
+                GdipAddPathArc(p, r - d, b - d, d, d, 90., -90.);
+                GdipAddPathLine(p, r, b - d / 2., r, 1.2);
+                p
+            };
+            let face = outline(0.);
+            let mut fill = null_mut();
+            GdipCreateSolidFill(if crate::glass::dark() { 0x0a000000 } else { 0x30ffffff }, &mut fill);
+            GdipFillPath(self.g, fill.cast(), face);
+            GdipDeleteBrush(fill.cast());
+            GdipDeletePath(face);
+            // Shade falls inward from the lip, whose far side catches the light.
+            for (grow, color, width) in [
+                (-3.6, 0x01000000, 3.),
+                (-2.2, 0x02000000, 2.4),
+                (-0.9, 0x04000000, 1.6),
+                (0., 0x0d000000, 1.),
+                (1., if crate::glass::dark() { 0x34ffffff } else { 0xd8ffffff }, 1.),
+                (2.1, if crate::glass::dark() { 0x0fffffff } else { 0x3cffffff }, 1.4),
+            ] {
+                let p = outline(grow);
+                let mut pen = null_mut();
+                GdipCreatePen1(color, width, UnitPixel, &mut pen);
+                GdipDrawPath(self.g, pen, p);
+                GdipDeletePen(pen);
+                GdipDeletePath(p);
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn text(
+        &self,
+        s: &str,
+        x: f32,
+        cy: f32,
+        w: f32,
+        px: f32,
+        font: usize,
+        color: u32,
+        center: bool,
+    ) {
+        if s.is_empty() || w < 2. {
+            return;
+        }
+        let data: Vec<u16> = s.encode_utf16().collect();
+        if !self.direct(&data, x, cy, w, px, font, color, center, None) {
+            self.plain(&data, x, cy, w, px, font, color, center)
+        }
+    }
+    /// Text that ends at `right`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn right(&self, s: &str, right: f32, cy: f32, w: f32, px: f32, font: usize, color: u32) {
+        let data: Vec<u16> = s.encode_utf16().collect();
+        let wide = self.painter.glyphs.as_ref().and_then(|g| g.measure(&data, px, font));
+        let wide = wide.unwrap_or(px * 0.56 * data.len() as f32).min(w);
+        self.text(s, right - wide - px / 6., cy, wide + px / 3. + 1., px, font, color, false)
+    }
+    /// Text by Direct2D, inside `clip` (x, y, width, height). False when it cannot be done.
+    #[allow(clippy::too_many_arguments)]
+    fn direct(
+        &self,
+        data: &[u16],
+        x: f32,
+        cy: f32,
+        w: f32,
+        px: f32,
+        font: usize,
+        color: u32,
+        center: bool,
+        clip: Option<[f32; 4]>,
+    ) -> bool {
+        let Some(glyphs) = &self.painter.glyphs else {
+            return false;
+        };
+        // GDI+ starts a sixth of the size further in, and everything is laid out for that.
+        let inset = if center { 0. } else { px / 6. };
+        let Ok(layout) = glyphs.layout(data, px, font, center, (w - inset).max(0.)) else {
+            return false;
+        };
+        let clip = clip.map(|[x, y, w, h]| D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        });
+        // Letters may lean out of their box a little.
+        let mut seen = D2D_RECT_F {
+            left: x - px / 2.,
+            top: cy - 2. * px,
+            right: x + w + px / 2.,
+            bottom: cy + 2. * px,
+        };
+        if let Some(c) = &clip {
+            seen = D2D_RECT_F {
+                left: seen.left.max(c.left),
+                top: seen.top.max(c.top),
+                right: seen.right.min(c.right),
+                bottom: seen.bottom.min(c.bottom),
+            };
+        }
+        let moved = self.moved.get();
+        let area = RECT {
+            left: ((seen.left * self.scale + moved.0).floor() as i32).max(0),
+            top: ((seen.top * self.scale + moved.1).floor() as i32).max(0),
+            right: ((seen.right * self.scale + moved.0).ceil() as i32).min(self.size.cx),
+            bottom: ((seen.bottom * self.scale + moved.1).ceil() as i32).min(self.size.cy),
+        };
+        if area.left >= area.right || area.top >= area.bottom {
+            return true;
+        }
+        let color = crate::glass::neutral(color);
+        let part = |shift: u32| ((color >> shift) & 255) as f32 / 255.;
+        let spot = Spot {
+            dc: self.dc,
+            area,
+            scale: self.scale,
+            moved,
+            origin: (x + inset, cy - 2. * px),
+            clip,
+            color: D2D1_COLOR_F {
+                r: part(16),
+                g: part(8),
+                b: part(0),
+                a: part(24),
+            },
+        };
+        unsafe {
+            // Both write the same pixels, so each has to finish before the other starts.
+            GdipFlush(self.g, FlushIntentionSync);
+            let done = glyphs.draw(&layout, &spot);
+            let _ = GdiFlush();
+            done
+        }
+    }
+    /// Text by GDI+.
+    #[allow(clippy::too_many_arguments)]
+    fn plain(
+        &self,
+        data: &[u16],
+        x: f32,
+        cy: f32,
+        w: f32,
+        px: f32,
+        font: usize,
+        color: u32,
+        center: bool,
+    ) {
+        unsafe {
+            let f = self.font(data, px, font);
+            let mut b = null_mut();
+            GdipCreateSolidFill(crate::glass::neutral(color), &mut b);
+            let bounds = RectF {
+                X: x,
+                Y: cy - px,
+                Width: w,
+                Height: 2. * px,
+            };
+            GdipDrawString(
+                self.g,
+                PCWSTR(data.as_ptr()),
+                data.len() as i32,
+                f,
+                &bounds,
+                self.painter.formats[center as usize],
+                b.cast(),
+            );
+            GdipDeleteBrush(b.cast());
+            GdipDeleteFont(f);
+        }
+    }
+    unsafe fn font(&self, text: &[u16], px: f32, font: usize) -> *mut GpFont {
+        let mut f = null_mut();
+        if font != ICON && han(text) && !self.painter.families[HAN].is_null() {
+            let style = if font == BOLD { FontStyleBold.0 } else { 0 };
+            GdipCreateFont(self.painter.families[HAN], px, style, UnitPixel, &mut f);
+        }
+        if f.is_null() {
+            GdipCreateFont(self.painter.families[font], px, 0, UnitPixel, &mut f);
+        }
+        f
+    }
+    pub fn icon(&self, s: &str, cx: f32, cy: f32, px: f32, color: u32) {
+        let Some(ops) = crate::coolicons::get(s) else {
+            self.text(s, cx - px, cy, px * 2., px, ICON, color, true);
+            return;
+        };
+        unsafe {
+            let mut path = null_mut();
+            GdipCreatePath(FillModeWinding, &mut path);
+            let factor = px * 1.10 / 2400.;
+            let x = |v: i16| cx + (v as f32 - 1200.) * factor;
+            let y = |v: i16| cy + (v as f32 - 1200.) * factor;
+            let mut i = 0;
+            let (mut a, mut b) = (0., 0.);
+            while i < ops.len() {
+                let k = ops[i];
+                i += 1;
+                match k {
+                    0 => {
+                        GdipStartPathFigure(path);
+                        a = x(ops[i]);
+                        b = y(ops[i + 1]);
+                        i += 2;
+                    }
+                    1 => {
+                        let (xx, yy) = (x(ops[i]), y(ops[i + 1]));
+                        GdipAddPathLine(path, a, b, xx, yy);
+                        (a, b) = (xx, yy);
+                        i += 2;
+                    }
+                    2 => {
+                        let (xx, yy) = (x(ops[i + 4]), y(ops[i + 5]));
+                        GdipAddPathBezier(
+                            path,
+                            a,
+                            b,
+                            x(ops[i]),
+                            y(ops[i + 1]),
+                            x(ops[i + 2]),
+                            y(ops[i + 3]),
+                            xx,
+                            yy,
+                        );
+                        (a, b) = (xx, yy);
+                        i += 6;
+                    }
+                    _ => {
+                        GdipClosePathFigure(path);
+                    }
+                }
+            }
+            let mut pen = null_mut();
+            GdipCreatePen1(crate::glass::neutral(color), px * 0.088, UnitPixel, &mut pen);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            GdipDrawPath(self.g, pen, path);
+            GdipDeletePen(pen);
+            GdipDeletePath(path);
+        }
+    }
+    pub fn art(&self, cover: &Option<Cover>, x: f32, y: f32, size: f32) {
+        // A picture is seen on anything.
+        self.bed(x - 1., y - 1., size + 2., size + 2., 0.);
+        let r = size * 0.25;
+        if let Some(c) = cover {
+            unsafe {
+                let p = rounded(x, y, size, size, r);
+                GdipSetClipPath(self.g, p, CombineModeReplace);
+                let (a, b, s) = c.src;
+                GdipDrawImageRectRectI(
+                    self.g,
+                    c.image,
+                    x as _,
+                    y as _,
+                    size as _,
+                    size as _,
+                    a,
+                    b,
+                    s,
+                    s,
+                    UnitPixel,
+                    null_mut(),
+                    0,
+                    null_mut(),
+                );
+                GdipResetClip(self.g);
+                GdipDeletePath(p);
+            }
+        } else {
+            self.rect_raw(x, y, size, size, r, 0xff55585c);
+            self.icon(
+                "\u{e90b}",
+                x + size / 2.,
+                y + size / 2.,
+                size * 0.54,
+                0xffeff9ff,
+            );
+        }
+    }
+    pub fn shift(&self, x: f32, y: f32) {
+        unsafe {
+            GdipTranslateWorldTransform(self.g, x, y, MatrixOrderPrepend);
+        }
+        let (a, b) = self.moved.get();
+        self.moved.set((a + x * self.scale, b + y * self.scale));
+    }
+    pub fn marquee(&self, s: &str, x: f32, cy: f32, width: f32, elapsed: f32, px: f32) {
+        if s.is_empty() {
+            return;
+        }
+        let data: Vec<u16> = s.encode_utf16().collect();
+        let glyphs = self.painter.glyphs.as_ref();
+        if let Some(wide) = glyphs.and_then(|g| g.measure(&data, px, BOLD)) {
+            // The same margin on both sides.
+            let full = (wide + px / 3.).ceil();
+            let left = x - title_offset(full, width, elapsed);
+            let clip = Some([x, cy - px, width, px * 2.]);
+            if self.direct(&data, left, cy, full, px, BOLD, INK, false, clip) {
+                return;
+            }
+        }
+        unsafe {
+            let f = self.font(&data, px, BOLD);
+            let mut bounds = RectF::default();
+            GdipMeasureString(
+                self.g,
+                PCWSTR(data.as_ptr()),
+                data.len() as i32,
+                f,
+                &RectF {
+                    X: 0.,
+                    Y: 0.,
+                    Width: 10000.,
+                    Height: 26.,
+                },
+                self.painter.formats[0],
+                &mut bounds,
+                null_mut(),
+                null_mut(),
+            );
+            GdipDeleteFont(f);
+            let full = bounds.Width.ceil() + 3.;
+            GdipSetClipRect(self.g, x, cy - px, width, px * 2., CombineModeReplace);
+            let shift = title_offset(full, width, elapsed);
+            self.plain(&data, x - shift, cy, full, px, BOLD, INK, false);
+            GdipResetClip(self.g);
+        }
+    }
+    pub fn bar(&self, x: f32, cy: f32, w: f32, p: f32, col: u32, knob: bool) {
+        self.rect(x - 0.5, cy - 2., w + 1., 5., 2.5, 0xacffffff);
+        self.gradient(
+            [x, cy - 2.5, w, 4.5],
+            2.2,
+            &[0x8b596c80, 0x4f6a7f9a],
+            LinearGradientModeVertical,
+        );
+        let fill = w * p.clamp(0., 1.);
+        self.rect(x, cy - 2., fill, 4., 2., col);
+        if knob {
+            self.rect(x + fill - 5.5, cy - 4.5, 11., 11., 5.5, 0x550d1e35);
+            self.lens(x + fill - 5., cy - 5., 10., 10., 5.)
+        }
+    }
+}
+
+#[cfg(test)]
+impl Canvas<'_> {
+    pub fn save(mut self, name: &str) {
+        unsafe {
+            GdipDeleteGraphics(self.g);
+            self.g = null_mut();
+            GdipDisposeImage(self.bmp.cast());
+            self.bmp = null_mut();
+            let n = (self.size.cx * self.size.cy * 4) as usize;
+            let data = std::slice::from_raw_parts(self.bits, n);
+            assert_eq!(data[3], 0);
+            assert!(data.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count() > n / 8);
+            let mut file = vec![0; 54];
+            file[..2].copy_from_slice(b"BM");
+            for (offset, value) in [
+                (2, n as i32 + 54),
+                (10, 54),
+                (14, 40),
+                (18, self.size.cx),
+                (22, -self.size.cy),
+                (26, 0x200001),
+            ] {
+                file[offset..offset + 4].copy_from_slice(&value.to_le_bytes())
+            }
+            let width = self.size.cx as usize;
+            let height = self.size.cy as usize;
+            for corner in [0, width - 1, width * (height - 1), width * height - 1] {
+                assert_eq!(data[4 * corner + 3], 0, "opaque corner in {name}");
+            }
+            for (i, px) in data.chunks_exact(4).enumerate() {
+                let x = (i % width) as f32 / width as f32;
+                let y = (i / width) as f32 / height as f32;
+                let t = (x * 3.2 + y * 1.5).sin() * 0.5 + 0.5;
+                let bg = [
+                    213. + 27. * t,
+                    141. + 56. * t + 18. * y,
+                    135. + 74. * y + 22. * x,
+                ];
+                // What the backdrop does: blur is not visible here, the tint is.
+                let bg = if crate::glass::live() {
+                    let (dark, tint, _) = crate::glass::material();
+                    bg.map(|v| v * 0.55 * (1. - tint) + if dark { 18. } else { 250. } * tint)
+                } else {
+                    bg
+                };
+                for k in 0..3 {
+                    file.push((px[k] as f32 + bg[k] * (1. - px[3] as f32 / 255.)).round() as u8);
+                }
+                file.push(255);
+            }
+            std::fs::write(name, file).unwrap()
+        }
+    }
+}
+impl Canvas<'_> {
+    /// The whole slice of the radial menu, from the hub to the rim.
+    pub fn wedge(&self, i: usize, count: usize) {
+        let step = std::f32::consts::TAU / count as f32;
+        let middle = i as f32 * step - std::f32::consts::FRAC_PI_2;
+        let side = |radius: f32| -> Vec<_> {
+            // The same gap to the neighbours all along the slice.
+            let half = step / 2. - (4. / radius).asin();
+            (0..=24)
+                .map(|k| {
+                    let (s, c) = (middle - half + 2. * half * k as f32 / 24.).sin_cos();
+                    (160. + c * radius, 160. + s * radius)
+                })
+                .collect()
+        };
+        self.segment(&side(152.), &side(64.), if count > 10 { 7. } else { 13. });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_title_is_stationary() {
+        for t in 0..100 {
+            assert_eq!(title_offset(48., 79., t as f32), 0.);
+            assert!((0.0..=35.).contains(&title_offset(114., 79., t as f32)));
+        }
+    }
+    #[test]
+    fn corners_are_cut_by_length() {
+        let line: Vec<_> = (0..=10).map(|x| (x as f32, 0.)).collect();
+        let cut = trim(&line, 2.5);
+        assert_eq!((cut[0], cut[cut.len() - 1]), ((2.5, 0.), (7.5, 0.)));
+    }
+    #[test]
+    fn chinese_uses_its_own_face() {
+        assert!(han(&"我的天空".encode_utf16().collect::<Vec<_>>()));
+        assert!(!han(&"Blue hour – 04:12".encode_utf16().collect::<Vec<_>>()));
+    }
+    #[test]
+    fn text_joins_the_pixels_below() {
+        unsafe {
+            let mut token = 0;
+            let input = GdiplusStartupInput {
+                GdiplusVersion: 1,
+                ..Default::default()
+            };
+            assert_eq!(GdiplusStartup(&mut token, &input, null_mut()).0, 0);
+            {
+                let painter = Painter::new();
+                let pixels = |c: &Canvas| {
+                    GdipFlush(c.g, FlushIntentionSync);
+                    let n = (c.size.cx * c.size.cy) as usize;
+                    std::slice::from_raw_parts(c.bits.cast::<[u8; 4]>(), n).to_vec()
+                };
+                let sound = |p: &[u8; 4]| p[..3].iter().all(|v| *v <= p[3]);
+
+                let c = painter.surface(120., 40., 2.).unwrap();
+                c.rect(0., 0., 120., 40., 4., 0x80ffffff);
+                let before = pixels(&c);
+                assert!(before.iter().all(|p| p[3] <= 0x81));
+                c.text("Blue hour", 10., 20., 100., 14., BOLD, INK, false);
+                let after = pixels(&c);
+                assert!(after.iter().all(sound));
+                assert!(after.iter().any(|p| p[3] > 200));
+                // Text only adds to what was there, and leaves the rest alone.
+                assert!(before.iter().zip(&after).all(|(a, b)| b[3] >= a[3].saturating_sub(1)));
+                assert_eq!(before[..240], after[..240]);
+
+                let c = painter.surface(120., 40., 2.).unwrap();
+                c.marquee("A long title that cannot fit in here", 40., 20., 40., 3., 14.);
+                let line = pixels(&c);
+                assert!(line.iter().all(sound));
+                assert!(line.iter().any(|p| p[3] > 200));
+                let outside = |i: usize| !(79..161).contains(&(i % 240));
+                assert!(line.iter().enumerate().all(|(i, p)| p[3] == 0 || !outside(i)));
+
+                // Neither of them came from the GDI+ fallback.
+                assert_eq!(painter.glyphs.as_ref().unwrap().drawn.get(), 2);
+            }
+            GdiplusShutdown(token);
+        }
+    }
+}

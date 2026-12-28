@@ -1,0 +1,118 @@
+# LivePixel
+
+![Music, light](docs/music-light.png)
+
+![Taskbar](docs/taskbar.png)
+
+A dynamic island, a floating taskbar with its own Start menu, a radial menu and a macro engine for Windows 11, in Rust.
+
+Portable x64 Windows 11 app built in Rust. Extract the portable ZIP into a writable folder and run **LivePixel.exe**. Keep the two UTF-8 text files beside it. The EXE also works on its own with embedded defaults. The first edit creates missing configuration files. The portable build does not change startup settings.
+
+## Three programs
+
+| Program | Source | What it is |
+| --- | --- | --- |
+| `LivePixel.exe` | `src/` | The dynamic island, radial menu, shortcuts, Chinese input and tray icon |
+| `LivePixelSettings.exe` | `src/settings.*` | The settings window (WebView2, offline) |
+| `LivePixelBar.exe` | `desktop/` | The taskbar, Start menu, Alt+Tab and quick controls |
+
+Keep all three and `WebView2Loader.dll` in one folder. `LivePixel.exe` starts the taskbar and restores the Windows one when it closes.
+
+## Glass
+
+The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar share one live glass material. Windows blurs what is behind it. LivePixel adds the lit bevel, refraction and grain. It follows the Windows light and dark theme, and turns solid when transparency effects are off. Without a compositor LivePixel paints the glass itself.
+
+| Light | Dark |
+| --- | --- |
+| ![Radial menu, light](docs/wheel-light.png) | ![Radial menu, dark](docs/wheel-dark.png) |
+
+![Claude page, dark](docs/claude-dark.png)
+
+![Settings](docs/settings-wheel.png)
+
+## Getting around
+
+- Hover over a pill to expand that screen. It starts closing 200 ms after the pointer leaves. At 100% scale the compact music pill measures 150 × 36. The single-row time, CPU and RAM display uses 226 × 36. Codex and Claude add 76 pixels each while they work. The expanded 360 × 180 panel and its action band occupy 456 × 228.
+- Middle-click the dynamic island to pin it open, and again to release it.
+- Scroll over it for master volume. On the timer page, scrolling changes the timer by one minute. Right-click it or use the tray icon for settings and **Quit LivePixel**. Hiding the dynamic island leaves global shortcuts and the radial menu enabled.
+- Hold **Mouse Forward (XButton2)** and aim. Release to fire the highlighted action. Release in the centre, press Escape or right-click beside the wheel to cancel. While LivePixel runs, this replaces the normal Forward action. Outside the ring, the nearest direction remains selected. Aim at the displayed wheel when near a screen edge.
+- Right-click a band segment to reassign it. To edit both menus or add global keyboard shortcuts, use the tray. After saving text edits, choose **Reload config**.
+- **Notification previews** shows the app, title and message of new Windows notifications for a moment on both screens. Click one to open the app it came from. Turn it off in the tray or in the settings before you share your screen. The app does not save notification content.
+
+## Panel tabs from left to right
+
+1. **Music** prioritises playing Spotify, then other playing Windows sessions, then paused sessions. Hover for transport controls. Click or drag the progress bar to seek where the player allows it. Animated bars indicate playback state. When there is no media session, the compact view shows local time, CPU and RAM.
+2. **Mixer** controls master volume and every app with sound on any active output. Spotify stays on top, followed by the apps that are playing. Scroll through longer lists. Click speaker icons to mute. The cog opens Windows output settings. Sessions of one executable share a slider.
+3. **File shelf** accepts files dropped from Explorer. Click to open, drag out to copy or right-click to remove a reference. Exit clears the shelf. No originals are deleted. Moving or removing a source breaks its reference.
+4. **Timer** has 5, 15 and 25 minute presets. Use + and −, or scroll, for one-minute steps, also while it runs. A timer started on the taskbar appears here and the other way round.
+5. **System** shows CPU and GPU with their temperatures, RAM, VRAM, storage left and network speed. Choose what is on it in the settings. RAM defaults to total physical memory in use across the machine, including Windows and system processes. GB follows the Windows binary convention. Use **Show RAM as percentage** in the tray to toggle units. The app saves changes in LivePixel.ram.txt beside the EXE. Power, battery, built-in brightness, mute and volume changes briefly replace the compact view when supported.
+6. **Codex** shows recent local tasks, elapsed time, turn and thread tokens, context usage and the last recorded limits. Arrows step through tasks. The compact view shows a mark and a token count, without prompt text. The expanded page may show thread names.
+7. **Claude** shows the same for Claude Code sessions. The limits of the plan are those the Claude app last wrote down, with the time of that reading.
+
+## OpenCapture
+
+Keep OpenCapture running and use your existing shortcuts. OpenCapture manages review and the clipboard. LivePixel watches the top level of `%USERPROFILE%\iCloudDrive\OpenCapture\Captures` and `Videos`. It adds newly appearing media files once their size stabilises. Existing files and private pending recordings are skipped. Files copied manually into those folders can appear too. Set the environment variable `OPENCAPTURE_HOME` before launch if the installation moves. The scissors action opens Captures.
+
+LivePixel can be seen in screenshots. The watcher only reads those folders. OpenCapture's own settings change only when you change them in LivePixel Settings.
+
+Captures are saved at once. To crop or discard them first, turn on **Review before saving** in LivePixel Settings. This needs an OpenCapture build that accepts a review time of zero.
+
+## Start menu answers
+
+If nothing matches what you type, Start asks a language model on this computer to define the term or answer the question. It asks when you pause, or at once when you press Enter. Type again to follow up. **Last conversation** brings it back until LivePixel closes.
+
+Install [Ollama](https://ollama.com) and a model, for example `ollama pull llama3.2`. LivePixel only connects to `127.0.0.1` and refuses models that Ollama runs in the cloud. Choose the model, or turn answers off, in **LivePixel Settings → Start menu**.
+
+## Windows shortcuts
+
+Win+Q and Win+S open Search in LivePixel. **LivePixel Settings → Windows shortcuts** can turn off other Windows key combinations while LivePixel runs. Windows does not allow this for Win+L and Ctrl+Alt+Del.
+
+## Customise the U-shaped band
+
+Choose 1–20 actions in **LivePixel.actions.txt**, one per line. Blank lines and lines starting with # are ignored. Actions and inset dividers space themselves along the curved band. Positions run down the left, across the bottom from left to right, then up the right. Use a full path without quotes, an app, a shortcut file, a folder, an HTTPS URL or a Windows URI such as `ms-settings:sound`. Special values are `captures`, `clipboard`, `notifications`, `quick`, `desktop` and `mute`. The Clipboard action opens Windows clipboard history if available.
+
+## Native Rust shortcuts and radial menu
+
+Edit **LivePixel.shortcuts.txt** in the tray. The trigger accepts `XButton2`, `XButton1`, a keyboard combination such as `Ctrl+Space`, a function key, or `off`. Use 1–16 wheel entries, starting at the top and proceeding clockwise. The eight defaults are independent of the band. With more than eight actions, each sector shows an icon and the selected name appears in the centre. The separate hotkeys section is empty until you enable examples or add your own. A line starting with # is a comment.
+
+```ini
+[hotkeys]
+Ctrl+Alt+N = open:notepad.exe
+Ctrl+Alt+G = open:https://github.com/
+Ctrl+Alt+J = open:notepad.exe | wait:800 | text:Hello from LivePixel | keys:Enter
+```
+
+Actions support `open:`, `keys:`, `text:`, `wait:` in milliseconds up to 60000 per step, `captures` and `videos`. Separate steps with a vertical bar. Send keys with Ctrl, Alt, Shift, Win, letters, digits, F1–F24, Space, Enter, Tab, Esc, arrows, Home, End, PgUp, PgDn, Insert, Delete, Backspace, VolumeUp, VolumeDown, VolumeMute, MediaPlayPause, MediaNext or MediaPrev. Keys and snippets go to the focused window when the step runs. Timing does not guarantee focus. Use trusted configs and keep passwords out of snippets. Windows can block reserved or conflicting hotkeys and input to elevated apps.
+
+This is a native Rust macro engine. It needs no AutoHotkey installation and does not interpret .ahk scripts.
+
+## Privacy, data and limits
+
+The app reads local structured Codex events and thread names from `CODEX_HOME` or `%USERPROFILE%\.codex`. It checks up to ten recent logs roughly every two seconds. For Claude it reads the counters and titles in `%USERPROFILE%\.claude\projects` and the usage history of the Claude app. It does not access API keys or request online billing data. Usage is the latest recorded snapshot for each thread. Token counts can include cached input. Context uses the last reported request count divided by the recorded context window. After five minutes without a fresh event a running task appears idle. Expired windows show that an update is due. Manual quota reset eligibility is unknown. Log format changes can affect the display.
+
+Windows topmost mode remains enabled during fullscreen use. Exclusive fullscreen, protected desktops and competing topmost windows may cover the dynamic island. Windows controls notification access. If permission is unavailable, previews remain off. Brightness events require a compatible WMI monitor. The portable build is unsigned.
+
+## Build
+
+Use Rust 1.90 or newer on Windows x64 with the MSVC build tools, or GNU Rust with MinGW binutils on PATH.
+
+```powershell
+cargo build --release --locked
+cargo test --release
+cd desktop
+cargo build --release --locked
+cargo test --release
+```
+
+Put `livepixel.exe` (as `LivePixel.exe`), `LivePixelSettings.exe` and `WebView2Loader.dll` from `target\release` together with `desktop\target\release\LivePixelBar.exe` and the two example text files. `icons.py` regenerates the icon tables from `@coolicons/svg`.
+
+Close LivePixel before the optional integration checks. They read the local Codex feed, render fixtures and move the pointer.
+
+```powershell
+cargo test --release --bin livepixel -- --include-ignored
+cargo test --release --test desktop -- --ignored --nocapture
+```
+
+## Licence and credits
+
+GPL-3.0-only, see [LICENSE](LICENSE). The taskbar in `desktop/` is a modified version of [Smooth](https://github.com/fursonek/smooth) by the Smooth contributors (GPL-3.0). Its `compose`, `motion` and `shapes` crates are MIT or Apache-2.0. Icons are from [Coolicons](Coolicons-LICENSE.txt) (MIT). Other notices are in [Third-party notices.txt](Third-party%20notices.txt).

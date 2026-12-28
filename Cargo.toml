@@ -1,0 +1,43 @@
+[package]
+name = "livepixel"
+version = "0.4.0"
+license = "GPL-3.0-only"
+edition = "2021"
+
+[dependencies]
+livepixel-compose = { path = "desktop/crates/compose" }
+livepixel-motion = { path = "desktop/crates/motion" }
+livepixel-platform = { path = "desktop/crates/platform" }
+livepixel-shapes = { path = "desktop/crates/shapes" }
+inputx-pinyin = { version = "1.4.0", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = '1'
+webview2-com = "0.39.1"
+windows-core = '0.62.2'
+windows-numerics = '0.3'
+wmi = { version = '0.18', default-features = false }
+
+[dependencies.windows]
+version = "0.62.2"
+features = [
+ "UI_Notifications_Management", "ApplicationModel", "Foundation_Collections", "Foundation", "Media_Control", "Storage_Streams",
+ "Win32_Networking_WinHttp","Win32_System_DataExchange","Win32_System_Registry","Win32_Security","Win32_Foundation", "Win32_Graphics_Gdi","Win32_Graphics_Dwm","Win32_UI_Controls", "Win32_Graphics_GdiPlus",
+ "Win32_Media_Audio_Endpoints", "Win32_System_Com_StructuredStorage",
+ "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Variant",
+ "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_WinRT", "Win32_Storage_FileSystem", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+ "System", "UI_Composition", "UI_Composition_Desktop", "Win32_System_WinRT_Composition", "Win32_System_Com",
+ "Win32_Security_Cryptography", "Win32_UI_Accessibility","Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+strip = true
+opt-level = "s"
+
+
+
+[[bin]]
+name = "LivePixelSettings"
+path = "src/settings.rs"
+
+[build-dependencies]
+winresource="0.1"

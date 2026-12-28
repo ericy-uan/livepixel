@@ -1,0 +1,15 @@
+[package]
+name = "livepixel-compose"
+description = "Glass, shadows, text and springs on the Windows compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+livepixel-shapes.workspace = true
+livepixel-motion.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
