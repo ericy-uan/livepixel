@@ -76,7 +76,10 @@ fn act(v: &mut View, m: &mut Model, k: Hit) {
         }
         Hit::Slot(i) => {
             let target = m.ring.target(i);
-            if livepixel::vault::key(target).is_some() {
+            if target == "shelf" {
+                v.page = SHELF;
+                v.offset = 0;
+            } else if livepixel::vault::key(target).is_some() {
                 m.request = Some((
                     target.to_owned(),
                     format!("Quick actions  ·  {}  ·  {}", i + 1, m.ring.info(i).0),
@@ -257,6 +260,11 @@ unsafe fn run() -> Result<()> {
             tray.add()
         }
         let cursor = shell::cursor();
+        // In a game that wants the mouse for itself, the island on its screen does not notice the pointer.
+        let game = shortcuts::excluded("pointer").then(|| shell::screen_of(GetForegroundWindow()));
+        for v in &mut views {
+            v.ignore(game.is_some_and(|g| g == v.monitor()));
+        }
         for (hwnd, id, wp, lp) in shell::pending() {
             match id {
                 WM_CLOSE => break 'pump,
@@ -295,6 +303,14 @@ unsafe fn run() -> Result<()> {
                     }
                     continue;
                 }
+                shell::SHELF => {
+                    let here = shell::screen_at(cursor);
+                    if let Some(v) = views.iter_mut().find(|v| v.monitor() == here) {
+                        m.hidden = false;
+                        v.show(SHELF);
+                    }
+                    continue;
+                }
                 shell::REVEAL => {
                     m.hidden = false;
                     continue;
@@ -322,6 +338,9 @@ unsafe fn run() -> Result<()> {
             } else {
                 cursor
             };
+            if v.ignores && matches!(id, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL) {
+                continue;
+            }
             let hit = v.hit(p, &m);
             match id {
                 WM_DROPFILES => {
@@ -492,7 +511,8 @@ unsafe fn run() -> Result<()> {
                     slide(v, &mut m, k, cursor)
                 }
             }
-            fast |= v.update(now, cursor, &m, &paint);
+            let far = POINT { x: -1_000_000, y: -1_000_000 };
+            fast |= v.update(now, if v.ignores { far } else { cursor }, &m, &paint);
             if retop || !v.shown {
                 v.raise();
             }

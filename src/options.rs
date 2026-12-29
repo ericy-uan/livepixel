@@ -98,6 +98,8 @@ impl Default for Prefs {
             exclusions: vec![
                 ("radial".into(), "VALORANT-Win64-Shipping.exe".into()),
                 ("radial".into(), "VALORANT.exe".into()),
+                ("pointer".into(), "VALORANT-Win64-Shipping.exe".into()),
+                ("pointer".into(), "VALORANT.exe".into()),
             ],
             pinyin: true,
             chinese_punctuation: true,

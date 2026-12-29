@@ -176,6 +176,10 @@ pub fn icon(h: isize) -> Option<Pixels> {
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
+/// The screen most of a window is on.
+pub fn monitor(h: isize) -> isize {
+    unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST).0 as isize }
+}
 /// Does the program in front show a menu? `known` are the windows on the taskbar, which are none.
 pub fn menu_of(process: u32, known: impl Fn(isize) -> bool) -> bool {
     let h = foreground();

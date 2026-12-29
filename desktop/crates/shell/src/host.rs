@@ -29,10 +29,10 @@ pub fn watch_owner(){
         }
     });
 }
-pub fn excluded(c:&Config)->bool{
-    if !c.bar.exceptions.iter().any(|(scope,_)| matches!(scope.as_str(),"bar"|"all")){return false}
+pub fn excluded(c:&Config,what:&str)->bool{
+    if !c.bar.exceptions.iter().any(|(scope,_)| scope==what||scope=="all"){return false}
     let pid=wins::pid(HWND(wins::foreground() as *mut _));
-    util::process_path(pid).is_some_and(|path|options::blocked(&c.bar.exceptions,"bar",&path))
+    util::process_path(pid).is_some_and(|path|options::blocked(&c.bar.exceptions,what,&path))
 }
 fn list(v:&[String])->Vec<String>{
     v.iter().map(|s|s.strip_prefix("shell:AppsFolder\\").unwrap_or(s).to_owned()).collect()

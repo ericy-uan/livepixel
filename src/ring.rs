@@ -1,5 +1,5 @@
 use crate::shell;
-use livepixel::actions::{band, OPTIONS};
+use livepixel::actions::{band, glyph, BAND, OPTIONS};
 use std::{borrow::Cow, fs};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -11,7 +11,8 @@ impl Ring {
         let slots = fs::read_to_string(livepixel::local(livepixel::BAND))
             .ok()
             .and_then(|data| band(&data))
-            .unwrap_or_else(|| OPTIONS[..8].iter().map(|o| o.2.to_string()).collect());
+            .or_else(|| band(BAND))
+            .unwrap_or_default();
         Self { slots }
     }
     pub fn target(&self, i: usize) -> &str {
@@ -34,7 +35,7 @@ impl Ring {
             return ("Fill text field".into(), "\u{e70f}");
         }
         if slot.starts_with("keys:") {
-            return ("Key combination".into(), "\u{e765}");
+            return ("Key combination".into(), glyph(slot));
         }
         if slot.starts_with("text:") {
             return ("Text snippet".into(), "\u{e8c1}");
@@ -54,7 +55,7 @@ impl Ring {
     }
     pub fn run(&self, i: usize) -> bool {
         match self.target(i) {
-            "captures" => shell::open(&crate::capture::folders()[0].to_string_lossy()),
+            "captures" => shell::open_newest(&crate::capture::folders()[0]),
             "notifications" => shell::notification_centre(),
             "settings" => {
                 shell::settings();
@@ -63,9 +64,9 @@ impl Ring {
             "desktop" => shell::shortcut(VK_D),
             "quick" => shell::shortcut(VK_A),
             "mute" => return true,
-            "videos" => shell::open(&crate::capture::folders()[1].to_string_lossy()),
+            "videos" => shell::open_newest(&crate::capture::folders()[1]),
             t if livepixel::vault::key(t).is_some() => {}
-            t if ["keys:", "open:", "wait:", "text:"]
+            t if ["keys:", "open:", "wait:", "text:", "opencapture:", "shelf"]
                 .iter()
                 .any(|prefix| t.starts_with(prefix)) =>
             {

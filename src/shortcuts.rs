@@ -125,7 +125,15 @@ fn perform(step: &str) {
             "desktop" => shell::shortcut(VK_D),
             "quick" => shell::shortcut(VK_A),
             "mute" => perform("keys:VolumeMute"),
-            "captures" => shell::open(&capture::folders()[0].to_string_lossy()),
+            "captures" => shell::open_newest(&capture::folders()[0]),
+            "shelf" => {
+                let owner = HWND(WINDOW.load(Ordering::Relaxed) as _);
+                unsafe {
+                    let _ = PostMessageW(Some(owner), shell::SHELF, WPARAM(0), LPARAM(0));
+                }
+            }
+            "opencapture:capture" => capture::ask(false),
+            "opencapture:record" => capture::ask(true),
             path => shell::open(path),
         }
     } else if let Some(combo) = step.strip_prefix("keys:") {
@@ -152,7 +160,7 @@ fn perform(step: &str) {
     {
         thread::sleep(Duration::from_millis(n.min(60000)))
     } else if step == "videos" {
-        shell::open(&capture::folders()[1].to_string_lossy())
+        shell::open_newest(&capture::folders()[1])
     }
 }
 pub fn execute(line: String) {

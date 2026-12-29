@@ -1,6 +1,7 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 pub const DEFAULT: &str = include_str!("../LivePixel.shortcuts.txt");
-pub const OPTIONS: [(&str, &str, &str); 19] = [
+pub const BAND: &str = include_str!("../LivePixel.actions.txt");
+pub const OPTIONS: [(&str, &str, &str); 22] = [
     ("Spotify", "\u{e90b}", "spotify:"),
     ("Captures", "\u{e8c6}", "captures"),
     ("Clipboard history", "\u{e77f}", "clipboard"),
@@ -20,6 +21,9 @@ pub const OPTIONS: [(&str, &str, &str); 19] = [
     ("Quick settings", "\u{e71d}", "quick"),
     ("Mute / unmute", "\u{e74f}", "mute"),
     ("Show desktop", "\u{e770}", "desktop"),
+    ("File shelf", "\u{e8b7}", "shelf"),
+    ("OpenCapture capture", "\u{e722}", "opencapture:capture"),
+    ("OpenCapture record", "\u{e714}", "opencapture:record"),
 ];
 /// The one icon an action has, in the radial menu, on the band and in the settings.
 pub fn glyph(action: &str) -> &'static str {
@@ -32,7 +36,7 @@ pub fn glyph(action: &str) -> &'static str {
         a if a.contains('|') || a.starts_with("wait:") => "\u{e917}",
         "videos" => "\u{e714}",
         "keys:Win+V" => "\u{e77f}",
-        "keys:MediaPlayPause" => "\u{e768}",
+        "keys:MediaPlayPause" => "\u{e103}",
         "keys:MediaPrev" => "\u{e892}",
         "keys:MediaNext" => "\u{e893}",
         a if a.starts_with("keys:") => "\u{e765}",

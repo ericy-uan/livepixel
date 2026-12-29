@@ -203,6 +203,8 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    /// The screen of a game that wants the mouse for itself: there the bar does not notice the pointer.
+    deaf: Option<isize>,
     pub game: bool,
     visible: bool,
     /// The player whose sound moves the bars.
@@ -313,6 +315,7 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            deaf: None,
             game: false,
             visible: true,
             listening: None,
@@ -1370,7 +1373,7 @@ impl App {
     }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
-        let on = !self.run.trial && !self.game && !crate::host::excluded(&self.st.cfg);
+        let on = !self.run.trial && !self.game && !crate::host::excluded(&self.st.cfg, "bar");
         let win_only = on && g.win_key;
         keys::WIN_ONLY.store(win_only, Relaxed);
         keys::WIN.store(false, Relaxed);
@@ -1512,6 +1515,18 @@ impl App {
     /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
+        let deaf = crate::host::excluded(&self.st.cfg, "pointer").then(|| wins::monitor(foreground));
+        if deaf.is_some() || deaf != self.deaf {
+            self.deaf = deaf;
+            if self.revealed.is_some() && self.revealed == deaf {
+                self.revealed = None;
+            }
+            // An open panel there keeps hearing the mouse.
+            let open = self.shown.panel.as_ref().map(|p| p.monitor);
+            for s in &self.screens {
+                s.vanish((self.game || deaf == Some(s.m.id)) && open != Some(s.m.id));
+            }
+        }
         // Start takes focus from the game. Keep checking the window it will return to.
         let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
         let mut covered: Vec<isize> = vec![];
@@ -1634,10 +1649,10 @@ impl App {
         (util::monitor_at(x, y) == s.m.id).then(|| s.point(x - s.m.x, 0).0)
     }
     pub fn at_edge(&self, s: &Overlay) -> bool {
-        self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))
+        self.deaf != Some(s.m.id) && self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))
     }
     fn near(&self, s: &Overlay) -> bool {
-        self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
+        self.deaf != Some(s.m.id) && self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
     }
 
     fn power(&mut self) -> bool {
@@ -1720,7 +1735,7 @@ impl App {
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
-        if self.game && matches!(what, What::Start | What::Switcher) {
+        if (self.game || self.deaf.is_some()) && matches!(what, What::Start | What::Switcher) {
             if let Some(screen) = self.screen(monitor) {
                 screen.vanish(false);
             }

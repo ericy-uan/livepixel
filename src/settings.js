@@ -107,7 +107,7 @@ function pinList(k){
     return k==='pinned'?library.pins.map(v=>v[1]):pinList('pinned').slice(0,6)
 }
 function exclusions(){
-    const types=[['radial','Radial menu'],['hotkeys','All global shortcuts'],['pinyin','Chinese input'],['bar','Taskbar shortcuts'],['all','All LivePixel shortcuts'],...config.keys.filter(v=>v[0]).map(v=>['key:'+v[0],v[0]])];
+    const types=[['radial','Radial menu'],['hotkeys','All global shortcuts'],['pinyin','Chinese input'],['bar','Taskbar shortcuts'],['pointer','Mouse on island and taskbar'],['all','All LivePixel shortcuts'],...config.keys.filter(v=>v[0]).map(v=>['key:'+v[0],v[0]])];
     const items=config.prefs.exclusions.map(([key,name],i)=>{
         const source=types.some(t=>t[0]===key)?types:[...types,[key,key.replace('key:','')]];
         return `<div class="row">${select('prefs.exclusions.'+i+'.0',key,source,'Shortcut')}${field('prefs.exclusions.'+i+'.1',name,'App.exe')}${iconButton('excludeFile:'+i,'e8b7','Choose application')}${iconButton('delExclude:'+i,'e74d','Remove rule')}</div>`
@@ -171,7 +171,7 @@ function capture(){
 }
 
 const basename=s=>s.split(/[\\/]/).pop().replace(/\.(exe|lnk)$/i,'');
-const builtins=()=>[...choices,['Recordings','\ue714','videos'],['Play / pause','\ue768','keys:MediaPlayPause'],['Previous track','\ue892','keys:MediaPrev'],['Next track','\ue893','keys:MediaNext']];
+const builtins=()=>[...choices,['Recordings','\ue714','videos'],['Play/Pause','\ue103','keys:MediaPlayPause'],['Previous track','\ue892','keys:MediaPrev'],['Next track','\ue893','keys:MediaNext']];
 function builtin(action){
     const list=builtins();
     return list.find(v=>v[2]===action)||list.find(v=>action==='open:'+v[2])||(action==='keys:Win+V'?list[2]:null);

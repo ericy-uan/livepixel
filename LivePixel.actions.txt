@@ -1,8 +1,8 @@
 spotify:
-captures
-clipboard
-explorer.exe
+Sound Mixer	ms-settings:apps-volume
+taskmgr.exe
+Captures Folder	captures
+shelf
+Clipboard	clipboard
 calc.exe
-notifications
-ms-settings:sound
-ms-settings:display
+settings

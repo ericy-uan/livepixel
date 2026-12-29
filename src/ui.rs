@@ -35,11 +35,12 @@ const TABS: [(&str, &str); 7] = [
     ("\u{e8b7}", "File shelf"),
     ("\u{e917}", "Timer"),
     ("\u{e9d9}", "System"),
-    (CHIP, "Codex"),
+    (OPENAI, "Codex"),
     // It has a mark of its own.
     ("", "Claude"),
 ];
-const CHIP: &str = "\u{e950}";
+/// The mark of OpenAI, for everything about Codex.
+const OPENAI: &str = "\u{e99a}";
 /// From one tab to the next.
 const TAB: f32 = 34.;
 /// What one AI at work takes in the compact view.
@@ -508,6 +509,8 @@ pub struct View {
     /// The state of the glass it was painted with.
     look: u64,
     pub pinned: bool,
+    /// The mouse belongs to a game on this screen.
+    pub ignores: bool,
     back: crate::backing::Backing,
     stage: Option<Stage>,
     /// Open or not, the page, and the size the glass is going to.
@@ -552,6 +555,7 @@ impl View {
             stamp: 0,
             look: 0,
             pinned: false,
+            ignores: false,
             back: Default::default(),
             stage: None,
             goal: None,
@@ -560,6 +564,25 @@ impl View {
             title: None,
             rolled: 0.,
         }
+    }
+    pub fn monitor(&self) -> windows::Win32::Graphics::Gdi::HMONITOR {
+        shell::screen_at(POINT { x: self.screen.center, y: self.screen.top })
+    }
+    pub fn ignore(&mut self, on: bool) {
+        if std::mem::replace(&mut self.ignores, on) == on {
+            return;
+        }
+        shell::untouchable(self.hwnd, on);
+        if on && self.press.take().is_some() {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            }
+        }
+    }
+    /// Open on this page, long enough for the pointer to get there.
+    pub fn show(&mut self, page: usize) {
+        (self.page, self.offset, self.opened) = (page, 0, true);
+        self.inside = Instant::now() + Duration::from_secs(3);
     }
     pub fn pos(&self) -> POINT {
         POINT {
@@ -1337,7 +1360,7 @@ fn compact(c: &Canvas, m: &Model, now: Instant) {
         for (n, (page, t)) in m.at_work().enumerate() {
             let x = if m.track.title.is_empty() { 224. } else { 148. } + WORK * n as f32;
             c.rect(x, 8., 1., 20., 0.5, FAINT);
-            mark(c, page, CHIP, x + 16., 18., 14., MINT);
+            mark(c, page, OPENAI, x + 16., 18., 14., MINT);
             let tokens = if t.turn_tokens > 0 { t.turn_tokens } else { t.tokens };
             let tokens = if tokens > 0 { count(tokens) } else { "Active".into() };
             c.text(&tokens, x + 27., 18., WORK - 28., 11., BOLD, INK, false);

@@ -1,10 +1,16 @@
-use std::{cell::RefCell, mem::size_of};
+use std::{
+    cell::RefCell,
+    mem::size_of,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
-    core::{w, Result, BOOL, HSTRING, PCWSTR},
+    core::{w, Interface, Result, BOOL, GUID, HSTRING, PCWSTR},
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{Com::*, LibraryLoader::GetModuleHandleW, Variant::VARIANT},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
@@ -15,6 +21,8 @@ pub const RELOAD: u32 = livepixel::SETTINGS_CHANGED;
 /// The taskbar changed the shared timer.
 pub const TIMER: u32 = WM_APP + 9;
 pub const REVEAL: u32 = WM_APP + 8;
+/// Open the file shelf where the pointer is.
+pub const SHELF: u32 = WM_APP + 10;
 thread_local! {static PENDING:RefCell<Vec<(HWND,u32,WPARAM,LPARAM)>>=const{RefCell::new(Vec::new())};}
 pub fn pending() -> Vec<(HWND, u32, WPARAM, LPARAM)> {
     PENDING.with(|v| v.take())
@@ -24,7 +32,7 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_DROPFILES | WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_LBUTTONDOWN
-        | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_SETTINGCHANGE | TIMER | WM_MOUSEWHEEL | WM_CAPTURECHANGED | TRAY | REVEAL
+        | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_SETTINGCHANGE | TIMER | WM_MOUSEWHEEL | WM_CAPTURECHANGED | TRAY | REVEAL | SHELF
         | RELOAD => {
             PENDING.with(|v| v.borrow_mut().push((hwnd, msg, wp, lp)));
             LRESULT(0)
@@ -136,6 +144,61 @@ pub fn try_open(path: &str) -> bool {
         )
         .0 as usize
             > 32
+    }
+}
+/// Open a folder with its newest files first. Explorer keeps that order for the folder.
+pub fn open_newest(folder: &Path) {
+    let folder = folder.to_path_buf();
+    thread::spawn(move || unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return open(&folder.to_string_lossy());
+        }
+        let before = newest_first(&folder).unwrap_or(0);
+        open(&folder.to_string_lossy());
+        let until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < until && newest_first(&folder).unwrap_or(0) <= before {
+            thread::sleep(Duration::from_millis(120));
+        }
+        CoUninitialize();
+    });
+}
+/// Sort every open window of this folder by date, newest first. Says how many there are.
+unsafe fn newest_first(folder: &Path) -> Result<usize> {
+    const MODIFIED: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 14 };
+    let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
+    let mut count = 0;
+    for i in 0..windows.Count()? {
+        let sorted = || -> Result<bool> {
+            let browser: IShellBrowser = windows.Item(&VARIANT::from(i))?.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
+            let view: IFolderView2 = browser.QueryActiveShellView()?.cast()?;
+            let place = view.GetFolder::<IPersistFolder2>()?.GetCurFolder()?;
+            let mut name = [0u16; 1024];
+            let known = SHGetPathFromIDListEx(place, &mut name, GPFIDL_DEFAULT).as_bool();
+            CoTaskMemFree(Some(place as _));
+            let len = name.iter().position(|c| *c == 0).unwrap_or(0);
+            if !known || PathBuf::from(String::from_utf16_lossy(&name[..len])) != folder {
+                return Ok(false);
+            }
+            view.SetSortColumns(&[SORTCOLUMN { propkey: MODIFIED, direction: SORT_DESCENDING }])?;
+            Ok(true)
+        };
+        count += sorted().unwrap_or(false) as usize
+    }
+    Ok(count)
+}
+/// The screen a window is on.
+pub fn screen_of(hwnd: HWND) -> HMONITOR {
+    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+}
+pub fn screen_at(p: POINT) -> HMONITOR {
+    unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) }
+}
+/// Let the mouse through to whatever is below, or not.
+pub fn untouchable(hwnd: HWND, on: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let bit = WS_EX_TRANSPARENT.0 as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { style | bit } else { style & !bit });
     }
 }
 /// Our own settings.
@@ -269,4 +332,11 @@ impl Drop for Tray {
             let _ = DestroyIcon(self.0.hIcon);
         }
     }
+}
+
+#[test]
+#[ignore = "opens an Explorer window on the folder in LIVEPIXEL_FOLDER"]
+fn opens_newest_first() {
+    open_newest(Path::new(&std::env::var("LIVEPIXEL_FOLDER").unwrap()));
+    thread::sleep(Duration::from_secs(5));
 }

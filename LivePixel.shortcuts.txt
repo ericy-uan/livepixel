@@ -4,14 +4,14 @@ trigger = XButton2
 
 # Set 1 to 16 wheel entries clockwise from the top. Format is Name = action.
 [wheel]
-Explorer = open:explorer.exe
-Snip folder = captures
-Calculator = open:calc.exe
+Capture = opencapture:capture
+Record = opencapture:record
 Clipboard = keys:Win+V
-Play / pause = keys:MediaPlayPause
-Settings = open:ms-settings:
-Notepad = open:notepad.exe
-Task Manager = open:taskmgr.exe
+Play/Pause = keys:MediaPlayPause
+Settings = settings
+Spotify = spotify:
+File Explorer = open:explorer.exe
+Captures Folder = captures
 
 # Uncomment a line below to enable a shortcut. Use | to chain actions.
 [hotkeys]

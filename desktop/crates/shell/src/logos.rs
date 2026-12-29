@@ -34,6 +34,9 @@ pub fn logo(ui: &Ui, maker: &str, r: Rect) {
     if !ui.p.sees(r) {
         return;
     }
+    if maker.eq_ignore_ascii_case("codex") {
+        return ui.p.icon('\u{e99a}', r, r.w / 1.16, ui.c.text);
+    }
     // Asking for a missing icon also has it loaded.
     match app_id(ui.st, maker).and_then(|id| ui.st.icon(&id)) {
         Some(b) => ui.p.image_fit(&b, r, 1.0),

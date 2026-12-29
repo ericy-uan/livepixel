@@ -87,6 +87,8 @@ mod tests {
             "VALORANT-Win64-Shipping.exe"
         ));
         assert!(!blocked(&p.exclusions, "radial", "valorant-installer.exe"));
+        assert!(blocked(&p.exclusions, "pointer", "VALORANT-Win64-Shipping.exe"));
+        assert!(!blocked(&p.exclusions, "pointer", "Spotify.exe"));
         p.exclusions
             .push(("key:Ctrl+F9".into(), "Calculator".into()));
         assert!(blocked(&p.exclusions, "key:ctrl+f9", "calculator.exe"));
