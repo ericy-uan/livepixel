@@ -150,6 +150,10 @@ impl Backing {
     pub fn made(&self) -> u64 {
         self.made
     }
+    #[cfg(test)]
+    pub fn window(&self) -> Option<HWND> {
+        self.pane.as_ref().map(|p| p.hwnd)
+    }
     pub fn glass(&self) -> Option<&Glass> {
         self.pane.as_ref().map(|p| &p.glass)
     }
@@ -179,6 +183,14 @@ impl Backing {
         if new {
             self.pane = unsafe { Self::create(content, shape, scale, look) }.ok();
             self.made += 1;
+            // Made now, or the first opening would stop for each of them.
+            if let Some(p) = self.pane.as_mut().filter(|_| way.from.is_none()) {
+                for corner in [18, 30, 41] {
+                    if !p.shadows.iter().any(|s| s.0 == corner) {
+                        p.shadows.extend(style(corner, scale).ok().map(|s| (corner, s)))
+                    }
+                }
+            }
         }
         let Some(p) = &mut self.pane else {
             // Painted glass takes over for the rest of this run.

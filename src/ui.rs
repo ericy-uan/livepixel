@@ -1,8 +1,9 @@
-use crate::{backing::Way, stage::{Bars, Entry, Stage}};
-use livepixel_motion::Motion;
+use crate::{backing::Way, stage::{Bars, Entry, Paper, Stage}};
+use livepixel_motion::Spring;
+use livepixel_shapes::color;
 use windows::Win32::Foundation::RECT;
 use crate::{
-    activity::{self, count, Task},
+    activity::{self, count, Feed},
     alerts::*,
     capture,
     clock::*,
@@ -45,10 +46,8 @@ const OPENAI: &str = "\u{e99a}";
 const TAB: f32 = 34.;
 /// What one AI at work takes in the compact view.
 const WORK: f32 = 76.;
-/// The pages that show one task at a time.
-pub fn ai(page: usize) -> bool {
-    page == CODEX || page == CLAUDE
-}
+/// The middle of the open island, where the pages change: left, top, right, bottom.
+const MIDDLE: [f32; 4] = [48., 42., 408., 182.];
 /// Where every slider of the mixer starts.
 pub const MIX_X: f32 = 52.;
 /// How long they are.
@@ -76,8 +75,8 @@ pub enum Alert {
 }
 pub struct Model {
     /// Of Codex and of Claude, in the order of their tabs.
-    pub tasks: [Vec<Task>; 2],
-    activity: [std::sync::mpsc::Receiver<Vec<Task>>; 2],
+    pub feeds: [Feed; 2],
+    activity: [std::sync::mpsc::Receiver<Feed>; 2],
     working: [bool; 2],
     pub incoming: std::sync::mpsc::Receiver<String>,
     pub sys: Services,
@@ -104,7 +103,7 @@ pub struct Model {
     measured: Instant,
     /// CPU and RAM were on screen since the last poll.
     seen: Cell<bool>,
-    /// What the time itself changes on screen: the clock, the timer, running tasks and limits that ran out.
+    /// What the time itself changes on screen: the clock, the timer, tasks gone quiet and limits that ran out.
     minute: String,
     left: u64,
     aged: (usize, usize),
@@ -120,7 +119,7 @@ impl Model {
     pub fn new() -> Self {
         let now = Instant::now();
         Self {
-            tasks: [vec![], vec![]],
+            feeds: Default::default(),
             activity: [activity::watch(), activity::watch_claude()],
             working: [false; 2],
             incoming: capture::watch(),
@@ -201,10 +200,10 @@ impl Model {
             }
         }
         for (i, done) in ["Codex  ·  Task updated", "Claude  ·  Task updated"].iter().enumerate() {
-            while let Ok(list) = self.activity[i].try_recv() {
-                self.tasks[i] = if self.prefs.codex { list } else { vec![] };
+            while let Ok(feed) = self.activity[i].try_recv() {
+                self.feeds[i] = if self.prefs.codex { feed } else { Feed::default() };
                 // A long step without news is not the end of it.
-                let running = self.tasks[i].first().is_some_and(|t| t.status == "Running");
+                let running = self.feeds[i].tasks.iter().any(|t| t.status == "Running");
                 if std::mem::replace(&mut self.working[i], running) && !running && self.prefs.codex {
                     self.message(done)
                 }
@@ -306,13 +305,12 @@ impl Model {
             }
             self.battery = p;
             let unix = activity::epoch();
-            let tasks = || self.tasks.iter().flatten();
-            let limits = tasks().flat_map(|t| t.limits.iter().flatten());
+            let limits = self.feeds.iter().flat_map(|f| f.limits.iter().flatten());
             let aged = (
-                tasks().filter(|t| t.running()).count(),
+                self.feeds.iter().map(Feed::running).sum(),
                 limits.filter(|l| l.reset <= unix).count(),
             );
-            if aged.0 > 0 || aged != self.aged {
+            if aged != self.aged {
                 self.aged = aged;
                 self.revision += 1
             }
@@ -378,6 +376,16 @@ impl Model {
             (if self.percent { part(v).0 } else if gb < 99.5 { format!("{gb:.1} GB") } else { format!("{gb:.0} GB") }, Some(v))
         };
         let (mut second, mut heat, mut color) = (None, None, INK);
+        // The same pictures as on the taskbar.
+        let icon = match key {
+            "cpu" => "cpu",
+            "gpu" | "vram" => "graphics-card",
+            "ram" => "server",
+            "network" => "network",
+            "disk" | "activity" => "hard-drive",
+            "battery" => "battery-full",
+            _ => "clock",
+        };
         let (name, (value, level)) = match key {
             "cpu" => {
                 heat = r.cpu_heat;
@@ -392,8 +400,8 @@ impl Model {
             "vram" => ("VRAM", r.vram.map_or_else(none, bytes)),
             "ram" => ("RAM", (self.stats.memory(self.percent), Some(self.stats.ram as f32 / 100.))),
             "network" => {
-                second = Some(format!("↑ {}", monitor::speed(r.up)));
-                ("Network", (format!("↓ {}", monitor::speed(r.down)), None))
+                second = Some(monitor::speed(r.up));
+                ("Network", (monitor::speed(r.down), None))
             }
             "disk" => (
                 "Storage",
@@ -409,15 +417,24 @@ impl Model {
             "battery" => ("Battery", self.battery.battery.map_or_else(none, |v| part(v as f32 / 100.))),
             _ => ("Uptime", (monitor::uptime(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }), None)),
         };
-        Stat { name, value, level, second, heat, color }
+        Stat { name, icon, value, level, second, heat, color }
     }
-    /// The tasks of one page.
-    fn page(&self, page: usize) -> &[Task] {
-        page.checked_sub(CODEX).and_then(|i| self.tasks.get(i)).map_or(&[], |t| t)
+    /// Which AI is working right now, and the tokens of what it is doing.
+    fn at_work(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.feeds.iter().enumerate().filter(|(_, f)| f.running() > 0).map(|(i, f)| {
+            let tokens = f.tasks.iter().filter(|t| t.running()).map(|t| if t.turn_tokens > 0 { t.turn_tokens } else { t.tokens }).sum();
+            (CODEX + i, tokens)
+        })
     }
-    /// Which AI is working right now, and on what.
-    fn at_work(&self) -> impl Iterator<Item = (usize, &Task)> {
-        self.tasks.iter().enumerate().filter_map(|(i, list)| Some((CODEX + i, list.iter().find(|t| t.running())?)))
+    /// What the bars of the music are painted in: the colours of the cover, or `calm` without any.
+    fn tones(&self, calm: u32) -> [u32; 2] {
+        let Some(tones) = self.cover.as_ref().and_then(|c| c.tones) else {
+            return [crate::glass::neutral(calm) & 0xffffff; 2];
+        };
+        tones.map(|c| {
+            let c = if crate::glass::dark() { c } else { color::dusky(c) };
+            [c.r, c.g, c.b].iter().fold(0, |all, v| all << 8 | (v.clamp(0., 1.) * 255.).round() as u32)
+        })
     }
     pub fn compact_size(&self) -> (f32, f32) {
         match self.event {
@@ -440,10 +457,11 @@ impl Model {
 
 struct Stat {
     name: &'static str,
+    icon: &'static str,
     value: String,
     /// 0-1, for the bar.
     level: Option<f32>,
-    /// A line in place of the bar.
+    /// What goes out, in place of the bar; `value` is what comes in.
     second: Option<String>,
     /// Degrees Celsius.
     heat: Option<f32>,
@@ -521,6 +539,23 @@ pub struct View {
     /// A title too long for its place, and how far it was moved when last painted.
     title: Option<(f32, f32)>,
     rolled: f32,
+}
+/// The glass on its way: opening lands softly and hardly swings, closing never does.
+fn journey(open: bool, m: &Model) -> Option<Spring> {
+    m.prefs.motion.then(|| if open { Spring::new(13.5, 0.9) } else { Spring::new(17., 1.) })
+}
+/// From page to page.
+const SIDEWAYS: Spring = Spring::new(19., 1.);
+/// A piece of a painted surface.
+fn piece((w, h, px): (u32, u32, Vec<u8>), [left, top, right, bottom]: [f32; 4], scale: f32) -> Paper {
+    let edge = |v: f32, most: u32| ((v * scale).round() as u32).min(most) as usize;
+    let (x0, x1, y0, y1) = (edge(left, w), edge(right, w), edge(top, h), edge(bottom, h));
+    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+    for y in y0..y1 {
+        let row = y * w as usize;
+        out.extend_from_slice(&px[(row + x0) * 4..(row + x1) * 4])
+    }
+    Paper { frame: None, body: ((x1 - x0) as u32, (y1 - y0) as u32, out), at: (x0 as f32, y0 as f32) }
 }
 fn spring(value: &mut f32, velocity: &mut f32, target: f32, dt: f32) {
     let step = dt / 4.;
@@ -630,9 +665,6 @@ impl View {
             >= Duration::from_millis(m.prefs.close_delay as u64)
         {
             self.opened = false
-        }
-        if ai(self.page) {
-            self.offset = self.offset.min(m.page(self.page).len().saturating_sub(1))
         }
         if self.page == MIXER {
             self.offset = self.offset.min(m.rows.len().saturating_sub(MIX_ROWS))
@@ -760,10 +792,11 @@ impl View {
         let elapsed = now.duration_since(m.track_time).as_secs_f32();
         let rolled = |t: Option<(f32, f32)>| t.map_or(0., |(full, wide)| (crate::draw::title_offset(full, wide, elapsed) * scale).round());
         let rolls = active && now.duration_since(self.last_draw).as_millis() >= 48 && rolled(self.title) != self.rolled;
-        let redraw = fresh || lit || self.hover != hover || self.stamp != m.revision || rolls;
+        // A title passing by leaves everything around it as it is.
+        let around = fresh || lit || self.hover != hover || self.stamp != m.revision;
+        let redraw = around || rolls;
         self.hover = hover;
         if redraw {
-            let motion = Motion { reduced: !m.prefs.motion, ..Default::default() };
             let was = self.goal;
             let resized = anew || was.is_none_or(|g| g.2 != goal.2);
             if resized {
@@ -776,7 +809,7 @@ impl View {
                 let way = Way {
                     anchor: (0.5, 0.),
                     from: None,
-                    spring: if self.opened { motion.panel() } else { motion.retreat() },
+                    spring: journey(self.opened, m),
                 };
                 if !self.back.glide(self.hwnd, self.pos(), (self.w, self.h), (self.h / 2.).min(crate::glass::RADIUS), scale, way) {
                     self.stage = None;
@@ -785,6 +818,12 @@ impl View {
             }
             if self.stage.as_ref().is_none_or(|s| s.stale(&self.back)) {
                 self.stage = Stage::new(&self.back)
+            }
+            let mut frame = None;
+            if self.opened && around {
+                let Some(c) = paint.surface(self.w, self.h, scale) else { return false };
+                self.frame(&c, m);
+                frame = Some(c.lit(self.glow));
             }
             let Some(c) = paint.surface(self.w, self.h, scale) else { return false };
             // The bars move on a layer of their own, so what they need is laid down here.
@@ -796,7 +835,8 @@ impl View {
                 }
             }
             if self.opened {
-                self.panel(&c, m, now)
+                c.shift(MIDDLE[0], 0.);
+                self.middle(&c, m, now)
             } else {
                 compact(&c, m, now)
             }
@@ -804,28 +844,28 @@ impl View {
             self.rolled = rolled(self.title);
             let ink = c.lit(self.glow);
             drop(c);
+            let area = if self.opened { MIDDLE } else { [0., 0., self.w + 1., self.h + 1.] };
+            let paper = Paper { frame, ..piece(ink, area, scale) };
             let light = resized.then(|| paint.surface(self.w, self.h, scale)).flatten().map(|c| {
                 c.pill(self.w, self.h);
                 c.pixels()
             });
             if let Some(s) = &mut self.stage {
-                let done = if fresh {
-                    let entry = Entry {
-                        motion,
-                        // Opening uncovers the page as the glass grows; closing lets the glass get small first.
-                        after: Duration::from_millis(match was {
-                            Some((true, ..)) if !self.opened => 90,
-                            Some((false, ..)) if self.opened => 45,
-                            _ => 0,
-                        }),
-                        slide: match was {
-                            Some((true, from, _)) if self.opened && from != self.page => 18. * scale * if self.page > from { 1. } else { -1. },
-                            _ => 0.,
-                        },
+                let turned = was.filter(|g| !anew && !resized && g.0 && self.opened && g.1 != self.page);
+                let done = if let Some((_, from, _)) = turned {
+                    s.slide(&paper, if self.page > from { 1. } else { -1. }, m.prefs.motion.then_some(SIDEWAYS))
+                } else if fresh {
+                    let time = |ms| Duration::from_millis(if m.prefs.motion { ms } else { 0 });
+                    let was_open = was.is_some_and(|g| g.0);
+                    // Opening, the page grows along with the glass; closing lets the glass get small first.
+                    let entry = match (was_open, self.opened) {
+                        (false, true) => Entry { enter: time(260), leave: time(120), after: time(30), from: 0.92, spring: journey(true, m) },
+                        (true, false) => Entry { enter: time(180), leave: time(110), after: time(90), from: 1., spring: None },
+                        _ => Entry { enter: time(150), leave: time(80), after: Duration::ZERO, from: 1., spring: None },
                     };
-                    s.turn(&self.back, &ink, light.as_ref(), &entry)
+                    s.turn(&self.back, &paper, light.as_ref(), &entry)
                 } else {
-                    s.paint(&ink)
+                    s.paint(&paper)
                 };
                 if done.is_err() {
                     // The graphics device went away: all of it is made again.
@@ -835,6 +875,9 @@ impl View {
                     self.stage = None
                 }
             }
+            if anew && !self.opened {
+                self.rehearse(paint, m)
+            }
             self.goal = Some(goal);
             self.last_draw = now;
             self.stamp = m.revision;
@@ -843,7 +886,7 @@ impl View {
         let mut dancing = false;
         if let Some(s) = &mut self.stage {
             let music = m.prefs.bars && !m.track.title.is_empty();
-            let bars = |x: f32, middle: f32, tall: f32, step: f32, wide: f32, n, color| Bars { x: x * scale, middle: middle * scale, tall: tall * scale, step: step * scale, wide: wide * scale, n, color };
+            let bars = |x: f32, middle: f32, tall: f32, step: f32, wide: f32, n, calm| Bars { x: x * scale, middle: middle * scale, tall: tall * scale, step: step * scale, wide: wide * scale, n, tones: m.tones(calm) };
             let want = match (self.opened, self.page, music) {
                 (true, MUSIC, true) => Some(bars(330., 78., 50., 4.7, 2.8, 13, INK)),
                 (false, _, true) if m.event.is_none() => Some(bars(122., 18., 21., 4., 2.5, 5, ACCENT)),
@@ -864,7 +907,20 @@ impl View {
     pub fn hide(&mut self) {
         self.back.hide()
     }
+    /// Paints the open island once for nobody. Its edge, fonts and icons are made then, not while it opens.
+    fn rehearse(&self, paint: &Painter, m: &Model) {
+        if let Some(c) = paint.surface(WIDTH, HEIGHT, self.screen.scale) {
+            c.pill(WIDTH, HEIGHT);
+            self.panel(&c, m, Instant::now());
+            c.lit(self.glow);
+        }
+    }
     fn panel(&self, c: &Canvas, m: &Model, now: Instant) {
+        self.frame(c, m);
+        self.middle(c, m, now)
+    }
+    /// What stays from page to page: the actions around the edge and the tabs. Leaves the canvas at the middle.
+    fn frame(&self, c: &Canvas, m: &Model) {
         // Continuous U-shaped surround. Space the actions along the two arcs and three straight segments.
         c.inset();
         let n = m.ring.slots.len();
@@ -935,13 +991,15 @@ impl View {
             },
             true,
         );
-
+    }
+    /// The page itself.
+    fn middle(&self, c: &Canvas, m: &Model, now: Instant) {
         match self.page {
             MUSIC => self.music(c, m, now),
             MIXER => self.mixer(c, m),
             SHELF => self.shelf(c, m),
             TIMER => self.timing(c, m, now),
-            CODEX | CLAUDE => self.agent(c, m.page(self.page)),
+            CODEX | CLAUDE => self.agent(c, &m.feeds[self.page - CODEX]),
             _ => self.stats(c, m),
         }
     }
@@ -959,125 +1017,35 @@ impl View {
             if hot { ACCENT } else { INK },
         );
     }
-    /// One task of Codex or Claude.
-    fn agent(&self, c: &Canvas, tasks: &[Task]) {
-        let Some(t) = tasks.get(self.offset) else {
-            c.text(
-                &format!("No {} activity", TABS[self.page].1),
-                10.,
-                106.,
-                340.,
-                15.,
-                BOLD,
-                DIM,
-                true,
-            );
+    /// Everything Codex or Claude does, in one view.
+    fn agent(&self, c: &Canvas, f: &Feed) {
+        if f.tasks.is_empty() && f.month.tokens == 0 {
+            c.text(&format!("No {} activity", TABS[self.page].1), 10., 106., 340., 15., BOLD, DIM, true);
             return;
+        }
+        let running = match f.running() {
+            0 => "No task running".to_string(),
+            1 => "1 task running".into(),
+            n => format!("{n} tasks running"),
         };
-        c.text(&t.name, 15., 64., 264., 14., BOLD, INK, false);
-        c.text(
-            &format!("{}/{}", self.offset + 1, tasks.len()),
-            277.,
-            64.,
-            44.,
-            11.,
-            REG,
-            DIM,
-            true,
-        );
-        let age = (if t.running() {
-            activity::epoch()
-        } else {
-            t.finished
-        })
-        .saturating_sub(t.started);
-        let mut line = format!(
-            "{}   ·   {}",
-            t.state(),
-            if t.turn_tokens > 0 {
-                format!("{} this turn", count(t.turn_tokens))
-            } else if t.tokens > 0 {
-                format!("{} tokens", count(t.tokens))
-            } else {
-                "No usage".into()
-            }
-        );
-        if age > 0 && t.started > 0 {
-            line.push_str(&format!("   ·   {}", format_time(age)))
+        for (x, name, value) in [(15., "Tokens today", count(f.today.tokens)), (133., "API cost today", f.today.money())] {
+            c.text(name, x, 54., 112., 11., REG, DIM, false);
+            c.text(&value, x, 74., 116., 21., BOLD, INK, false);
         }
-        c.text(
-            &line,
-            15.,
-            86.,
-            303.,
-            12.,
-            BOLD,
-            if t.running() { MINT } else { DIM },
-            false,
-        );
-        if t.context > 0 {
-            c.text(
-                &format!(
-                    "Thread {}    ·    Context {:.0}%",
-                    count(t.tokens),
-                    100. * t.used as f64 / t.context as f64
-                ),
-                15.,
-                108.,
-                187.,
-                11.,
-                REG,
-                DIM,
-                false,
-            );
-            c.bar(
-                205.,
-                108.,
-                97.,
-                t.used as f32 / t.context as f32,
-                ACCENT,
-                false,
-            );
-        } else if t.used > 0 {
-            // Claude does not say how much would fit.
-            c.text(&format!("Session {}    ·    Context {}", count(t.tokens), count(t.used)), 15., 108., 303., 11., REG, DIM, false);
-        }
-        for (i, l) in t.limits.iter().enumerate() {
-            let y = 130. + 22. * i as f32;
-            if let Some(l) = l {
-                c.text(
-                    &l.label(),
-                    15.,
-                    y,
-                    139.,
-                    11.5,
-                    BOLD,
-                    if l.used >= 85. { signal(100., 1., 2., INK) } else { ACCENT },
-                    false,
-                );
-                c.text(&l.reset_time(), 161., y, 151., 11.5, REG, INK, false);
-            } else {
-                c.text(
-                    if i == 0 {
-                        "Short-term limit unavailable"
-                    } else {
-                        "Weekly limit unavailable"
-                    },
-                    15.,
-                    y,
-                    293.,
-                    11.,
-                    REG,
-                    DIM,
-                    false,
-                )
-            }
-        }
-        if self.offset > 0 {
-            self.button(c, Hit::Up, 333., 64., "\u{e70e}", false)
-        }
-        if self.offset + 1 < tasks.len() {
-            self.button(c, Hit::Down, 333., 151., "\u{e70d}", false)
+        c.right(&running, 345., 54., 100., 11., BOLD, if f.running() > 0 { MINT } else { DIM });
+        c.text(&format!("Last 30 days  ·  {} tokens  ·  {}", count(f.month.tokens), f.month.money()), 15., 97., 330., 11., REG, DIM, false);
+        for (i, l) in f.limits.iter().enumerate() {
+            let y = 120. + 30. * i as f32;
+            let Some(l) = l else {
+                c.text(if i == 0 { "5 h limit not known" } else { "Week limit not known" }, 15., y, 330., 11.5, REG, DIM, false);
+                continue;
+            };
+            let left = l.left();
+            let color = if left.is_some_and(|v| v <= 15.) { signal(100., 1., 2., INK) } else { INK };
+            c.text(&l.name(), 15., y, 44., 11.5, BOLD, INK, false);
+            c.text(&l.share(), 59., y, 110., 11.5, BOLD, color, false);
+            c.right(&l.reset_time(), 345., y, 170., 11.5, REG, DIM);
+            c.bar(17., y + 13., 327., left.unwrap_or(0.) as f32 / 100., if color == INK { ACCENT } else { color }, false);
         }
     }
     fn music(&self, c: &Canvas, m: &Model, now: Instant) {
@@ -1100,7 +1068,7 @@ impl View {
         for i in 0..if m.prefs.bars && !crate::glass::live() { 13 } else { 0 } {
             let p = i as f32;
             let height = 3. + 47. * m.levels[i];
-            c.rect(282. + p * 4.7, 78. - height / 2., 2.8, height, 1.4, INK);
+            c.rect_raw(282. + p * 4.7, 78. - height / 2., 2.8, height, 1.4, blend(m.tones(INK), p / 12.));
         }
         c.bar(
             61.,
@@ -1175,17 +1143,17 @@ impl View {
             let x = 16. + (wide + 22.) * (i % cols) as f32;
             let y = top + step * (i / cols) as f32;
             let s = m.stat(key);
-            c.text(s.name, x - 2., y + 11., wide * 0.6, 12., BOLD, DIM, false);
+            c.icon(s.icon, x + 7., y + 11., 14., DIM);
+            // Three columns leave no room for a name; the picture says it.
+            if cols < 3 {
+                c.text(s.name, x + 17., y + 11., wide * 0.55, 12., BOLD, DIM, false);
+            }
             match &s.second {
-                // Three columns leave no room for a name and a speed side by side.
-                Some(second) if cols == 3 => {
-                    let short = |t: &str| t.replace(" ", "").replace("b/s", "");
-                    let both = format!("{}  {}", short(&s.value), short(second));
-                    c.right(&both, x + wide, y + 27., wide, 12., BOLD, INK)
-                }
                 Some(second) => {
-                    c.right(&s.value, x + wide, y + 11., wide * 0.75, 12.5, BOLD, INK);
-                    c.right(second, x + wide, y + 27., wide, 12.5, BOLD, INK)
+                    for (v, y, down) in [(&s.value, y + 11., true), (second, y + 27., false)] {
+                        arrow(c, x + wide - 73., y, down, if down { ACCENT } else { MINT });
+                        c.right(v, x + wide, y, 70., 12., BOLD, INK)
+                    }
                 }
                 None => c.right(if cols == 3 { s.value.trim_end_matches(" left") } else { &s.value }, x + wide, y + 11., wide * 0.75, 12.5, BOLD, s.color),
             }
@@ -1331,10 +1299,29 @@ fn mix_row(y: f32) -> Option<usize> {
     let n = ((y - MIX_TOP) / MIX_STEP).floor();
     (0. ..=MIX_ROWS as f32).contains(&n).then_some(n as usize)
 }
+/// Up or down, drawn as on the taskbar.
+fn arrow(c: &Canvas, x: f32, y: f32, down: bool, color: u32) {
+    let way = if down { 5. } else { -5. };
+    c.line(x, y - way, x, y + way, color, 1.3);
+    for side in [-3.4, 3.4] {
+        c.line(x + side, y + way * 0.35, x, y + way, color, 1.3)
+    }
+}
+/// Between two colours.
+fn blend([a, b]: [u32; 2], t: f32) -> u32 {
+    let part = |s: u32| ((a >> s & 255) as f32 + ((b >> s & 255) as f32 - (a >> s & 255) as f32) * t).round() as u32;
+    0xff000000 | part(16) << 16 | part(8) << 8 | part(0)
+}
 /// The picture of a page.
 fn mark(c: &Canvas, page: usize, icon: &str, x: f32, y: f32, px: f32, color: u32) {
     if page == CLAUDE {
-        c.spark(x, y, px, color)
+        // As on the taskbar: the picture of the app itself.
+        let app = mixer::claude();
+        if app.is_some() {
+            c.art(app, (x - px / 2.).round(), (y - px / 2.).round(), px)
+        } else {
+            c.spark(x, y, px, color)
+        }
     } else {
         c.icon(icon, x, y, px, color)
     }
@@ -1357,11 +1344,10 @@ fn compact(c: &Canvas, m: &Model, now: Instant) {
         );
     }
     if m.event.is_none() {
-        for (n, (page, t)) in m.at_work().enumerate() {
+        for (n, (page, tokens)) in m.at_work().enumerate() {
             let x = if m.track.title.is_empty() { 224. } else { 148. } + WORK * n as f32;
             c.rect(x, 8., 1., 20., 0.5, FAINT);
             mark(c, page, OPENAI, x + 16., 18., 14., MINT);
-            let tokens = if t.turn_tokens > 0 { t.turn_tokens } else { t.tokens };
             let tokens = if tokens > 0 { count(tokens) } else { "Active".into() };
             c.text(&tokens, x + 27., 18., WORK - 28., 11., BOLD, INK, false);
         }
@@ -1392,14 +1378,7 @@ fn compact(c: &Canvas, m: &Model, now: Instant) {
             let few = crate::wave::few(&m.levels);
             for i in 0..if m.prefs.bars && !crate::glass::live() { 5 } else { 0 } {
                 let height = 2.6 + 18.4 * few[i];
-                c.rect(
-                    122. + i as f32 * 4.,
-                    18. - height / 2.,
-                    2.5,
-                    height,
-                    1.25,
-                    ACCENT,
-                )
+                c.rect_raw(122. + i as f32 * 4., 18. - height / 2., 2.5, height, 1.25, blend(m.tones(ACCENT), i as f32 / 4.))
             }
         }
         _ => {
@@ -1408,26 +1387,10 @@ fn compact(c: &Canvas, m: &Model, now: Instant) {
                 c.line(x, 11., x, 25., 0x5522374c, 1.);
                 c.line(x + 1., 11., x + 1., 25., 0xc8ffffff, 1.);
             }
-            c.text(
-                &format!("CPU {}%", m.stats.cpu),
-                63.,
-                18.,
-                67.,
-                12.,
-                BOLD,
-                INK,
-                true,
-            );
-            c.text(
-                &format!("RAM {}", m.stats.memory(m.percent)),
-                132.,
-                18.,
-                89.,
-                12.,
-                BOLD,
-                INK,
-                true,
-            );
+            c.icon("cpu", 76., 18., 14., DIM);
+            c.text(&format!("{}%", m.stats.cpu), 86., 18., 42., 12.5, BOLD, INK, false);
+            c.icon("server", 146., 18., 14., DIM);
+            c.text(&m.stats.memory(m.percent), 156., 18., 64., 12.5, BOLD, INK, false);
         }
     }
 }
@@ -1527,17 +1490,6 @@ fn hit(x: f32, y: f32, page: usize, off: usize, m: &Model) -> Hit {
                     163..=200 => Hit::Mute,
                     201..=342 => Hit::Volume,
                     _ => Hit::None,
-                };
-            }
-        }
-        CODEX | CLAUDE => {
-            if x > 315. {
-                return if y < 85. && off > 0 {
-                    Hit::Up
-                } else if y > 130. && off + 1 < m.page(page).len() {
-                    Hit::Down
-                } else {
-                    Hit::None
                 };
             }
         }
@@ -1688,40 +1640,13 @@ fn render_fixtures() {
             crate::fill::fixture(&paint);
             let mut m = Model::new();
             let now = Instant::now();
-            m.tasks[1] = vec![Task {
-                name: "Tidy up the taskbar".into(),
-                status: "Running".into(),
-                updated: activity::epoch(),
-                started: activity::epoch() - 754,
-                tokens: 91_300_000,
-                turn_tokens: 12_400_000,
-                used: 143_000,
-                limits: [(88., 300), (14., 10080)].map(|(used, minutes)| Some(activity::Limit { used, minutes, reset: 0, seen: activity::epoch() - 900 })),
-                ..Default::default()
-            }];
-            m.tasks[0] = vec![Task {
-                name: "Build LivePixel".into(),
-                status: "Running".into(),
-                updated: activity::epoch(),
-                tokens: 47200,
-                used: 12700,
-                context: 128000,
-                limits: [
-                    Some(activity::Limit {
-                        used: 22.,
-                        minutes: 300,
-                        reset: activity::epoch() + 4400,
-                        seen: 0,
-                    }),
-                    Some(activity::Limit {
-                        used: 17.,
-                        minutes: 10080,
-                        reset: activity::epoch() + 345600,
-                        seen: 0,
-                    }),
-                ],
-                ..Default::default()
-            }];
+            let sum = |tokens, cost| crate::usage::Sum { tokens, cost, more: false };
+            let limit = |used, minutes, after: u64, about| Some(crate::usage::Limit { used: Some(used), minutes, reset: activity::epoch() + after, about, guess: about, seen: activity::epoch() });
+            let task = |status: &str, turn_tokens| activity::Task { status: status.into(), turn_tokens, tokens: turn_tokens, updated: activity::epoch(), ..Default::default() };
+            m.feeds = [
+                Feed { tasks: vec![task("Running", 47_200), task("Done", 9_000)], limits: [limit(22., 300, 4400, false), limit(17., 10080, 345_600, false)], today: sum(72_341_105, 21.4), month: sum(393_200_000, 118.62) },
+                Feed { tasks: vec![task("Running", 12_400_000), task("Running", 900_000)], limits: [limit(88., 300, 9000, true), limit(14., 10080, 500_000, true)], today: sum(115_300_000, 133.83), month: sum(1_221_400_000, 1187.66) },
+            ];
             crate::editor::fixture(&paint);
             let mut v = View::new(
                 HWND::default(),
@@ -1791,7 +1716,7 @@ fn render_fixtures() {
                 c.save(name)
             };
             draw(&m, "ai.bmp");
-            m.tasks = [vec![], vec![]];
+            m.feeds = Default::default();
             draw(&m, "small0.bmp");
             m.track = Track::default();
             draw(&m, "small1.bmp");
@@ -1799,6 +1724,18 @@ fn render_fixtures() {
         GdiplusShutdown(token);
         OleUninitialize();
     }
+}
+/// 64 × 64, more teal than orange.
+#[cfg(test)]
+fn two_coloured_bmp() -> Vec<u8> {
+    let mut v = b"BM".to_vec();
+    for n in [54 + 64 * 64 * 4, 0, 54, 40, 64, 64, 1 | 32 << 16, 0, 0, 0, 0, 0, 0u32] {
+        v.extend(n.to_le_bytes())
+    }
+    for i in 0..64 * 64 {
+        v.extend(if i % 64 < 40 { [0xb0u8, 0xb0, 0x20, 0xff] } else { [0x20, 0x80, 0xf0, 0xff] })
+    }
+    v
 }
 /// Plays the radial menu and the opening of the island on a plain window of its own and takes pictures on the way.
 #[test]
@@ -1844,6 +1781,9 @@ fn live_motion() {
             crate::glass::apply(&m.prefs);
             m.track = Track { title: "Blue hour in the city".into(), artist: "Example artist".into(), playing: true, position: 74., duration: 207., ..Default::default() };
             m.levels = [0.08, 0.36, 0.65, 0.79, 0.45, 0.7, 1., 0.52, 0.26, 0.54, 0.83, 0.61, 0.32];
+            Cover::update(&mut m.cover, &Some(std::sync::Arc::new(two_coloured_bmp())));
+            let [a, b] = m.cover.as_ref().unwrap().tones.unwrap().map(|c| c.hsl().0);
+            assert!((165. ..195.).contains(&a) && (15. ..45.).contains(&b), "{a} {b}");
             for (name, color) in [("white", 0xffffffffu32), ("dark", 0xff2a3a4a)] {
                 let c = paint.surface(w as f32, h as f32, 1.).unwrap();
                 c.wash(color);
@@ -1884,15 +1824,37 @@ fn live_motion() {
                 pump(Instant::now() + Duration::from_millis(400), &mut || {
                     step(&mut v, out);
                 });
-                crate::behind::shoot(area, &format!("live-island-{name}-0000.bmp"));
+                let look = |v: &View, file: &str| match v.back.window().filter(|_| std::env::var_os("LIVEPIXEL_WINDOW_SHOTS").is_some()) {
+                    Some(h) => crate::behind::shoot_window(h, file),
+                    None => crate::behind::shoot(area, file),
+                };
+                look(&v, &format!("live-island-{name}-0000.bmp"));
                 let t = Instant::now();
                 let mut worst = 0f32;
                 let inside = POINT { x: middle.x, y: at.y + (30. * k) as i32 };
                 for ms in [60u64, 120, 200, 320, 900] {
                     pump(t + Duration::from_millis(ms), &mut || worst = worst.max(step(&mut v, inside)));
-                    crate::behind::shoot(area, &format!("live-island-{name}-{ms:04}.bmp"));
+                    look(&v, &format!("live-island-{name}-{ms:04}.bmp"));
                 }
                 println!("{name}: slowest step of the island while opening {worst:.1} ms");
+                // From page to page and back, then closed.
+                for (go, page) in [("next", SYSTEM), ("back", MIXER)] {
+                    v.page = page;
+                    let t = Instant::now();
+                    let mut worst = 0f32;
+                    for ms in [70u64, 140, 220, 500] {
+                        pump(t + Duration::from_millis(ms), &mut || worst = worst.max(step(&mut v, inside)));
+                        look(&v, &format!("live-slide-{name}-{go}-{ms:04}.bmp"));
+                    }
+                    println!("{name}: slowest step while sliding {worst:.1} ms");
+                }
+                let t = Instant::now();
+                for ms in [60u64, 140, 260, 600] {
+                    pump(t + Duration::from_millis(ms), &mut || {
+                        step(&mut v, out);
+                    });
+                    look(&v, &format!("live-shut-{name}-{ms:04}.bmp"));
+                }
                 v.hide();
                 let _ = DestroyWindow(v.hwnd);
             }

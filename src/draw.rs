@@ -109,6 +109,8 @@ pub struct Cover {
     _stream: IStream,
     data: Arc<Vec<u8>>,
     src: (i32, i32, i32),
+    /// The colours it is known by. None for a grey one.
+    pub tones: Option<[livepixel_shapes::color::Color; 2]>,
 }
 impl Drop for Cover {
     fn drop(&mut self) {
@@ -137,18 +139,32 @@ impl Cover {
                 GdipDisposeImage(image.cast());
                 return None;
             }
-            Some(Self {
-                image: image.cast(),
-                _stream: stream,
-                data: bytes.clone(),
-                src: (
-                    ((w - size) / 2) as i32,
-                    ((h - size) / 2) as i32,
-                    size as i32,
-                ),
-            })
+            let src = (((w - size) / 2) as i32, ((h - size) / 2) as i32, size as i32);
+            Some(Self { image: image.cast(), _stream: stream, data: bytes.clone(), src, tones: tones(image.cast(), src) })
         });
     }
+}
+/// The part that is shown, looked at small: single pixels do not matter.
+unsafe fn tones(image: *mut GpImage, (x, y, size): (i32, i32, i32)) -> Option<[livepixel_shapes::color::Color; 2]> {
+    const N: i32 = 48;
+    const ARGB_32: i32 = 0x26200a; // PixelFormat32bppARGB
+    let mut px = vec![0u8; (N * N * 4) as usize];
+    let (mut small, mut g) = (null_mut(), null_mut());
+    GdipCreateBitmapFromScan0(N, N, N * 4, ARGB_32, Some(px.as_mut_ptr()), &mut small);
+    if small.is_null() {
+        return None;
+    }
+    GdipGetImageGraphicsContext(small.cast(), &mut g);
+    if !g.is_null() {
+        GdipDrawImageRectRectI(g, image, 0, 0, N, N, x, y, size, size, UnitPixel, null_mut(), 0, null_mut());
+        GdipFlush(g, FlushIntentionSync);
+        GdipDeleteGraphics(g);
+    }
+    GdipDisposeImage(small.cast());
+    for p in px.chunks_exact_mut(4) {
+        p.swap(0, 2)
+    }
+    livepixel_shapes::color::pair(&px)
 }
 /// Where and how one layout goes into a memory DC.
 struct Spot {
@@ -683,8 +699,14 @@ impl Canvas<'_> {
                 radius,
                 opaque,
             ));
-            if kept.len() >= 6 {
-                kept.remove(0);
+            if kept.len() >= 12 {
+                // Old looks first, then the smallest: the small island changes its width all the time, and the
+                // open one takes long enough to make for the eye to notice.
+                let least = (0..kept.len()).min_by_key(|&i| {
+                    let k = &kept[i].0;
+                    ((k.5, k.6) == (key.5, key.6), i64::from(k.0) * i64::from(k.1))
+                });
+                kept.remove(least.unwrap_or(0));
             }
             kept.push((key, made.clone()));
             made
@@ -770,7 +792,7 @@ impl Canvas<'_> {
             GdipDeletePen(pen);
         }
     }
-    fn rect_raw(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+    pub fn rect_raw(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
         unsafe {
             let p = rounded(x, y, w, h, r);
             let mut brush = null_mut();

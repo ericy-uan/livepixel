@@ -87,6 +87,11 @@ fn program_name(path: &str) -> Option<String> {
     Some(chars.next()?.to_uppercase().to_string() + chars.as_str())
 }
 thread_local! {static ICONS: RefCell<HashMap<String, &'static Option<Cover>>> = RefCell::default();}
+/// The Claude app's own picture, as the taskbar shows it. Empty when it is not installed.
+pub fn claude() -> &'static Option<Cover> {
+    let app = std::env::var("LOCALAPPDATA").map(|d| d + r"\AnthropicClaude\claude.exe").unwrap_or_default();
+    icon(Some(&app).filter(|a| std::path::Path::new(a).is_file()).map(|a| a.as_str()))
+}
 /// Loaded once for each program, failures too. No path shares the empty one.
 fn icon(path: Option<&str>) -> &'static Option<Cover> {
     let key = path.unwrap_or_default();

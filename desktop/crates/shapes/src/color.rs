@@ -72,9 +72,10 @@ impl Color {
     }
 }
 
-/// The hue covering the most of an image, weighted towards colours that read as colours.
-/// `None` for a grey image.
-pub fn accent(rgba: &[u8]) -> Option<Color> {
+/// How much of an image each tenth of the colour circle covers, weighted towards colours that read as colours, and
+/// the sum of those colours. The last number is how many pixels there were.
+type Hues = ([f32; 36], [(f32, f32, f32); 36], f32);
+fn hues(rgba: &[u8]) -> Hues {
     let mut w = [0f32; 36];
     let mut sum = [(0f32, 0f32, 0f32); 36];
     let mut n = 0f32;
@@ -92,13 +93,45 @@ pub fn accent(rgba: &[u8]) -> Option<Color> {
         sum[i].1 += c.g * k;
         sum[i].2 += c.b * k;
     }
+    (w, sum, n)
+}
+/// The hue covering the most of an image. `None` for a grey image.
+pub fn accent(rgba: &[u8]) -> Option<Color> {
+    pair(rgba).map(|p| p[0])
+}
+/// The two colours an image is known by, the larger one first. One of a single hue has a lighter shade of it as the
+/// second. `None` for a grey image.
+pub fn pair(rgba: &[u8]) -> Option<[Color; 2]> {
+    let (w, sum, n) = hues(rgba);
     let smooth = |i: usize| w[i] + 0.6 * (w[(i + 1) % 36] + w[(i + 35) % 36]);
+    let mean = |i: usize| vivid(Color { r: sum[i].0 / w[i], g: sum[i].1 / w[i], b: sum[i].2 / w[i], a: 1.0 });
     let i = (0..36).max_by(|&a, &b| smooth(a).total_cmp(&smooth(b)))?;
     if w[i] < n * 0.004 || w[i] == 0.0 {
         return None;
     }
-    let c = Color { r: sum[i].0 / w[i], g: sum[i].1 / w[i], b: sum[i].2 / w[i], a: 1.0 };
-    Some(vivid(c))
+    let apart = |j: usize| i.abs_diff(j).min(36 - i.abs_diff(j)) >= 4;
+    let other = (0..36).filter(|&j| apart(j) && w[j] > w[i] * 0.12).max_by(|&a, &b| smooth(a).total_cmp(&smooth(b)));
+    let first = mean(i);
+    let second = other.map_or_else(
+        || {
+            let (h, s, l) = first.hsl();
+            Color::from_hsl(h, s, (l + 0.16).min(0.86))
+        },
+        mean,
+    );
+    Some([first, second])
+}
+/// The same hue for light glass, where bright colours would be lost.
+pub fn dusky(c: Color) -> Color {
+    let (h, s, l) = c.hsl();
+    let mut out = Color::from_hsl(h, s.max(0.55), l - 0.28);
+    for _ in 0..8 {
+        if out.contrast(rgb(0xe4e8ee)) >= 4.0 {
+            break;
+        }
+        out = out.mix(Color::BLACK, 0.12);
+    }
+    out
 }
 
 /// Same hue, in the range where it works as an accent on dark and light glass.
@@ -232,6 +265,22 @@ mod tests {
         assert!(!(20.0..=330.0).contains(&h), "{h}");
         assert_eq!(accent(&img(0x404040, 100)), None);
         assert_eq!(accent(&[]), None);
+    }
+    #[test]
+    fn an_image_is_known_by_two_colours() {
+        let px = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
+        let mix = |a, n: usize, b, m: usize| [px(a).repeat(n), px(b).repeat(m)].concat();
+        let hue = |c: Color| c.hsl().0;
+        let [a, b] = pair(&mix(0x20b0b0, 60, 0xf08020, 40)).unwrap();
+        assert!((hue(a) - 180.0).abs() < 8.0 && (hue(b) - 28.0).abs() < 12.0, "{a:?} {b:?}");
+        // A speck of another colour does not count: the second is a lighter first.
+        let [a, b] = pair(&mix(0x3050d0, 97, 0xf08020, 3)).unwrap();
+        assert!((hue(a) - hue(b)).abs() < 3.0 && b.hsl().2 > a.hsl().2 && a != b, "{a:?} {b:?}");
+        assert_eq!(pair(&mix(0x808080, 50, 0x202020, 50)), None);
+        // Dark enough to be seen on light glass.
+        for c in [0xf0e040, 0x40e0d0, 0xff80c0] {
+            assert!(dusky(rgb(c)).contrast(rgb(0xe4e8ee)) >= 4.0);
+        }
     }
     #[test]
     fn text_is_readable_on_every_accent() {

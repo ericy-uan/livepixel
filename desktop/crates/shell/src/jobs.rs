@@ -250,6 +250,10 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
                         link.send(Msg::Stats(now, Some(s.top_memory(6, &takers))));
                         continue;
                     }
+                    if m == os::stats::By::Network {
+                        link.send(Msg::Stats(now, Some((s.top_network(6), vec![]))));
+                        continue;
+                    }
                     let loads = gpu.as_mut().map(|g| g.take_loads()).unwrap_or_default();
                     Some((s.top(6, m, &loads), vec![]))
                 }

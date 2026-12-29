@@ -104,9 +104,26 @@ mod tests {
         assert_eq!(b.at(370., 160., 40.), 1.);
         assert!((b.at(260., 160., 40.) - 0.5).abs() < 0.1);
     }
-}/// A picture of a part of the screen, for looking at our own windows.
+}
+/// A picture of a part of the screen, for looking at our own windows.
 #[cfg(test)]
 pub fn shoot(area: RECT, name: &str) {
+    picture(area, None, name)
+}
+/// Of one window alone, which also works while the computer is locked.
+#[cfg(test)]
+pub fn shoot_window(window: HWND, name: &str) {
+    let mut area = RECT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut area).unwrap() };
+    picture(area, Some(window), name)
+}
+#[cfg(test)]
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(window: HWND, dc: HDC, flags: u32) -> i32;
+}
+#[cfg(test)]
+fn picture(area: RECT, window: Option<HWND>, name: &str) {
     unsafe {
         let (w, h) = (area.right - area.left, area.bottom - area.top);
         let screen = GetDC(None);
@@ -118,7 +135,11 @@ pub fn shoot(area: RECT, name: &str) {
         let mut bits = std::ptr::null_mut();
         let dib = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
         let old = SelectObject(dc, dib.into());
-        BitBlt(dc, 0, 0, w, h, Some(screen), area.left, area.top, SRCCOPY).unwrap();
+        match window {
+            // 2 asks for what the compositor shows in it.
+            Some(window) => assert!(PrintWindow(window, dc, 2) != 0),
+            None => BitBlt(dc, 0, 0, w, h, Some(screen), area.left, area.top, SRCCOPY).unwrap(),
+        }
         let _ = GdiFlush();
         let n = (w * h * 4) as usize;
         let mut file = vec![b'B', b'M'];

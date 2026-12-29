@@ -164,14 +164,14 @@ function capture(){
     const o=config.oc;
     let result=header('OpenCapture','',btn('refreshOC','Refresh','e72c','flat'))+
     group(pref('importImages','Add screenshots to the shelf')+pref('importVideos','Add recordings to the shelf')+pref('shelfAlerts','Show an alert when media arrives'));
-    if(!o)return result+group(row('OpenCapture is offline','Start the updated app to change its settings.',btn('startOC','Start OpenCapture','e768')));
+    if(!o)return result+group(row('OpenCapture is not answering','It is started again if it is stuck.',btn('startOC','Start OpenCapture','e768')));
     result+='<h2>Capture controls</h2>'+group(
         row('Capture screen','',rec('oc.capture',o.capture.label))+
         row('Recording mode','',rec('oc.recording',o.recording.label))+
         row('Recording availability','',select('oc.always',o.always,[[false,'After capture shortcut'],[true,'Always available']],'Recording availability'))+
         row('Start or stop recording','',rec('oc.stop',o.stop.label))+
         ['zone','colour'].map((k,i)=>row(i?'Copy colour':'Capture zone','',`<div class="inline">${select('mouse.'+k,o[k].code.startsWith('M:')?o[k].code:'key',[['key','Keyboard'],['M:1048576','Left click'],['M:2097152','Right click'],['M:4194304','Middle click'],['M:8388608','Back'],['M:16777216','Forward']],'Input type')}${o[k].code.startsWith('K:')?rec('oc.'+k,o[k].label):''}</div>`)).join(''));
-    result+='<h2>Review and appearance</h2>'+group(row('Review before saving','Off saves and copies each capture at once.',`<input class="check" type="checkbox" role="switch" aria-label="Review before saving" data-bind="ocReview" ${o.delay>0?'checked':''}>`)+(o.delay>0?row('Review time','Accepts the capture after this delay.',range('oc.delay',o.delay,1000,15000,500,' ms','Review duration')):'')+row('Glass transparency','',range('oc.opacity',o.opacity,8,85,1,'%','Glass transparency',true))+row('Edge highlights','',range('oc.edge',o.edge,0,100,1,'%','Edge highlights'))+row('Start OpenCapture at sign-in','',check('oc.startup',o.startup,'Start at sign-in')));
+    result+='<h2>Review and appearance</h2>'+group(row('Review before saving','Off saves and copies each capture at once.',`<input class="check" type="checkbox" role="switch" aria-label="Review before saving" data-bind="ocReview" ${o.delay>0?'checked':''}>`)+(o.delay>0?row('Review time','Accepts the capture after this delay.',range('oc.delay',o.delay,1000,15000,500,' ms','Review duration')):'')+row('Glass transparency','',range('oc.opacity',o.opacity,8,85,1,'%','Glass transparency',true))+row('Edge highlights','',range('oc.edge',o.edge,0,100,1,'%','Edge highlights'))+row('Start OpenCapture at sign-in','',check('oc.startup',o.startup,'Start at sign-in'))+row('Shortcuts not responding?','Closes OpenCapture and starts it again. A recording is finished first.',btn('restartOC','Restart OpenCapture','e72c')));
     result+='<h2>Save folders</h2>'+group(['images','videos','text'].map((k,i)=>row(['Screenshots','Recordings','Copied text'][i],escapeText(o[k]),btn('folder:'+k,'Change…'))).join(''))+'<p>Changes apply to future captures. Existing files stay in place.</p>';
     return result;
 }
@@ -493,9 +493,12 @@ async function command(button){
     }else if(k==='restore'){
         if(!await confirmation('Restore the Windows taskbar?','The floating bar and custom Start menu will turn off. Other settings stay unchanged.','Restore'))return;
         await send('restore');config.prefs.taskbar=original.prefs.taskbar=false;render();status('Windows taskbar restored.');return;
-    }else if(k==='startOC'||k==='refreshOC'){
+    }else if(k==='startOC'||k==='restartOC'||k==='refreshOC'){
         if(dirty&&JSON.stringify(config.oc)!==JSON.stringify(original.oc)&&!await confirmation('Reload OpenCapture?','Your unsaved changes to OpenCapture will be discarded.','Reload'))return;
-        if(k==='startOC'){await send('startOC');await new Promise(r=>setTimeout(r,1800))}
+        if(k!=='refreshOC'){
+            status('Starting OpenCapture…');await send('startOC',{again:k==='restartOC'});
+            while(!await send('startedOC'))await new Promise(r=>setTimeout(r,250));
+        }
         config.oc=await send('reloadOC');original.oc=structuredClone(config.oc);render();status(config.oc?'OpenCapture connected.':'Start the updated OpenCapture application, then refresh.',!config.oc);return
     }else if(k==='addWord'){config.prefs.preferred.push(['',''])}
     else if(k==='deleteWord')config.prefs.preferred.splice(n,1);

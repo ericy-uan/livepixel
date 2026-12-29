@@ -7,6 +7,7 @@ use std::{
 };
 pub mod actions;
 pub mod catalog;
+pub mod companion;
 pub mod vault;
 pub const SETTINGS_CHANGED: u32 = 0x8000 + 75;
 pub const APPEARANCE: &str = "LivePixel.settings.json";

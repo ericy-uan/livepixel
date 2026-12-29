@@ -1,4 +1,5 @@
 //! Local, read-only telemetry of Codex and Claude Code. Only structured counters and lifecycle events enter the UI.
+use crate::usage::{plan, Ledger, Limit, Notice, Parts, Sample, Sum};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -44,77 +45,105 @@ fn timestamp(s: &str) -> Option<u64> {
     let ticks = (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64;
     (ticks / 10000000).checked_sub(11644473600)
 }
-fn date(unix: u64) -> String {
+/// The clock on the wall.
+fn local(unix: u64) -> SYSTEMTIME {
+    let mut s = SYSTEMTIME::default();
     unsafe {
         let n = (unix + 11644473600) * 10000000;
         let t = FILETIME {
             dwLowDateTime: n as u32,
             dwHighDateTime: (n >> 32) as u32,
         };
-        let mut local = FILETIME::default();
-        let mut s = SYSTEMTIME::default();
-        if FileTimeToLocalFileTime(&t, &mut local).is_err()
-            || FileTimeToSystemTime(&local, &mut s).is_err()
-        {
-            return "Unknown".into();
+        let mut wall = FILETIME::default();
+        if FileTimeToLocalFileTime(&t, &mut wall).is_ok() {
+            let _ = FileTimeToSystemTime(&wall, &mut s);
         }
-        format!(
-            "{:02}/{:02} {:02}:{:02}",
-            s.wDay, s.wMonth, s.wHour, s.wMinute
-        )
     }
+    s
 }
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Limit {
-    pub used: f64,
-    pub minutes: u64,
-    pub reset: u64,
-    /// When it was read, if that is all there is to say: Claude does not write down when a limit starts over.
-    pub seen: u64,
+/// The start of the local day, `back` days ago.
+fn midnight(unix: u64, back: u64) -> u64 {
+    let s = local(unix);
+    let today = unix - (s.wHour as u64 * 3600 + s.wMinute as u64 * 60 + s.wSecond as u64).min(unix);
+    today.saturating_sub(back * 86400)
+}
+/// A time of today without its date.
+pub fn clock(unix: u64) -> String {
+    let (s, now) = (local(unix), local(epoch()));
+    let time = format!("{:02}:{:02}", s.wHour, s.wMinute);
+    if (s.wDay, s.wMonth, s.wYear) == (now.wDay, now.wMonth, now.wYear) {
+        time
+    } else {
+        format!("{:02}/{:02} {time}", s.wDay, s.wMonth)
+    }
 }
 impl Limit {
-    fn parse(value: &Value) -> Option<Self> {
+    fn parse(value: &Value, seen: u64) -> Option<Self> {
         Some(Self {
-            used: value["used_percent"].as_f64()?,
+            used: Some(value["used_percent"].as_f64()?),
             minutes: value["window_minutes"].as_u64()?,
             reset: value["resets_at"].as_u64()?,
-            seen: 0,
+            seen,
+            ..Self::default()
         })
     }
-    pub fn label(&self) -> String {
-        let kind = match self.minutes {
-            300 => "5h".to_string(),
+    pub fn name(&self) -> String {
+        match self.minutes {
+            300 => "5 h".into(),
             10080 => "Week".into(),
-            v => format!("{v}m"),
-        };
-        if self.seen == 0 && self.reset <= epoch() {
-            format!("{kind}  ·  Refresh due")
-        } else {
-            format!("{kind}  ·  {:.0}% left", 100. - self.used)
+            v => format!("{v} m"),
+        }
+    }
+    fn over(&self) -> bool {
+        self.reset > 0 && self.reset <= epoch()
+    }
+    /// Percent that can still be used.
+    pub fn left(&self) -> Option<f64> {
+        if self.over() {
+            return Some(100.);
+        }
+        self.used.map(|u| (100. - u).clamp(0., 100.))
+    }
+    pub fn share(&self) -> String {
+        match self.left() {
+            Some(v) => format!("{}{v:.0}% left", if self.guess && !self.over() { "~" } else { "" }),
+            None => "Not known".into(),
         }
     }
     pub fn reset_time(&self) -> String {
-        if self.seen > 0 {
-            format!("As of {}", date(self.seen))
-        } else if self.reset <= epoch() {
-            "Awaiting update".into()
-        } else {
-            format!("Resets {}", date(self.reset))
+        if self.reset == 0 || self.over() {
+            return if self.left() == Some(100.) { "Starts when used" } else { "Reset not known" }.into();
         }
+        let time = clock(self.reset);
+        if !self.about {
+            return format!("Resets {time}");
+        }
+        // A week that is only worked out is good for the day, not for the minute.
+        let time = if self.minutes >= 1440 { time.split(' ').next().unwrap_or_default().to_string() } else { time };
+        format!("Resets ~{time}")
+    }
+}
+/// Everything of one AI, all its tasks together.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Feed {
+    pub tasks: Vec<Task>,
+    pub limits: [Option<Limit>; 2],
+    pub today: Sum,
+    /// The last thirty days.
+    pub month: Sum,
+}
+impl Feed {
+    pub fn running(&self) -> usize {
+        self.tasks.iter().filter(|t| t.running()).count()
     }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Task {
-    pub name: String,
     pub status: String,
     pub tokens: u64,
     pub turn_tokens: u64,
-    pub started: u64,
-    pub finished: u64,
     pub updated: u64,
     pub limits: [Option<Limit>; 2],
-    pub context: u64,
-    pub used: u64,
     /// The last answer that was counted, and what it came to: its lines repeat the count.
     pub answer: (String, u64),
 }
@@ -122,26 +151,13 @@ pub fn count(n: u64) -> String {
     match n {
         0..=999 => n.to_string(),
         1000..=999999 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.2}M", n as f64 / 1e6),
+        1000000..=999999999 => format!("{:.2}M", n as f64 / 1e6),
+        _ => format!("{:.2}B", n as f64 / 1e9),
     }
 }
 impl Task {
     pub fn running(&self) -> bool {
         self.status == "Running" && epoch().saturating_sub(self.updated) < 300
-    }
-    pub fn state(&self) -> &str {
-        if self.status == "Running" && !self.running() {
-            "Idle"
-        } else if self.status.is_empty() {
-            "Recent"
-        } else {
-            &self.status
-        }
-    }
-    fn codex(&mut self, v: &Value) {
-        if v["type"] == "event_msg" || v["type"] == "token_usage_record" {
-            self.update(v)
-        }
     }
     fn update(&mut self, v: &Value) {
         if let Some(unix) = v["timestamp"].as_str().and_then(timestamp) {
@@ -157,33 +173,19 @@ impl Task {
         match p["type"].as_str().unwrap_or_default() {
             "task_started" => {
                 self.turn_tokens = 0;
-                self.status = "Running".into();
-                self.started = p["started_at"].as_u64().unwrap_or(0);
-                self.finished = 0
+                self.status = "Running".into()
             }
-            "task_complete" => {
-                self.status = "Done".into();
-                self.finished = p["completed_at"].as_u64().unwrap_or(self.updated)
-            }
-            "turn_aborted" => {
-                self.status = "Stopped".into();
-                self.finished = self.updated
-            }
+            "task_complete" => self.status = "Done".into(),
+            "turn_aborted" => self.status = "Stopped".into(),
             "token_count" => {
                 let info = &p["info"];
                 if let Some(n) = info["total_token_usage"]["total_tokens"].as_u64() {
                     self.tokens = n
                 }
-                if let Some(n) = info["model_context_window"].as_u64() {
-                    self.context = n
-                }
-                if let Some(n) = info["last_token_usage"]["total_tokens"].as_u64() {
-                    self.used = n
-                }
                 let limits = &p["rate_limits"];
                 if limits["limit_id"].as_str().unwrap_or("codex") == "codex" {
                     for (i, kind) in ["primary", "secondary"].iter().enumerate() {
-                        if let Some(l) = Limit::parse(&limits[*kind]) {
+                        if let Some(l) = Limit::parse(&limits[*kind], self.updated) {
                             self.limits[i] = Some(l)
                         }
                     }
@@ -196,12 +198,6 @@ impl Task {
 impl Task {
     /// One line of a Claude Code session.
     fn claude(&mut self, v: &Value) {
-        if v["type"] == "custom-title" {
-            if let Some(s) = v["customTitle"].as_str() {
-                self.name = s.into()
-            }
-            return;
-        }
         let flag = |k: &str| v[k].as_bool().unwrap_or(false);
         if flag("isSidechain") {
             return;
@@ -212,87 +208,121 @@ impl Task {
         if v["type"] == "user" {
             let said = |s: &str| m["content"].as_str().or_else(|| m["content"][0]["text"].as_str()).is_some_and(|t| t.starts_with(s));
             if said("[Request interrupted") {
-                self.status = "Stopped".into();
-                self.finished = at
+                self.status = "Stopped".into()
             } else if m["content"][0]["type"] == "tool_result" {
                 self.status = "Running".into()
             } else if !(flag("isMeta") || flag("isCompactSummary") || said("<local-command") || said("<command-name")) {
                 self.status = "Running".into();
-                self.turn_tokens = 0;
-                self.started = at;
-                self.finished = 0
+                self.turn_tokens = 0
             }
             return;
         }
         let part = |k: &str| m["usage"][k].as_u64().unwrap_or(0);
-        let read = part("input_tokens") + part("cache_creation_input_tokens") + part("cache_read_input_tokens");
-        let total = read + part("output_tokens");
+        let total = part("input_tokens") + part("cache_creation_input_tokens") + part("cache_read_input_tokens") + part("output_tokens");
         let id = m["id"].as_str().unwrap_or_default();
         let before = if self.answer.0 == id { self.answer.1 } else { 0 };
         let more = total.saturating_sub(before);
         self.tokens += more;
         self.turn_tokens += more;
         self.answer = (id.into(), total.max(before));
-        if read > 0 {
-            self.used = read
-        }
         if matches!(m["stop_reason"].as_str(), Some("end_turn" | "stop_sequence")) {
-            self.status = "Done".into();
-            self.finished = at
+            self.status = "Done".into()
         } else {
-            self.status = "Running".into();
-            self.finished = 0
+            self.status = "Running".into()
         }
     }
 }
-fn directories(root: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<_> = fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|f| f.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort_unstable_by(|a, b| b.cmp(a));
-    dirs
+/// A log that is read as it grows.
+#[derive(Default)]
+struct Log {
+    offset: u64,
+    task: Task,
+    /// The model of the last line that named one.
+    model: String,
 }
-fn candidates(root: &Path) -> Vec<(u64, PathBuf)> {
-    let mut paths = vec![];
-    let mut days = 0;
-    'years: for year in directories(root) {
-        for month in directories(&year) {
-            for d in directories(&month) {
-                for entry in fs::read_dir(d).into_iter().flatten().flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|x| x == "jsonl") {
-                        paths.push((modified(&entry), path))
-                    }
-                }
-                days += 1;
-                if days >= 14 || (days >= 2 && paths.len() >= 16) {
-                    break 'years;
-                }
+/// What all the logs of one AI come to.
+#[derive(Default)]
+struct Books {
+    logs: HashMap<PathBuf, Log>,
+    ledger: Ledger,
+    notices: Vec<Notice>,
+    turns: u32,
+}
+/// Longer than this is not counted.
+const DAYS: u64 = 30;
+/// All logs written to lately, the newest first. `depth` folders below are looked into.
+fn logs(root: &Path, depth: usize, since: u64, list: &mut Vec<(u64, PathBuf)>) {
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth > 0 {
+                logs(&path, depth - 1, since, list)
+            }
+        } else if path.extension().is_some_and(|x| x == "jsonl") {
+            let time = modified(&e);
+            if time >= since {
+                list.push((time, path))
             }
         }
     }
-    paths.sort_by_key(|a| std::cmp::Reverse(a.0));
-    paths.truncate(10);
-    paths
 }
-fn read_events(path: &Path, start: &mut u64, task: &mut Task, wanted: impl Fn(&str) -> bool, update: impl Fn(&mut Task, &Value)) {
+impl Books {
+    /// Read what is new in these files.
+    fn read(&mut self, files: &[(u64, PathBuf)], wanted: fn(&str) -> bool, line: fn(&mut Log, &mut Ledger, &mut Vec<Notice>, &Value)) {
+        self.turns += 1;
+        self.logs.retain(|k, _| files.iter().any(|(_, p)| p == k));
+        let old = epoch().saturating_sub(86400);
+        for (time, path) in files {
+            let log = self.logs.entry(path.clone()).or_default();
+            // Files at rest are looked at now and then. Windows can be late with the time of an open one.
+            if log.offset > 0 && *time < old && self.turns % 15 != 0 {
+                continue;
+            }
+            follow(path, log, wanted, |log, v| line(log, &mut self.ledger, &mut self.notices, v))
+        }
+    }
+    /// The sums, if there is anything new in them.
+    fn sums(&mut self, day: &mut u64, feed: &mut Feed) {
+        let start = midnight(epoch(), 0);
+        if std::mem::take(&mut self.ledger.changed) || *day != start {
+            *day = start;
+            let month = midnight(epoch(), DAYS - 1);
+            self.ledger.forget(month.saturating_sub(86400));
+            feed.today = self.ledger.since(start);
+            feed.month = self.ledger.since(month)
+        }
+    }
+    /// The newest tasks, the running ones first.
+    fn tasks(&self, files: &[(u64, PathBuf)], own: impl Fn(&Path) -> bool) -> Vec<Task> {
+        let files = files.iter().filter(|(_, p)| own(p)).take(10);
+        let mut list: Vec<Task> = files
+            .filter_map(|(time, p)| {
+                let mut task = self.logs.get(p)?.task.clone();
+                // Opened and never used.
+                if task.updated == 0 {
+                    return None;
+                }
+                task.updated = task.updated.max(if task.status == "Running" { *time } else { 0 });
+                Some(task)
+            })
+            .collect();
+        list.sort_by_key(|t| std::cmp::Reverse((t.running(), t.updated)));
+        list
+    }
+}
+fn follow(path: &Path, log: &mut Log, wanted: fn(&str) -> bool, mut update: impl FnMut(&mut Log, &Value)) {
     let Ok(mut f) = File::open(path) else { return };
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if size == *start {
+    if size == log.offset {
         return;
     }
-    if size < *start {
-        *start = 0;
-        *task = Task::default()
+    if size < log.offset {
+        *log = Log::default()
     }
-    if f.seek(SeekFrom::Start(*start)).is_err() {
+    if f.seek(SeekFrom::Start(log.offset)).is_err() {
         return;
     }
-    let mut reader = BufReader::new(f);
+    let mut reader = BufReader::with_capacity(1 << 16, f);
     let mut line = String::new();
     loop {
         line.clear();
@@ -302,41 +332,113 @@ fn read_events(path: &Path, start: &mut u64, task: &mut Task, wanted: impl Fn(&s
         if n == 0 || !line.ends_with('\n') {
             break;
         }
-        *start += n as u64;
+        log.offset += n as u64;
         if !wanted(&line) {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
-            update(task, &v)
+            update(log, &v)
         }
     }
 }
 fn codex_line(line: &str) -> bool {
     line.contains("\"token_usage_record\"")
+        || line.contains("\"type\":\"turn_context\"")
         || line.contains("\"event_msg\"") && ["\"token_count\"", "\"task_started\"", "\"task_complete\"", "\"turn_aborted\""].iter().any(|key| line.contains(key))
+}
+fn codex(log: &mut Log, ledger: &mut Ledger, _: &mut Vec<Notice>, v: &Value) {
+    let p = &v["payload"];
+    match v["type"].as_str().unwrap_or_default() {
+        "turn_context" => {
+            if let Some(model) = p["model"].as_str() {
+                log.model = model.into()
+            }
+        }
+        kind @ ("event_msg" | "token_usage_record") => {
+            log.task.update(v);
+            if kind == "token_usage_record" {
+                let model = p["model"].as_str().unwrap_or(&log.model);
+                let at = v["timestamp"].as_str().and_then(timestamp).unwrap_or(0);
+                ledger.add(p["response_id"].as_str().unwrap_or_default(), at, model, Parts::codex(&p["usage"]))
+            }
+        }
+        _ => {}
+    }
 }
 /// Only the conversation's own lines are looked at. Those about requests and accounts are passed over unread.
 fn claude_line(line: &str) -> bool {
-    ["\"type\":\"assistant\"", "\"type\":\"user\"", "\"type\":\"custom-title\""].iter().any(|k| line.contains(k))
+    ["\"type\":\"assistant\"", "\"type\":\"user\""].iter().any(|k| line.contains(k))
         && !["\"type\":\"api-request", "\"type\":\"bridge-session\""].iter().any(|k| line.contains(k))
+}
+fn claude(log: &mut Log, ledger: &mut Ledger, notices: &mut Vec<Notice>, v: &Value) {
+    log.task.claude(v);
+    if v["type"] != "assistant" {
+        return;
+    }
+    let m = &v["message"];
+    let at = v["timestamp"].as_str().and_then(timestamp).unwrap_or(0);
+    match m["model"].as_str() {
+        // Words of the program itself, not of the conversation.
+        Some("<synthetic>") => {
+            let said = m["content"][0]["text"].as_str().and_then(|s| notice(s, at));
+            notices.extend(said.filter(|n| !notices.contains(n)));
+            return;
+        }
+        Some(model) => log.model = model.into(),
+        None => {}
+    }
+    ledger.add(m["id"].as_str().unwrap_or_default(), at, &log.model, Parts::claude(&m["usage"]))
+}
+/// "You've hit your 5-hour limit · resets 2:10pm (Europe/London)", said at `at`. Others name a day as well: "resets Jan 4, 5pm".
+fn notice(text: &str, at: u64) -> Option<Notice> {
+    let text = text.to_lowercase();
+    let (what, when) = text.split_once("resets ")?;
+    if !what.contains("limit") || at == 0 {
+        return None;
+    }
+    let minutes = if what.contains("5-hour") || what.contains("session") {
+        300
+    } else if what.contains("week") && !["opus", "sonnet", "fable"].iter().any(|m| what.contains(m)) {
+        10080
+    } else {
+        return None;
+    };
+    let when = when.split('(').next()?.replace([',', '.'], " ");
+    let words: Vec<_> = when.split_whitespace().filter(|w| *w != "at").collect();
+    let time = words.last()?;
+    let (digits, afternoon) = match (time.strip_suffix("pm"), time.strip_suffix("am")) {
+        (Some(t), _) => (t, 12),
+        (_, Some(t)) => (t, 0),
+        _ => return None,
+    };
+    let (hour, minute) = digits.split_once(':').unwrap_or((digits, "0"));
+    let (hour, minute) = (hour.parse::<u64>().ok()? % 12 + afternoon, minute.parse::<u64>().ok()?);
+    let of_day = hour * 3600 + minute * 60;
+    let today = midnight(at, 0);
+    let day = match words[..] {
+        [_] => (0..2).map(|d| today + d * 86400).find(|d| d + of_day >= at)?,
+        [month, number, _] => {
+            let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+            let month = months.iter().position(|m| month.starts_with(m))? as u16 + 1;
+            let number = number.parse::<u16>().ok()?;
+            // Noon, so that a change of the clocks does not lead to the day before.
+            (0..9).map(|d| midnight(today + d * 86400 + 43200, 0)).find(|d| (local(*d).wMonth, local(*d).wDay) == (month, number))?
+        }
+        _ => return None,
+    };
+    Some(Notice { at, minutes, reset: day + of_day })
 }
 fn modified(e: &fs::DirEntry) -> u64 {
     let time = e.metadata().ok().and_then(|m| m.modified().ok());
     time.and_then(|v| v.duration_since(UNIX_EPOCH).ok()).unwrap_or_default().as_secs()
 }
-/// The limits of the plan, as the Claude app last wrote them down.
-fn claude_limits(json: &str) -> [Option<Limit>; 2] {
+/// The readings of the plan the Claude app has written down.
+fn claude_samples(json: &str) -> Vec<Sample> {
     let v: Value = serde_json::from_str(json).unwrap_or_default();
     let samples = v["samples"].as_array().into_iter().flatten();
-    let Some((seen, last)) = samples.filter_map(|s| Some((s["t"].as_f64()? as u64 / 1000, &s["u"]))).max_by_key(|s| s.0) else {
-        return [None, None];
-    };
-    [("fh", 300), ("sd", 10080)].map(|(k, minutes)| {
-        let used = last[k].as_f64()?.clamp(0., 100.);
-        // All of its time has gone by since then.
-        let over = epoch().saturating_sub(seen) >= minutes * 60;
-        Some(Limit { used: if over { 0. } else { used }, minutes, reset: 0, seen })
-    })
+    samples
+        .filter_map(|s| Some((s["t"].as_f64()? as u64 / 1000, ["fh", "sd"].map(|k| s["u"][k].as_f64().map(|v| v.clamp(0., 100.))))))
+        .collect()
 }
 fn claude_history() -> Option<PathBuf> {
     let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
@@ -349,45 +451,22 @@ fn claude_history() -> Option<PathBuf> {
         .max_by_key(|f| f.0)
         .map(|f| f.1)
 }
-/// The sessions of Claude Code on this computer, newest first.
-pub fn watch_claude() -> Receiver<Vec<Task>> {
+fn home(variable: &str, folder: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(folder))
+}
+/// Look every two seconds and tell only what is new.
+fn feed(mut look: impl FnMut(&mut Books, &mut Feed, &mut u64) + Send + 'static) -> Receiver<Feed> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let home = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".claude"));
-        let mut cache = HashMap::<PathBuf, (u64, Task)>::new();
-        let mut prev = vec![];
+        let (mut books, mut now, mut day) = (Books::default(), Feed::default(), 0);
+        let mut told = None;
         loop {
-            let mut files: Vec<_> = directories(&home.join("projects"))
-                .into_iter()
-                .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
-                .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-                .map(|e| (modified(&e), e.path()))
-                .collect();
-            files.sort_by_key(|f| std::cmp::Reverse(f.0));
-            files.truncate(10);
-            cache.retain(|k, _| files.iter().any(|(_, p)| p == k));
-            let limits = claude_history().and_then(|f| fs::read_to_string(f).ok()).map_or([None, None], |s| claude_limits(&s));
-            let mut list = vec![];
-            for (time, path) in files {
-                let (offset, task) = cache.entry(path.clone()).or_default();
-                read_events(&path, offset, task, claude_line, Task::claude);
-                // Opened and never used.
-                if task.updated == 0 {
-                    continue;
-                }
-                let mut task = task.clone();
-                task.limits = limits.clone();
-                if task.name.is_empty() {
-                    task.name = format!("Claude  ·  {}", date(time))
-                }
-                list.push(task);
-            }
-            list.sort_by_key(|t| std::cmp::Reverse((t.running(), t.updated)));
-            if list != prev {
-                prev = list.clone();
-                if tx.send(list).is_err() {
+            look(&mut books, &mut now, &mut day);
+            if told.as_ref() != Some(&now) {
+                told = Some(now.clone());
+                if tx.send(now.clone()).is_err() {
                     break;
                 }
             }
@@ -396,64 +475,43 @@ pub fn watch_claude() -> Receiver<Vec<Task>> {
     });
     rx
 }
-pub fn watch() -> Receiver<Vec<Task>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let root = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".codex")
-            });
-        let mut cache = HashMap::<PathBuf, (u64, Task)>::new();
-        let mut prev = vec![];
-        let mut names = HashMap::new();
-        let mut index_size = 0;
-        loop {
-            let index = root.join("session_index.jsonl");
-            let size = index.metadata().map(|m| m.len()).unwrap_or_default();
-            if size != index_size {
-                if let Ok(file) = File::open(&index) {
-                    for line in BufReader::new(file)
-                        .lines()
-                        .map_while(std::result::Result::ok)
-                    {
-                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                            if let (Some(id), Some(title)) =
-                                (v["id"].as_str(), v["thread_name"].as_str())
-                            {
-                                names.insert(id.to_string(), title.to_string());
-                            }
-                        }
-                    }
-                    index_size = size;
-                }
-            }
-            let mut list = vec![];
-            let files = candidates(&root.join("sessions"));
-            cache.retain(|k, _| files.iter().any(|(_, p)| p == k));
-            for (time, path) in files {
-                let (offset, task) = cache.entry(path.clone()).or_default();
-                task.updated = task.updated.max(time);
-                read_events(&path, offset, task, codex_line, Task::codex);
-                let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
-                let id = stem.get(stem.len().saturating_sub(36)..).unwrap_or("");
-                task.name = names
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Codex  ·  {}", date(time)));
-                list.push(task.clone());
-            }
-            list.sort_by_key(|t| std::cmp::Reverse((t.running(), t.updated)));
-            if list != prev {
-                prev = list.clone();
-                if tx.send(list).is_err() {
-                    break;
-                }
-            }
-            thread::sleep(Duration::from_secs(2));
+/// The sessions of Claude Code on this computer, with the helpers they called in.
+pub fn watch_claude() -> Receiver<Feed> {
+    let root = home("CLAUDE_CONFIG_DIR", ".claude").join("projects");
+    feed(move |books, now, day| {
+        let mut files = vec![];
+        logs(&root, 5, epoch().saturating_sub((DAYS + 1) * 86400), &mut files);
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        books.read(&files, claude_line, claude);
+        // The logs of helpers lie deeper than those of the sessions.
+        now.tasks = books.tasks(&files, |p| p.parent().and_then(Path::parent) == Some(&*root));
+        books.sums(day, now);
+        let samples = claude_history().and_then(|f| fs::read_to_string(f).ok()).map_or(vec![], |s| claude_samples(&s));
+        now.limits = plan(&books.ledger.uses(), &books.notices, &samples, epoch());
+        for l in now.limits.iter_mut().flatten().filter(|l| l.guess || l.used == Some(0.)) {
+            // Worked out for this moment; that alone is no news.
+            l.seen = 0;
+            l.used = l.used.map(f64::round)
         }
-    });
-    rx
+    })
+}
+pub fn watch() -> Receiver<Feed> {
+    let root = home("CODEX_HOME", ".codex");
+    feed(move |books, now, day| {
+        let mut files = vec![];
+        for folder in ["sessions", "archived_sessions"] {
+            logs(&root.join(folder), 3, epoch().saturating_sub((DAYS + 1) * 86400), &mut files)
+        }
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        books.read(&files, codex_line, codex);
+        now.tasks = books.tasks(&files, |_| true);
+        books.sums(day, now);
+        // Every task has seen its own reading; the last one counts.
+        now.limits = [0, 1].map(|i| books.logs.values().filter_map(|l| l.task.limits[i].clone()).max_by_key(|l| l.seen));
+        for t in &mut now.tasks {
+            t.limits = [None, None]
+        }
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -463,41 +521,70 @@ mod tests {
         assert_eq!(timestamp("2026-12-28T10:05:28.122Z"), Some(1798452328));
         assert_eq!(timestamp("invalid"), None)
     }
+    fn tell(name: &str, feed: Receiver<Feed>) -> Feed {
+        let begun = std::time::Instant::now();
+        let f = feed.recv_timeout(Duration::from_secs(40)).unwrap();
+        println!("{name}: first after {:?}, {} tasks, {} running", begun.elapsed(), f.tasks.len(), f.running());
+        println!("  today {} {} · {DAYS} days {} {}", count(f.today.tokens), f.today.money(), count(f.month.tokens), f.month.money());
+        for l in f.limits.iter().flatten() {
+            println!("  {} · {} · {} · read {}", l.name(), l.share(), l.reset_time(), if l.seen > 0 { clock(l.seen) } else { "now".into() })
+        }
+        f
+    }
     #[test]
     #[ignore = "Local Codex integration"]
     fn local_feed() {
-        let feed = watch();
-        let tasks = feed.recv_timeout(Duration::from_secs(8)).unwrap();
-        for t in &tasks {
-            println!(
-                "State {} · active {} · tokens present {} · turn usage {} · windows {}",
-                t.state(),
-                t.running(),
-                t.tokens > 0,
-                t.turn_tokens > 0,
-                t.limits.iter().flatten().count()
-            )
-        }
-        assert!(tasks.iter().any(|t| t.tokens > 0));
+        let f = tell("Codex", watch());
+        assert!(f.month.tokens > 0 && f.month.cost > 0. && f.limits[0].is_some());
     }
     #[test]
     #[ignore = "Local Claude Code integration"]
     fn local_claude_feed() {
-        let begun = std::time::Instant::now();
-        let tasks = watch_claude().recv_timeout(Duration::from_secs(20)).unwrap();
-        println!("first list after {:?}", begun.elapsed());
-        for t in &tasks {
-            println!(
-                "{} · turn {} · session {} · context {} · {} s in this turn · {:?}",
-                t.state(),
-                count(t.turn_tokens),
-                count(t.tokens),
-                count(t.used),
-                epoch().saturating_sub(t.started),
-                t.limits.iter().flatten().map(|l| format!("{} {}", l.label(), l.reset_time())).collect::<Vec<_>>()
-            )
-        }
-        assert!(tasks.iter().any(|t| t.tokens > 0 && t.used > 0));
+        let f = tell("Claude", watch_claude());
+        assert!(f.month.tokens > 0 && f.month.cost > 0. && f.tasks.iter().any(|t| t.tokens > 0));
+    }
+    #[test]
+    fn limit_notices() {
+        // 11:18 of a day in winter, whatever the clock here says about it.
+        let at = midnight(1798452328, 0) + 11 * 3600 + 18 * 60;
+        let day = midnight(at, 0);
+        let n = notice("You've hit your 5-hour limit · resets 2:10pm (Europe/London)", at).unwrap();
+        assert_eq!((n.minutes, n.reset), (300, day + 14 * 3600 + 600));
+        let n = notice("You've hit your 5-hour limit · resets 1am (Europe/London)", at).unwrap();
+        assert_eq!(n.reset, day + 25 * 3600);
+        let later = local(day + 4 * 86400 + 43200);
+        let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][later.wMonth as usize - 1];
+        let n = notice(&format!("You've hit your weekly limit · resets {month} {}, 12:30pm (Europe/London)", later.wDay), at).unwrap();
+        assert_eq!((n.minutes, n.reset), (10080, day + 4 * 86400 + 12 * 3600 + 1800));
+        assert_eq!(notice("You've hit your weekly limit for Opus · resets 1am", at), None);
+        assert_eq!(notice("No response requested.", at), None);
+    }
+    #[test]
+    fn logs_are_counted_once_and_followed() {
+        let dir = std::env::temp_dir().join(format!("livepixel-books-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("project/session/subagents")).unwrap();
+        let answer = |id: &str, model: &str| format!(r#"{{"type":"assistant","timestamp":"2026-12-28T10:05:05.0Z","message":{{"id":"{id}",{model}"stop_reason":"end_turn","usage":{{"input_tokens":1000000}}}}}}"#) + "\n";
+        let opus = r#""model":"claude-opus-5-6","#;
+        // A continued session repeats the first answer; one line names no model.
+        fs::write(dir.join("project/one.jsonl"), answer("a", opus)).unwrap();
+        fs::write(dir.join("project/two.jsonl"), answer("a", opus) + &answer("b", "")).unwrap();
+        fs::write(dir.join("project/session/subagents/three.jsonl"), answer("c", opus) + "{unfinished").unwrap();
+        let mut books = Books::default();
+        let look = |books: &mut Books| {
+            let mut files = vec![];
+            logs(&dir, 5, 0, &mut files);
+            books.read(&files, claude_line, claude);
+            assert_eq!(books.tasks(&files, |p| p.parent().and_then(Path::parent) == Some(&*dir)).len(), 2);
+            books.ledger.since(0)
+        };
+        let sum = look(&mut books);
+        assert_eq!((sum.tokens, sum.cost, sum.more), (3_000_000, 12., false));
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(dir.join("project/two.jsonl")).unwrap();
+        f.write_all(answer("d", opus).as_bytes()).unwrap();
+        assert_eq!((look(&mut books).tokens, look(&mut books).tokens), (4_000_000, 4_000_000));
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn claude_sessions() {
@@ -506,23 +593,22 @@ mod tests {
             assert!(claude_line(s), "{s}");
             t.claude(&serde_json::from_str(s).unwrap())
         };
-        say(&mut t, r#"{"type":"custom-title","customTitle":"Tidy up"}"#);
         say(&mut t, r#"{"type":"user","timestamp":"2026-12-28T10:05:00.0Z","message":{"content":"hello"}}"#);
-        assert_eq!((t.name.as_str(), t.status.as_str(), t.started), ("Tidy up", "Running", 1798452300));
+        assert_eq!((t.status.as_str(), t.updated), ("Running", 1798452300));
         // The same answer over two lines is counted once.
         for _ in 0..2 {
             say(&mut t, r#"{"type":"assistant","timestamp":"2026-12-28T10:05:05.0Z","message":{"id":"a","stop_reason":"tool_use","usage":{"input_tokens":10,"cache_creation_input_tokens":200,"cache_read_input_tokens":3000,"output_tokens":40}}}"#);
         }
-        assert_eq!((t.tokens, t.turn_tokens, t.used), (3250, 3250, 3210));
+        assert_eq!((t.tokens, t.turn_tokens), (3250, 3250));
         say(&mut t, r#"{"type":"user","timestamp":"2026-12-28T10:05:06.0Z","message":{"content":[{"type":"tool_result","content":"x"}]}}"#);
-        assert_eq!((t.status.as_str(), t.started, t.turn_tokens), ("Running", 1798452300, 3250));
+        assert_eq!((t.status.as_str(), t.turn_tokens), ("Running", 3250));
         say(&mut t, r#"{"type":"assistant","timestamp":"2026-12-28T10:05:28.0Z","message":{"id":"b","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":5}}}"#);
-        assert_eq!((t.status.as_str(), t.finished, t.tokens), ("Done", 1798452328, 3260));
+        assert_eq!((t.status.as_str(), t.updated, t.tokens), ("Done", 1798452328, 3260));
         // Its own commands start nothing.
         say(&mut t, r#"{"type":"user","timestamp":"2026-12-28T10:06:00.0Z","message":{"content":"<command-name>/compact</command-name>"}}"#);
         assert_eq!(t.status, "Done");
         say(&mut t, r#"{"type":"user","timestamp":"2026-12-28T10:07:00.0Z","message":{"content":"again"}}"#);
-        assert_eq!((t.status.as_str(), t.turn_tokens, t.finished), ("Running", 0, 0));
+        assert_eq!((t.status.as_str(), t.turn_tokens), ("Running", 0));
         say(&mut t, r#"{"type":"user","timestamp":"2026-12-28T10:07:09.0Z","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#);
         assert_eq!(t.status, "Stopped");
         assert!(!claude_line(r#"{"type":"api-request-route","of":{"type":"user"}}"#));
@@ -530,13 +616,23 @@ mod tests {
     }
     #[test]
     fn claude_plan() {
-        let at = epoch() - 6 * 3600;
-        let json = format!(r#"{{"samples":[{{"t":{},"u":{{"fh":80,"sd":14}}}},{{"t":1000,"u":{{"fh":1,"sd":1}}}}]}}"#, at * 1000);
-        let [short, week] = claude_limits(&json).map(Option::unwrap);
-        // Its five hours are over, the week is not.
-        assert_eq!((short.used, week.used, week.seen), (0., 14., at));
-        assert!(week.label().ends_with("86% left") && week.reset_time().starts_with("As of"));
-        assert_eq!(claude_limits("no"), [None, None]);
+        let json = r#"{"samples":[{"t":2000000,"u":{"fh":80,"sd":140}},{"t":1000000,"u":{"sd":1}},{"u":{}}]}"#;
+        assert_eq!(claude_samples(json), [(2000, [Some(80.), Some(100.)]), (1000, [None, Some(1.)])]);
+        assert!(claude_samples("no").is_empty());
+    }
+    #[test]
+    fn limits_say_what_is_left() {
+        let l = |used, reset, about, minutes| Limit { used, reset, about, guess: about, minutes, seen: 1 };
+        let soon = epoch() + 60;
+        let one = l(Some(46.4), soon, true, 300);
+        assert_eq!((one.name(), one.share(), one.reset_time()), ("5 h".into(), "~54% left".into(), format!("Resets ~{}", clock(soon))));
+        let one = l(Some(86.), soon + 3 * 86400, false, 10080);
+        assert_eq!((one.share(), one.reset_time()), ("14% left".into(), format!("Resets {}", clock(soon + 3 * 86400))));
+        // Only the day of a week that was worked out.
+        assert_eq!(l(Some(1.), soon + 3 * 86400, true, 10080).reset_time().len(), "Resets ~01/01".len());
+        // Its time has passed.
+        assert_eq!((l(Some(99.), 5, true, 300).share(), l(Some(99.), 5, true, 300).reset_time()), ("100% left".into(), "Starts when used".into()));
+        assert_eq!((l(None, 0, false, 10080).share(), l(None, 0, false, 10080).reset_time()), ("Not known".into(), "Reset not known".into()));
     }
     #[test]
     fn metrics() {
@@ -552,11 +648,7 @@ mod tests {
         }
         assert!(task.running());
         assert_eq!(task.tokens, 2400);
-        assert!(task.limits[0]
-            .as_ref()
-            .unwrap()
-            .label()
-            .contains("Refresh due"));
+        assert_eq!(task.limits[0].as_ref().unwrap().share(), "100% left");
         assert!(task.limits[1].is_none());
         task.update(&serde_json::from_str(r#"{"payload":{"type":"task_complete"}}"#).unwrap());
         assert!(!task.running())

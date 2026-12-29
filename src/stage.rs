@@ -1,25 +1,43 @@
 //! What is on the island's live glass: a sheet of light that is stretched with it, and the page in ink.
-//! Pages fade into one another while the compositor moves the glass, so nothing is painted for a frame.
+//! Open and closed fade into one another while the compositor moves the glass, so nothing is painted for a frame.
+//! From page to page only the middle moves: the old one leaves to one side and the new one follows from the other.
 use crate::backing::{gfx, picture, repaint, Backing};
 use livepixel_compose::{
-    glass::{fade, go},
+    glass::{fade, go, scale},
     parts::Wave,
     Layer,
 };
-use livepixel_motion::Motion;
+use livepixel_motion::Spring;
 use livepixel_shapes::{color::rgb, rect};
 use std::time::{Duration, Instant};
 use windows::{
     core::{h, Error, Interface, Result},
     UI::Composition::*,
 };
+use windows_numerics::{Vector2, Vector3};
 
 pub type Pixels = (u32, u32, Vec<u8>);
-struct Page {
+/// What there is to see.
+pub struct Paper {
+    /// What stays from page to page. `None` when it has not changed, or there is none.
+    pub frame: Option<Pixels>,
+    pub body: Pixels,
+    /// Where the body goes, in pixels.
+    pub at: (f32, f32),
+}
+struct Body {
     ink: Layer,
-    holder: ContainerVisual,
     gone: Option<Instant>,
     wave: Option<(Bars, Wave)>,
+}
+struct Page {
+    frame: Option<Layer>,
+    holder: ContainerVisual,
+    /// The bodies are seen only inside this.
+    port: ContainerVisual,
+    at: (f32, f32),
+    bodies: Vec<Body>,
+    gone: Option<Instant>,
 }
 struct Light {
     layer: Layer,
@@ -57,14 +75,17 @@ pub struct Bars {
     pub step: f32,
     pub wide: f32,
     pub n: usize,
-    pub color: u32,
+    /// The first and the last bar; those between change from one to the other.
+    pub tones: [u32; 2],
 }
-/// How a new page comes in.
+/// How the open island takes the place of the small one, or the other way round.
 pub struct Entry {
-    pub motion: Motion,
+    pub enter: Duration,
+    pub leave: Duration,
     pub after: Duration,
-    /// From the side, in pixels.
-    pub slide: f32,
+    /// Grow from this share of its size.
+    pub from: f32,
+    pub spring: Option<Spring>,
 }
 impl Stage {
     pub fn new(back: &Backing) -> Option<Self> {
@@ -83,13 +104,12 @@ impl Stage {
     pub fn stale(&self, back: &Backing) -> bool {
         self.made != back.made()
     }
-    /// The next page, and the light for it if the glass changes its size.
-    pub fn turn(&mut self, back: &Backing, ink: &Pixels, light: Option<&Pixels>, e: &Entry) -> Result<()> {
+    /// Open or closed, and the light for it if the glass changes its size.
+    pub fn turn(&mut self, back: &Backing, paper: &Paper, light: Option<&Pixels>, e: &Entry) -> Result<()> {
         let now = Instant::now();
         let gfx = gfx().ok_or_else(Error::empty)?;
         let glass = back.glass().ok_or_else(Error::empty)?;
         let first = self.pages.is_empty();
-        let (enter, leave) = (e.motion.content_in(), e.motion.content_out());
         if let Some(px) = light {
             let layer = picture(&gfx, px)?;
             layer.stretch()?;
@@ -97,51 +117,97 @@ impl Stage {
             self.lights.Children()?.InsertAtTop(&layer.visual)?;
             // Both stay until the new one is there in full, or the edge would flicker.
             for s in self.sheets.iter_mut().filter(|s| s.gone.is_none()) {
-                fade(&s.layer.visual, None, 0., enter, Duration::ZERO)?;
-                s.gone = Some(now + enter);
+                fade(&s.layer.visual, None, 0., e.enter, Duration::ZERO)?;
+                s.gone = Some(now + e.enter);
             }
             if !first {
-                fade(&layer.visual, Some(0.), 1., enter, Duration::ZERO)?;
+                fade(&layer.visual, Some(0.), 1., e.enter, Duration::ZERO)?;
             }
             self.sheets.push(Light { layer, gone: None });
         }
-        let page = picture(&gfx, ink)?;
+        let (w, h) = paper.frame.as_ref().map_or((paper.body.0, paper.body.1), |f| (f.0, f.1));
         let holder = gfx.compositor.CreateContainerVisual()?;
-        glass.pin(&holder, ink.0 as f32, ink.1 as f32)?;
-        holder.Children()?.InsertAtTop(&page.visual)?;
+        glass.pin(&holder, w as f32, h as f32)?;
+        let frame = paper.frame.as_ref().map(|f| picture(&gfx, f)).transpose()?;
+        if let Some(f) = &frame {
+            holder.Children()?.InsertAtTop(&f.visual)?;
+        }
+        let port = gfx.compositor.CreateContainerVisual()?;
+        port.SetSize(Vector2 { X: paper.body.0 as f32, Y: paper.body.1 as f32 })?;
+        port.SetOffset(Vector3 { X: paper.at.0, Y: paper.at.1, Z: 0. })?;
+        port.SetClip(&gfx.compositor.CreateInsetClip()?)?;
+        holder.Children()?.InsertAtTop(&port)?;
+        let ink = picture(&gfx, &paper.body)?;
+        port.Children()?.InsertAtTop(&ink.visual)?;
         self.inks.Children()?.InsertAtTop(&holder)?;
         for p in self.pages.iter_mut().filter(|p| p.gone.is_none()) {
-            fade(&p.holder, None, 0., leave, Duration::ZERO)?;
-            p.gone = Some(now + leave);
+            fade(&p.holder, None, 0., e.leave, Duration::ZERO)?;
+            p.gone = Some(now + e.leave);
         }
-        if !first && !enter.is_zero() {
-            fade(&holder, Some(0.), 1., enter, e.after)?;
-            if e.slide != 0. {
-                go(&page.visual, h!("Offset.X"), Some(e.slide), 0., e.motion.follow(), e.after)?;
+        if !first && !e.enter.is_zero() {
+            fade(&holder, Some(0.), 1., e.enter, e.after)?;
+            if e.from != 1. {
+                holder.SetCenterPoint(Vector3 { X: w as f32 / 2., Y: 0., Z: 0. })?;
+                scale(&holder, Some(e.from), 1., e.spring, Duration::ZERO)?;
             }
         }
-        self.pages.push(Page { ink: page, holder, gone: None, wave: None });
+        let body = Body { ink, gone: None, wave: None };
+        self.pages.push(Page { frame, holder, port, at: paper.at, bodies: vec![body], gone: None });
         self.tidy(now);
         Ok(())
     }
+    /// The next page comes in from the right (`way` 1) or from the left (-1), and the one before makes room.
+    pub fn slide(&mut self, paper: &Paper, way: f32, spring: Option<Spring>) -> Result<()> {
+        let gfx = gfx().ok_or_else(Error::empty)?;
+        let Some(p) = self.pages.last_mut() else { return Err(Error::empty()) };
+        if let (Some(layer), Some(px)) = (&p.frame, &paper.frame) {
+            repaint(layer, px)?
+        }
+        let far = paper.body.0 as f32 * way;
+        let gone = Instant::now() + spring.map_or(Duration::ZERO, |s| Duration::from_secs_f32(s.settle(0.002)));
+        for b in p.bodies.iter_mut().filter(|b| b.gone.is_none()) {
+            go(&b.ink.visual, h!("Offset.X"), None, -far, spring, Duration::ZERO)?;
+            b.gone = Some(gone);
+        }
+        let ink = picture(&gfx, &paper.body)?;
+        p.port.Children()?.InsertAtTop(&ink.visual)?;
+        go(&ink.visual, h!("Offset.X"), Some(far), 0., spring, Duration::ZERO)?;
+        p.bodies.push(Body { ink, gone: None, wave: None });
+        Ok(())
+    }
     /// The same page with something else on it.
-    pub fn paint(&self, ink: &Pixels) -> Result<()> {
-        self.pages.last().map_or(Ok(()), |p| repaint(&p.ink, ink))
+    pub fn paint(&self, paper: &Paper) -> Result<()> {
+        let Some(p) = self.pages.last() else { return Ok(()) };
+        if let (Some(layer), Some(px)) = (&p.frame, &paper.frame) {
+            repaint(layer, px)?
+        }
+        p.bodies.last().map_or(Ok(()), |b| repaint(&b.ink, &paper.body))
     }
     /// Put the bars of the music on the page, or take them off it.
     pub fn wave(&mut self, want: Option<Bars>) -> Result<()> {
         let Some(p) = self.pages.last_mut() else { return Ok(()) };
+        let at = p.at;
+        let Some(p) = p.bodies.last_mut() else { return Ok(()) };
         if p.wave.as_ref().map(|w| w.0) == want {
             return Ok(());
+        }
+        let Some(gfx) = gfx() else { return Ok(()) };
+        // Another song: the same bars in other colours.
+        if let (Some((old, wave)), Some(b)) = (&mut p.wave, want) {
+            if (Bars { tones: b.tones, ..*old }) == b {
+                old.tones = b.tones;
+                return wave.blend(&gfx, b.tones.map(rgb));
+            }
         }
         // On the page itself, so that they slide and fade with it.
         let kids = p.ink.visual.Children()?;
         if let Some((_, old)) = p.wave.take() {
             kids.Remove(&old.visual)?;
         }
-        if let (Some(b), Some(gfx)) = (want, gfx()) {
-            let area = rect(b.x, b.middle - b.tall / 2., b.step * b.n as f32, b.tall);
-            let wave = Wave::bars(&gfx, area, b.n, b.step, b.wide, rgb(crate::glass::neutral(b.color) & 0xffffff))?;
+        if let Some(b) = want {
+            let area = rect(b.x - at.0, b.middle - at.1 - b.tall / 2., b.step * b.n as f32, b.tall);
+            let wave = Wave::bars(&gfx, area, b.n, b.step, b.wide, rgb(b.tones[0]))?;
+            wave.blend(&gfx, b.tones.map(rgb))?;
             kids.InsertAtTop(&wave.visual)?;
             p.wave = Some((b, wave));
             self.heard.clear();
@@ -154,7 +220,7 @@ impl Stage {
     /// The steps are made here, some 60 a second. Left to the compositor it would never come to rest while
     /// music plays, and draw every screen with the blur under the glass at its full rate, up to 240 times a second.
     pub fn levels(&mut self, levels: &[f32], dt: f32) -> bool {
-        let Some((b, w)) = self.pages.last().and_then(|p| p.wave.as_ref()) else { return false };
+        let Some((b, w)) = self.pages.last().and_then(|p| p.bodies.last()?.wave.as_ref()) else { return false };
         if self.heard.len() != levels.len() {
             self.heard = vec![0.; levels.len()]
         }
@@ -176,7 +242,12 @@ impl Stage {
         if let Ok(kids) = self.lights.Children() {
             self.sheets.retain(|s| !over(&s.gone) || kids.Remove(&s.layer.visual).is_err());
         }
-        self.pages.len() > 1 || self.sheets.len() > 1
+        for p in &mut self.pages {
+            if let Ok(kids) = p.port.Children() {
+                p.bodies.retain(|b| !over(&b.gone) || kids.Remove(&b.ink.visual).is_err());
+            }
+        }
+        self.pages.len() > 1 || self.sheets.len() > 1 || self.pages.iter().any(|p| p.bodies.len() > 1)
     }
 }
 

@@ -25,6 +25,7 @@ mod shortcuts;
 mod monitor;
 mod system;
 mod ui;
+mod usage;
 mod wave;
 mod wheel;
 use std::time::Instant;
@@ -120,8 +121,8 @@ fn act(v: &mut View, m: &mut Model, k: Hit) {
         Hit::Set(n) => m.timer.preset(n),
         Hit::More => m.wind(1, now),
         Hit::Less => m.wind(-1, now),
-        Hit::Up => v.offset = v.offset.saturating_sub(if ai(v.page) { 1 } else { 3 }),
-        Hit::Down => v.offset += if ai(v.page) { 1 } else { 3 },
+        Hit::Up => v.offset = v.offset.saturating_sub(3),
+        Hit::Down => v.offset += 3,
         Hit::File(i) => {
             if let Some(file) = m.files.get(i) {
                 shell::open(file)
@@ -285,7 +286,7 @@ unsafe fn run() -> Result<()> {
                     glass::apply(&m.prefs);
                     chinese.configure(owner, &m.prefs);
                     if !m.prefs.codex {
-                        m.tasks = [vec![], vec![]]
+                        m.feeds = Default::default()
                     }
                     m.percent = std::fs::read_to_string(livepixel::local(livepixel::UNITS))
                         .is_ok_and(|s| s.trim() == "percent");

@@ -38,28 +38,27 @@ fn load_text(name: &str, fallback: &str) -> Answer<String> {
         )),
     }
 }
-fn oc_window() -> Option<HWND> {
-    unsafe { FindWindowW(None, w!("OpenCapture.LivePixel.Settings.1")).ok() }
-}
 fn oc_signal(command: usize) -> bool {
+    std::env::var_os("LIVEPIXEL_CAPTURE_DATA").is_none() && livepixel::companion::ask(command, 4000) == Some(1)
+}
+/// How starting OpenCapture is going: nothing while it is under way, then what went wrong, if anything did.
+static STARTING: std::sync::Mutex<Option<Result<(), &'static str>>> = std::sync::Mutex::new(Some(Ok(())));
+fn oc_start(again: bool) {
+    // Tests leave the installed one alone.
     if std::env::var_os("LIVEPIXEL_CAPTURE_DATA").is_some() {
-        return false;
+        return;
     }
-    let Some(h) = oc_window() else { return false };
-    let mut result = 0;
-    unsafe {
-        SendMessageTimeoutW(
-            h,
-            WM_APP + 76,
-            WPARAM(command),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            4000,
-            Some(&mut result),
-        )
-        .0 != 0
-            && result == 1
+    if let Ok(mut state) = STARTING.lock() {
+        if state.take().is_none() {
+            return;
+        }
     }
+    std::thread::spawn(move || {
+        let done = livepixel::companion::ready(again);
+        if let Ok(mut state) = STARTING.lock() {
+            *state = Some(done);
+        }
+    });
 }
 fn oc_read() -> Value {
     if !oc_signal(0) {
@@ -444,13 +443,14 @@ impl Session {
             }
             "save" => self.save(req),
             "startOC" => {
-                if oc_window().is_none() {
-                    std::process::Command::new(livepixel::capture_home().join("OpenCapture.exe"))
-                        .spawn()
-                        .map_err(|_| "Could not start OpenCapture.")?;
-                }
+                oc_start(req["again"] == true);
                 Ok(Value::Null)
             }
+            // The page asks until it is over, so the window never stands still.
+            "startedOC" => match STARTING.lock().map(|s| *s).unwrap_or(Some(Ok(()))) {
+                None => Ok(json!(false)),
+                Some(done) => done.map(|_| json!(true)).map_err(Into::into),
+            },
             "reloadOC" => {
                 let state = oc_read();
                 if let Some(s) = &mut self.loaded {

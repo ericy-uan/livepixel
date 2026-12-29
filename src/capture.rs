@@ -8,27 +8,17 @@ use std::{
     time::{Duration, SystemTime},
 };
 use windows::{
-    core::w,
     Win32::{Foundation::*, UI::WindowsAndMessaging::*},
 };
-/// Have OpenCapture choose an area, for a picture or for a recording. It is started when it is not running.
+/// Have OpenCapture choose an area, for a picture or for a recording. It is started when it is not running, and started
+/// again when it does not answer.
 pub fn ask(record: bool) {
-    let window = || unsafe { FindWindowW(None, w!("OpenCapture.LivePixel.Settings.1")).ok() };
     // It takes its picture at once, and the radial menu must be gone from it.
     thread::sleep(Duration::from_millis(260));
-    let mut found = window();
-    if found.is_none() {
-        let home = livepixel::capture_home();
-        let started = std::process::Command::new(home.join("OpenCapture.exe")).arg("--startup").current_dir(home).spawn();
-        for _ in 0..if started.is_ok() { 40 } else { 0 } {
-            thread::sleep(Duration::from_millis(150));
-            found = window();
-            if found.is_some() {
-                break;
-            }
-        }
+    if livepixel::companion::ready(false).is_err() {
+        return;
     }
-    if let Some(h) = found {
+    if let Some(h) = livepixel::companion::window() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_APP + 76, WPARAM(if record { 3 } else { 2 }), LPARAM(0));
         }

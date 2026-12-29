@@ -41,17 +41,21 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 
 ## Panel tabs from left to right
 
-1. **Music** prioritises playing Spotify, then other playing Windows sessions, then paused sessions. Hover for transport controls. Click or drag the progress bar to seek where the player allows it. Animated bars indicate playback state. When there is no media session, the compact view shows local time, CPU and RAM.
+1. **Music** prioritises playing Spotify, then other playing Windows sessions, then paused sessions. Hover for transport controls. Click or drag the progress bar to seek where the player allows it. Animated bars move with the sound, in the two main colours of the album cover. When there is no media session, the compact view shows local time, CPU and RAM.
 2. **Mixer** controls master volume and every app with sound on any active output. Spotify stays on top, followed by the apps that are playing. Scroll through longer lists. Click speaker icons to mute. The cog opens Windows output settings. Sessions of one executable share a slider.
 3. **File shelf** accepts files dropped from Explorer. Click to open, drag out to copy or right-click to remove a reference. Exit clears the shelf. No originals are deleted. Moving or removing a source breaks its reference.
 4. **Timer** has 5, 15 and 25 minute presets. Use + and −, or scroll, for one-minute steps, also while it runs. A timer started on the taskbar appears here and the other way round.
-5. **System** shows CPU and GPU with their temperatures, RAM, VRAM, storage left and network speed. Choose what is on it in the settings. RAM defaults to total physical memory in use across the machine, including Windows and system processes. GB follows the Windows binary convention. Use **Show RAM as percentage** in the tray to toggle units. The app saves changes in LivePixel.ram.txt beside the EXE. Power, battery, built-in brightness, mute and volume changes briefly replace the compact view when supported.
-6. **Codex** shows recent local tasks, elapsed time, turn and thread tokens, context usage and the last recorded limits. Arrows step through tasks. The compact view shows a mark and a token count, without prompt text. The expanded page may show thread names.
-7. **Claude** shows the same for Claude Code sessions. The limits of the plan are those the Claude app last wrote down, with the time of that reading.
+5. **System** shows CPU and GPU with their temperatures, RAM, VRAM, storage left and network speed in Kb/s or Mb/s. Choose what is on it in the settings. RAM defaults to total physical memory in use across the machine, including Windows and system processes. GB follows the Windows binary convention. Use **Show RAM as percentage** in the tray to toggle units. The app saves changes in LivePixel.ram.txt beside the EXE. Power, battery, built-in brightness, mute and volume changes briefly replace the compact view when supported.
+6. **Codex** shows everything in one view: tokens and API cost today and over the last 30 days, how many tasks are running, and for both limits what is left and when it starts over. A bar turns red at 15% left. The compact view shows a mark and a token count while a task runs. No prompts and no task names are shown.
+7. **Claude** shows the same for Claude Code sessions. The Claude app writes its limits down only now and then. In between LivePixel works them out from what was used since, and marks such numbers with `~`.
+
+## Network on the taskbar
+
+The network panel lists the apps with the most traffic: the speed of each right now, and what it has downloaded and uploaded today. Windows tells the exact split of the live speed to administrators only, so that figure is both ways together. The amounts of today are those Windows keeps itself. They can be some minutes behind.
 
 ## OpenCapture
 
-Keep OpenCapture running and use your existing shortcuts. OpenCapture manages review and the clipboard. LivePixel watches the top level of `%USERPROFILE%\iCloudDrive\OpenCapture\Captures` and `Videos`. It adds newly appearing media files once their size stabilises. Existing files and private pending recordings are skipped. Files copied manually into those folders can appear too. Set the environment variable `OPENCAPTURE_HOME` before launch if the installation moves. The scissors action opens Captures with the newest files first.
+Keep OpenCapture running and use your existing shortcuts. If they stop responding, **LivePixel Settings → OpenCapture → Restart OpenCapture** closes it and starts it again. OpenCapture manages review and the clipboard. LivePixel watches the top level of `%USERPROFILE%\iCloudDrive\OpenCapture\Captures` and `Videos`. It adds newly appearing media files once their size stabilises. Existing files and private pending recordings are skipped. Files copied manually into those folders can appear too. Set the environment variable `OPENCAPTURE_HOME` before launch if the installation moves. The scissors action opens Captures with the newest files first.
 
 LivePixel can be seen in screenshots. The watcher only reads those folders. OpenCapture's own settings change only when you change them in LivePixel Settings.
 
@@ -88,7 +92,7 @@ This is a native Rust macro engine. It needs no AutoHotkey installation and does
 
 ## Privacy, data and limits
 
-The app reads local structured Codex events and thread names from `CODEX_HOME` or `%USERPROFILE%\.codex`. It checks up to ten recent logs roughly every two seconds. For Claude it reads the counters and titles in `%USERPROFILE%\.claude\projects` and the usage history of the Claude app. It does not access API keys or request online billing data. Usage is the latest recorded snapshot for each thread. Token counts can include cached input. Context uses the last reported request count divided by the recorded context window. After five minutes without a fresh event a running task appears idle. Expired windows show that an update is due. Manual quota reset eligibility is unknown. Log format changes can affect the display.
+The app reads local structured Codex events and thread names from `CODEX_HOME` or `%USERPROFILE%\.codex`. It looks at the logs of the last 30 days, and only at what is new in them. For Claude it reads the counters in `%USERPROFILE%\.claude\projects` and the usage history of the Claude app. It does not access API keys or request online billing data. Token counts include cached input. The API cost is what the same tokens would come to at the public prices of December 2026. It is not a bill: a plan does not charge it. Models without a known price are counted in tokens only, and the cost then ends in `+`. After five minutes without a fresh event a running task appears idle. Log format changes can affect the display.
 
 Windows topmost mode remains enabled during fullscreen use. Exclusive fullscreen, protected desktops and competing topmost windows may cover the dynamic island. Windows controls notification access. If permission is unavailable, previews remain off. Brightness events require a compatible WMI monitor. The portable build is unsigned.
 

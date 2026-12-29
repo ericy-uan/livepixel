@@ -13,6 +13,8 @@ use livepixel_platform::wins::Win;
 const PAD: f32 = 18.0;
 use livepixel_platform::{self as os, stats::By};
 const TOP: usize = 6;
+/// How tall an app is in the list of the network.
+const FLOW: f32 = 42.0;
 const TRANSPORT: f32 = 44.0;
 /// One window among those of an app.
 pub const PREVIEW: (f32, f32) = (230.0, 170.0);
@@ -30,7 +32,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Widget(i) => match i {
             Element::Memory if st.stats.vram.is_some() => (620.0, PAD * 2.0 + 30.0 + 92.0 + TOP as f32 * 38.0),
             Element::Memory | Element::Cpu | Element::Gpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + TOP as f32 * 38.0),
-            Element::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
+            Element::Network => (360.0, (PAD * 2.0 + 30.0 + 150.0 + 66.0 + 12.0 + TOP as f32 * FLOW).min(max)),
             Element::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Element::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
             Element::Github => (400.0, 260.0),
@@ -113,12 +115,15 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 ui.p.chart(plot, &h, 2.0, col, k == 0);
             }
             ui.right(&speed(peak as f64), rect(r.x, r.y + 5.0, r.w - 10.0, 14.0), 10.5, 400, c.faint);
-            for (r, (l, v, down, col)) in a.columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, true, c.accent), (tr("Upload"), st.stats.up, false, c.good)]) {
+            let both = a.cut_top(66.0);
+            for (r, (l, v, down, col)) in both.columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, true, c.accent), (tr("Upload"), st.stats.up, false, c.good)]) {
                 ui.card(r);
                 arrow(ui.p, rect(r.x + 14.0, r.y + 13.5, 13.0, 13.0), 13.0, down, col);
                 ui.text(l, rect(r.x + 32.0, r.y + 11.0, r.w - 38.0, 18.0), 12.0, 400, c.dim);
                 ui.text(&speed(v), rect(r.x + 14.0, r.y + 31.0, r.w - 20.0, 22.0), 15.0, 600, c.text);
             }
+            a.cut_top(12.0);
+            flows(ui, a);
         }
         Element::Disk => {
             title(ui, &mut a, tr("Disks"), "");
@@ -223,9 +228,29 @@ fn top(ui: &mut Ui, mut a: Rect, by: By) {
             By::Cpu => share(p.cpu),
             By::Gpu => share(p.gpu),
             By::Vram => bytes(p.vram),
+            By::Network => speed(p.net),
         };
         ui.right(&much, r.cut_right(74.0), 12.5, 600, c.text);
         ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
+    }
+}
+
+/// The apps with the most traffic: how fast right now, and below what each has downloaded and uploaded today.
+fn flows(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    for p in st.top.iter().take(TOP) {
+        let mut r = a.cut_top(FLOW);
+        ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
+        r.cut_left(10.0);
+        ui.right(&speed(p.net), rect(r.right() - 84.0, r.y + 4.0, 84.0, 18.0), 12.5, 600, if p.net > 0.0 { c.text } else { c.faint });
+        ui.text(&st.app_name(&p.exe), rect(r.x, r.y + 4.0, r.w - 90.0, 18.0), 13.0, 400, c.text);
+        let mut x = r.x + 5.0;
+        for (n, down, col) in [(p.today.0, true, c.accent), (p.today.1, false, c.good)] {
+            arrow(ui.p, rect(x - 4.0, r.y + 26.0, 8.0, 8.0), 8.0, down, col);
+            ui.text(&bytes(n), rect(x + 8.0, r.y + 22.0, 74.0, 16.0), 11.5, 400, c.dim);
+            x += 84.0;
+        }
+        ui.right("today", rect(r.right() - 60.0, r.y + 22.0, 60.0, 16.0), 11.5, 400, c.faint);
     }
 }
 

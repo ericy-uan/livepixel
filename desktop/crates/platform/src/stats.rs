@@ -46,6 +46,10 @@ pub struct Process {
     pub memory: u64,
     pub gpu: f32,
     pub vram: u64,
+    /// Bytes per second, both ways together.
+    pub net: f64,
+    /// Bytes downloaded and uploaded today.
+    pub today: (u64, u64),
 }
 /// What the list of programs goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +58,7 @@ pub enum By {
     Cpu,
     Gpu,
     Vram,
+    Network,
 }
 
 /// How long disks and the list of programs stay as they are while the rest is read more often.
@@ -71,6 +76,10 @@ pub struct Sampler {
     per_process: HashMap<u32, (u64, u64)>,
     process_total: u64,
     top_at: Option<Instant>,
+    /// `(creation_time, bytes moved)` per PID, and the calmed flow of each app.
+    per_flow: HashMap<u32, (u64, u64)>,
+    flows: HashMap<String, f64>,
+    today: crate::traffic::Today,
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -136,6 +145,8 @@ impl Sampler {
     /// Drop cached per-process timings so reopening the widget starts fresh.
     pub fn clear_top(&mut self) {
         self.per_process.clear();
+        self.per_flow.clear();
+        self.flows.clear();
         self.process_total = 0;
         self.top_at = None;
     }
@@ -150,6 +161,33 @@ impl Sampler {
         (hungriest(&all, n, By::Memory), hungriest(&all, n, By::Vram))
     }
 
+    /// The apps with the most traffic now, then those with the most today.
+    pub fn top_network(&mut self, n: usize) -> Vec<Process> {
+        let today = self.today.look();
+        let all = self.programs(By::Network, &HashMap::new(), &HashMap::new());
+        let mut apps: HashMap<String, Process> = HashMap::new();
+        for p in all {
+            let a = apps.entry(crate::traffic::key(&p.exe)).or_default();
+            // The largest process has the app's own picture.
+            if p.memory >= a.memory {
+                (a.exe, a.memory) = (p.exe, p.memory);
+            }
+            a.net += p.net;
+        }
+        for (key, t) in today {
+            if t.exe.is_empty() && !apps.contains_key(&key) {
+                continue;
+            }
+            let a = apps.entry(key).or_insert_with(|| Process { exe: t.exe, ..Default::default() });
+            a.today = (t.down, t.up);
+        }
+        for (key, a) in &mut apps {
+            a.net = steady(self.flows.get(key).copied().unwrap_or(a.net), a.net);
+        }
+        self.flows = apps.iter().filter(|a| a.1.net > 0.0).map(|(k, a)| (k.clone(), a.net)).collect();
+        hungriest(&apps.into_values().collect::<Vec<_>>(), n, By::Network)
+    }
+
     fn programs(&mut self, by: By, gpu: &HashMap<u32, f32>, vram: &HashMap<u32, u64>) -> Vec<Process> {
         let now = Instant::now();
         // When the widget was closed (e.g. with no stats element on the bar), old deltas are stale.
@@ -158,6 +196,8 @@ impl Sampler {
         }
         let mut by_exe: HashMap<String, Process> = HashMap::new();
         let mut seen = HashMap::with_capacity(self.per_process.len());
+        let mut flows = HashMap::new();
+        let passed = self.top_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
         let (_, total) = cpu_times();
         let dt = total.saturating_sub(self.process_total).max(1);
         let mut buf = [0u16; 1024];
@@ -180,6 +220,7 @@ impl Sampler {
                     let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
                     let mut len = buf.len() as u32;
                     let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
+                    let moved = (by == By::Network).then(|| crate::traffic::moved(p)).flatten();
                     let _ = CloseHandle(p);
                     let (created, used) = (ft(a), ft(k) + ft(u));
                     let cpu = process_cpu(self.per_process.get(&pid).copied(), created, used, dt);
@@ -190,6 +231,13 @@ impl Sampler {
                         entry.memory += c.PrivateUsage as u64;
                         entry.gpu += drawn.unwrap_or(0.0);
                         entry.vram += held.unwrap_or(0);
+                        if let Some(bytes) = moved {
+                            // As above: a number given again to a new process starts anew.
+                            if let Some((_, was)) = self.per_flow.get(&pid).filter(|f| f.0 == created && passed > 0.0) {
+                                entry.net += bytes.saturating_sub(*was) as f64 / passed;
+                            }
+                            flows.insert(pid, (created, bytes));
+                        }
                     }
                 } else if pid > 4 && (drawn.is_some() || held.is_some()) {
                     // Windows' own, such as the one that puts the desktop together, keep their path to themselves.
@@ -205,6 +253,7 @@ impl Sampler {
             let _ = CloseHandle(s);
         }
         self.per_process = seen;
+        self.per_flow = flows;
         self.process_total = total;
         self.top_at = Some(now);
         by_exe.into_iter().map(|(exe, p)| Process { exe, gpu: p.gpu.min(1.0), ..p }).collect()
@@ -212,14 +261,28 @@ impl Sampler {
 }
 
 fn hungriest(all: &[Process], n: usize, by: By) -> Vec<Process> {
-    let mut out: Vec<&Process> = all.iter().filter(|p| by != By::Vram || p.vram > 0).collect();
+    let mut out: Vec<&Process> = all.iter().filter(|p| (by != By::Vram || p.vram > 0) && (by != By::Network || p.net > 0.0 || p.today != (0, 0))).collect();
     match by {
         By::Memory => out.sort_by_key(|p| std::cmp::Reverse(p.memory)),
         By::Cpu => out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory))),
         By::Gpu => out.sort_by(|a, b| b.gpu.total_cmp(&a.gpu).then(b.memory.cmp(&a.memory))),
         By::Vram => out.sort_by_key(|p| std::cmp::Reverse(p.vram)),
+        By::Network => {
+            let today = |p: &Process| p.today.0 + p.today.1;
+            out.sort_by(|a, b| b.net.total_cmp(&a.net).then(today(b).cmp(&today(a))));
+        }
     }
     out.into_iter().take(n).cloned().collect()
+}
+
+/// Traffic comes in bursts; the list follows without jumping about. Next to nothing is nothing.
+fn steady(was: f64, now: f64) -> f64 {
+    let v = was * 0.6 + now * 0.4;
+    if v < 60.0 {
+        0.0
+    } else {
+        v
+    }
 }
 
 /// `Intel(R) Core(TM) i7-14650HX` and `NVIDIA GeForce RTX 5070 Laptop GPU` as people write them.
@@ -356,6 +419,12 @@ mod tests {
         assert_eq!((names(By::Memory), names(By::Vram)), ("ac".into(), "cb".into()));
         // Only programs that have something on the card.
         assert_eq!(hungriest(&all, 9, By::Vram).len(), 2);
+        // Traffic now comes before traffic earlier today, and nothing at all is left out.
+        let one = |exe: &str, net, down| Process { exe: exe.into(), net, today: (down, 1), ..Default::default() };
+        let all = [one("early", 0.0, 900), one("busy", 5000.0, 0), one("late", 0.0, 2000), Process { exe: "idle".into(), ..Default::default() }];
+        let list: Vec<_> = hungriest(&all, 9, By::Network).into_iter().map(|p| p.exe).collect();
+        assert_eq!(list, ["busy", "late", "early"]);
+        assert_eq!((steady(0.0, 100.0), steady(1000.0, 1000.0)), (0.0, 1000.0));
     }
     #[test]
     fn sample_skips_disks_and_clears_drive_history_when_unused() {

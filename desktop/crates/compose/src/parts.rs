@@ -162,6 +162,11 @@ impl Wave {
         let b = gfx.compositor.CreateColorBrushWithColor(ui_color(col))?;
         self.shapes.iter().try_for_each(|s| s.SetFillBrush(&b))
     }
+    /// From one colour on the left to another on the right.
+    pub fn blend(&self, gfx: &Gfx, [a, b]: [Color; 2]) -> Result<()> {
+        let last = (self.shapes.len().max(2) - 1) as f32;
+        self.shapes.iter().enumerate().try_for_each(|(i, s)| s.SetFillBrush(&gfx.compositor.CreateColorBrushWithColor(ui_color(a.mix(b, i as f32 / last)))?))
+    }
     /// Loudness of each bar, 0–1; it is reached in `time`.
     pub fn set(&self, levels: &[f32], time: Duration) -> Result<()> {
         let c = self.props.Compositor()?;
