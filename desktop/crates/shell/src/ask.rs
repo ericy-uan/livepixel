@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 11434;
+const RECOMMENDED: &str = "qwen3.5:4b";
 const ROLE: &str = "You answer inside a small Start menu on Windows. If the text is a word or term, define it. If it is a question, answer it. \
 Begin with the answer itself. Use plain text without Markdown and at most 120 words unless asked for more. Answer in the language of the question. \
 You have no internet access. Say so when something recent matters, and say when you are not sure.";
@@ -123,7 +124,7 @@ pub fn shown(s: &str) -> String {
 pub fn start(link: &Link, n: u64, model: String, messages: Vec<Value>) {
     let link = link.clone();
     thread("answer", move || {
-        let end = match answer(&link, n, &model, messages) {
+        let end = match answer(n, &model, messages, |t| link.send(Msg::Answer(n, Part::Text(t)))) {
             Ok(()) => Part::Done,
             Err(e) => Part::Failed(e),
         };
@@ -145,11 +146,14 @@ fn wake() -> Said<TcpStream> {
     // Only where its installer puts it, or a file of that name in the search path would do.
     let local = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join(r"Programs\Ollama\ollama.exe"));
     let Some(exe) = local.filter(|p| p.exists()) else {
-        return Err("Ollama is not running. Install it from ollama.com, then run: ollama pull llama3.2".into());
+        return Err(format!("Install Ollama from ollama.com, then run: ollama pull {RECOMMENDED}"));
     };
     std::process::Command::new(exe)
         .arg("serve")
         .env("OLLAMA_HOST", format!("127.0.0.1:{PORT}"))
+        .env("OLLAMA_NO_CLOUD", "1")
+        .env("OLLAMA_NUM_PARALLEL", "1")
+        .env("OLLAMA_CONTEXT_LENGTH", "4096")
         .creation_flags(NO_WINDOW)
         .spawn()
         .map_err(|_| "Ollama could not be started.")?;
@@ -191,12 +195,16 @@ fn request(mut s: TcpStream, path: &str, body: Option<&Value>) -> Said<BufReader
     let why = serde_json::from_str::<Value>(&why).ok().and_then(|v| v["error"].as_str().map(str::to_string));
     Err(why.unwrap_or("Ollama refused the question.".into()))
 }
+fn runs_here(model: &Value) -> bool {
+    ["remote_host", "remote_model"].iter().all(|&k| model[k].is_null() || model[k] == "")
+}
 /// The model to use out of what is installed. Never one that runs somewhere else.
 fn choose(list: &Value, wanted: &str) -> Said<String> {
+    let wanted = wanted.trim();
     let name = |m: &Value| m["name"].as_str().unwrap_or_default().to_string();
     let here = |m: &&Value| {
         let n = name(m);
-        !n.is_empty() && !n.ends_with("cloud") && m["remote_host"].as_str().is_none_or(str::is_empty) && m["remote_model"].as_str().is_none_or(str::is_empty)
+        !n.is_empty() && !n.to_ascii_lowercase().ends_with("cloud") && runs_here(m)
     };
     let all = list["models"].as_array().cloned().unwrap_or_default();
     if !wanted.is_empty() {
@@ -209,13 +217,35 @@ fn choose(list: &Value, wanted: &str) -> Said<String> {
         .filter(here)
         .map(name)
         .find(|n| !["embed", "bge-", "minilm", "rerank"].iter().any(|w| n.contains(w)))
-        .ok_or("No local model is installed. Run: ollama pull llama3.2".into())
+        .ok_or_else(|| format!("No local model is installed. Run: ollama pull {RECOMMENDED}"))
 }
-fn answer(link: &Link, n: u64, wanted: &str, messages: Vec<Value>) -> Said<()> {
-    let mut list = String::new();
-    request(wake()?, "/api/tags", None)?.take(1 << 20).read_to_string(&mut list).map_err(|_| GONE)?;
-    let model = choose(&serde_json::from_str(&list).unwrap_or_default(), wanted)?;
-    let ask = json!({"model": model, "messages": messages, "stream": true, "keep_alive": "10m", "options": {"num_predict": 900}});
+fn chat_request(model: &str, messages: Vec<Value>) -> Value {
+    let mut ask = json!({"model": model, "messages": messages, "stream": true, "keep_alive": "5m", "options": {"num_predict": 900}});
+    if model.starts_with("qwen3.5:") {
+        // Start needs the first visible word quickly. Bound the cache on laptop GPUs.
+        ask["think"] = json!(false);
+        ask["options"] = json!({"num_ctx": 4096, "num_predict": 640, "temperature": 0.3});
+    }
+    ask
+}
+fn metadata(path: &str, body: Option<&Value>) -> Said<Value> {
+    let r = request(wake()?, path, body)?;
+    serde_json::from_reader(r.take(4 << 20)).map_err(|_| "Could not read the local model details from Ollama.".into())
+}
+fn answer(n: u64, wanted: &str, messages: Vec<Value>, mut text: impl FnMut(String)) -> Said<()> {
+    let model = choose(&metadata("/api/tags", None)?, wanted)?;
+    // Check the resolved model too. A local-looking alias can refer to a cloud model.
+    let info = metadata("/api/show", Some(&json!({"model": model})))?;
+    if !info.is_object() || !runs_here(&info) {
+        return Err(format!("Choose a local model in LivePixel Settings. {model} cannot run locally."));
+    }
+    if info["capabilities"].as_array().is_some_and(|caps| !caps.iter().any(|s| s == "completion")) {
+        return Err(format!("{model} cannot answer questions. Choose a chat model in LivePixel Settings."));
+    }
+    if NEWEST.load(SeqCst) != n {
+        return Ok(());
+    }
+    let ask = chat_request(&model, messages);
     let mut r = request(wake()?, "/api/chat", Some(&ask))?;
     let mut line = String::new();
     loop {
@@ -232,7 +262,7 @@ fn answer(link: &Link, n: u64, wanted: &str, messages: Vec<Value>) -> Said<()> {
             return Err(e.into());
         }
         if let Some(t) = v["message"]["content"].as_str().filter(|t| !t.is_empty()) {
-            link.send(Msg::Answer(n, Part::Text(t.into())));
+            text(t.into());
         }
         if v["done"] == true {
             return Ok(());
@@ -275,6 +305,35 @@ mod tests {
             assert!(choose(&list, bad).is_err());
         }
         assert!(choose(&json!({"models": []}), "").is_err());
+    }
+    #[test]
+    fn start_gives_qwen_a_small_context_and_skips_thinking() {
+        let ask = chat_request(RECOMMENDED, vec![json!({"role":"user","content":"你好"})]);
+        assert_eq!(ask["think"], false);
+        assert_eq!(ask["stream"], true);
+        assert_eq!(ask["options"]["num_ctx"], 4096);
+        assert_eq!(ask["messages"][0]["content"], "你好");
+        assert!(chat_request("llama3.2:latest", vec![]).get("think").is_none());
+        assert!(!runs_here(&json!({"remote_model":"some-remote-model"})));
+        assert!(choose(&json!({"models":[{"name":"test:CLOUD"}]}), "").is_err());
+    }
+    #[test]
+    #[ignore = "needs the installed Ollama and qwen3.5:4b on this PC"]
+    fn installed_model_answers_in_start() {
+        let mut chat = Chat::default();
+        for (question, expected) in [("What is 17 times 13? Give only the number.", "221"), ("Now add 9. Give only the number.", "230"), ("法国的首都是哪里？只写城市名。", "巴黎")] {
+            let (n, messages) = chat.ask(question, false);
+            let since = Instant::now();
+            let mut first = None;
+            answer(n, RECOMMENDED, messages, |t| {
+                first.get_or_insert_with(|| since.elapsed());
+                assert!(chat.hear(n, Part::Text(t)));
+            }).unwrap();
+            assert!(chat.hear(n, Part::Done));
+            let got = shown(&chat.exchanges.last().unwrap().answer);
+            eprintln!("First text {first:?}, total {:?}, answer {got}", since.elapsed());
+            assert!(got.contains(expected), "expected {expected}, got {got}");
+        }
     }
     #[test]
     fn plain_text() {
