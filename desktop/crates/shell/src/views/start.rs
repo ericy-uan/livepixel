@@ -29,9 +29,13 @@ fn listed(st: &State) -> &[livepixel_platform::apps::App] {
         &[]
     }
 }
+pub fn can_ask(st: &State) -> bool {
+    st.cfg.bar.ask && !st.draft(Field::Search).trim().is_empty()
+}
 /// Long enough to mean something, and wanted.
 pub fn worth_asking(st: &State) -> bool {
-    st.cfg.bar.ask && st.draft(Field::Search).trim().chars().count() >= if st.draft(Field::Search).is_ascii() { 3 } else { 1 }
+    let q = st.draft(Field::Search).trim();
+    can_ask(st) && (!q.is_ascii() || q.len() >= 2)
 }
 fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
@@ -84,7 +88,7 @@ pub fn draw(ui: &mut Ui) {
     ui.center(&initial, pic, 13.5, 600, c.on_accent);
     ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
     ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
-    if !st.chat.exchanges.is_empty() {
+    if st.cfg.bar.ask && !st.chat.exchanges.is_empty() {
         let r = foot.cut_right(172.0);
         ui.button(r.center(164.0, 34.0), None, "Last conversation", Kind::Quiet, Act::Chat(true));
     }
@@ -209,6 +213,17 @@ pub fn body(ui: &mut Ui) {
 
 fn results(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
+    if st.results.is_empty() {
+        if can_ask(st) {
+            let mut prompt = a.center(a.w, 68.0);
+            ui.button(prompt.cut_top(36.0).center(176.0, 36.0), None, "Ask on this PC", Kind::Normal, Act::AskStart);
+            let hint = if worth_asking(st) { "Press Enter or pause for an answer" } else { "Press Enter for an answer" };
+            ui.center(hint, prompt, 12.0, 400, c.dim);
+        } else {
+            ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
+        }
+        return;
+    }
     let mut foot = a.cut_bottom(20.0);
     for (key, what) in [("Enter", tr("Open")), ("Ctrl + Enter", tr("As administrator")), ("↑ ↓", tr("Choose")), ("Esc", tr("Close"))] {
         let w = ui.p.measure(key, 11.0, 600) + 12.0;
@@ -222,14 +237,6 @@ fn results(ui: &mut Ui, mut a: Rect) {
     a.cut_bottom(12.0);
     let mut side = a.cut_right(a.w * 0.4);
     a.cut_right(14.0);
-    if st.results.is_empty() {
-        if worth_asking(st) {
-            ui.empty(a, g::SEARCH, "No matching app or setting", "Press Enter to ask the AI on this PC");
-        } else {
-            ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
-        }
-        return;
-    }
     for (i, h) in st.results.iter().take(ROWS).enumerate() {
         let r = a.cut_top(ROW);
         let q = r.inset(0.0, 1.5);

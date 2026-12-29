@@ -186,6 +186,7 @@ pub enum Act {
     TimerStop,
     /// Show the conversation in Start, or go back to searching.
     Chat(bool),
+    AskStart,
     ChatNew,
     ChatStop,
     Tab(Tab),
