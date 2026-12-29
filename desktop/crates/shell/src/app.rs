@@ -607,6 +607,10 @@ impl App {
             Tick::Look => {
                 self.after(Tick::Look, 2000);
                 self.look_around();
+                // Explorer does not always say when it gives the space of the bar away.
+                for s in &mut self.screens {
+                    s.check_strip(&self.st);
+                }
             }
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),

@@ -436,15 +436,15 @@ mod tests {
         let standup = "DTSTART;TZID=America/New_York:20261207T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO";
         assert_eq!(at(standup, Date::new(2026, 12, 21), 7), ["2026-12-21 15:30"]);
         assert_eq!(at(standup, Date::new(2027, 3, 8), 14), ["2027-03-08 15:30", "2027-03-15 14:30"], "they change their clocks, we do not");
-        assert_eq!(at("DTSTART;TZID=America/New_York:20261204T200000\nRRULE:FREQ=WEEKLY;BYDAY=FR", Date::new(2026, 12, 12), 7), ["2026-12-12 2:00"], "still Friday over there");
+        assert_eq!(at("DTSTART;TZID=America/New_York:20261204T200000\nRRULE:FREQ=WEEKLY;BYDAY=FR", Date::new(2026, 12, 12), 7), ["2026-12-12 02:00"], "still Friday over there");
         assert_eq!(
             at(
                 "DTSTART;TZID=America/New_York:20261207T093000\nRRULE:FREQ=DAILY;UNTIL=20261211T143000Z\nEXDATE;TZID=America/New_York:20261208T093000\nEXDATE:20261209T143000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:a\nRECURRENCE-ID;TZID=America/New_York:20261210T093000\nDTSTART;TZID=America/New_York:20261210T110000",
                 Date::new(2026, 12, 7), 7),
             ["2026-12-07 15:30", "2026-12-10 17:00", "2026-12-11 15:30"]
         );
-        assert_eq!(at("DTSTART;VALUE=DATE;TZID=America/New_York:20261224", Date::new(2026, 12, 24), 1), ["2026-12-24 0:00"], "a whole day stays one");
-        assert_eq!(at("DTSTART;TZID=Nowhere:20261224T093000", Date::new(2026, 12, 24), 1), ["2026-12-24 9:30"]);
+        assert_eq!(at("DTSTART;VALUE=DATE;TZID=America/New_York:20261224", Date::new(2026, 12, 24), 1), ["2026-12-24 00:00"], "a whole day stays one");
+        assert_eq!(at("DTSTART;TZID=Nowhere:20261224T093000", Date::new(2026, 12, 24), 1), ["2026-12-24 09:30"]);
     }
     #[test]
     fn time_zones_of_outlook() {
@@ -459,8 +459,8 @@ mod tests {
         let ny = &zones[1];
         let utc = |m, d, minutes| crate::date::clock(crate::date::minutes(ny.utc(Date::new(2007, m, d).at(minutes))), true);
         // Both examples are from RFC 5545, 3.3.5.
-        assert_eq!(utc(11, 4, 90), "5:30", "twice that night, and the first time is meant");
-        assert_eq!(utc(3, 11, 150), "7:30", "never that night, so it is an hour later");
+        assert_eq!(utc(11, 4, 90), "05:30", "twice that night, and the first time is meant");
+        assert_eq!(utc(3, 11, 150), "07:30", "never that night, so it is an hour later");
         for (m, d) in [(1, 1), (3, 10), (3, 12), (7, 1), (11, 3), (11, 5)] {
             let t = Date::new(2027, m, d).at(720);
             assert_eq!(ny.clock(ny.utc(t)), t);
@@ -502,7 +502,7 @@ mod tests {
         let r = list(
             "BEGIN:VEVENT\nUID:a\nSUMMARY:Standup\nDTSTART;TZID=Europe/Warsaw:20261130T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR\nEXDATE;TZID=Europe/Warsaw:20261225T093000\nEND:VEVENT\nBEGIN:VEVENT\nUID:a\nRECURRENCE-ID:20261223T093000\nSUMMARY:Standup late\nDTSTART:20261223T110000\nEND:VEVENT",
             Date::new(2026, 12, 21), 7);
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2026-12-21 9:30", "2026-12-23 11:00"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2026-12-21 09:30", "2026-12-23 11:00"]);
     }
     #[test]
     fn every_rule_keeps_to_its_months() {
@@ -525,42 +525,42 @@ mod tests {
         assert_eq!(one("FREQ=MONTHLY;BYDAY=-1FR", "20261127T100000", Date::new(2026, 12, 1), 31), ["2026-12-25 10:00"]);
         assert_eq!(one("FREQ=MONTHLY;BYDAY=2TU", "20261110T100000", Date::new(2026, 12, 1), 31), ["2026-12-08 10:00"]);
         assert_eq!(one("FREQ=MONTHLY", "20260131T100000", Date::new(2026, 3, 1), 31), ["2026-03-31 10:00"]);
-        assert_eq!(one("FREQ=YEARLY", "19900315", Date::new(2027, 3, 1), 31), ["2027-03-15 0:00"]);
+        assert_eq!(one("FREQ=YEARLY", "19900315", Date::new(2027, 3, 1), 31), ["2027-03-15 00:00"]);
         assert_eq!(one("FREQ=SECONDLY", "20261224T100000", Date::new(2026, 12, 24), 1).len(), 1);
     }
     #[test]
     fn dates_that_were_added() {
         let at = |body: &str| list(&format!("{NEW_YORK}\nBEGIN:VEVENT\nUID:a\nSUMMARY:x\n{body}\nEND:VEVENT"), Date::new(2026, 12, 1), 31).into_iter().map(|e| e.1).collect::<Vec<_>>();
-        assert_eq!(at("DTSTART:20261201T090000\nRDATE:20261209T100000,20261217T090000\nRDATE:20261203T090000"), ["2026-12-01 9:00", "2026-12-03 9:00", "2026-12-09 10:00", "2026-12-17 9:00"]);
-        assert_eq!(at("DTSTART:20261201T090000\nRRULE:FREQ=WEEKLY;COUNT=2\nRDATE:20261208T090000,20261210T090000"), ["2026-12-01 9:00", "2026-12-08 9:00", "2026-12-10 9:00"], "in both is still once");
+        assert_eq!(at("DTSTART:20261201T090000\nRDATE:20261209T100000,20261217T090000\nRDATE:20261203T090000"), ["2026-12-01 09:00", "2026-12-03 09:00", "2026-12-09 10:00", "2026-12-17 09:00"]);
+        assert_eq!(at("DTSTART:20261201T090000\nRRULE:FREQ=WEEKLY;COUNT=2\nRDATE:20261208T090000,20261210T090000"), ["2026-12-01 09:00", "2026-12-08 09:00", "2026-12-10 09:00"], "in both is still once");
         assert_eq!(
             at("DTSTART;TZID=America/New_York:20261201T093000\nRDATE;TZID=America/New_York:20261202T093000\nRDATE;VALUE=PERIOD:20261203T143000Z/PT1H"),
             ["2026-12-01 15:30", "2026-12-02 15:30", "2026-12-03 15:30"]
         );
-        assert_eq!(at("DTSTART;VALUE=DATE:20261224\nRDATE;VALUE=DATE:20261231"), ["2026-12-24 0:00", "2026-12-31 0:00"]);
-        assert_eq!(at("DTSTART:20261201T090000\nRDATE:20261209T090000,20261210T090000\nEXDATE:20261209T090000"), ["2026-12-01 9:00", "2026-12-10 9:00"]);
+        assert_eq!(at("DTSTART;VALUE=DATE:20261224\nRDATE;VALUE=DATE:20261231"), ["2026-12-24 00:00", "2026-12-31 00:00"]);
+        assert_eq!(at("DTSTART:20261201T090000\nRDATE:20261209T090000,20261210T090000\nEXDATE:20261209T090000"), ["2026-12-01 09:00", "2026-12-10 09:00"]);
     }
     #[test]
     fn monthly_plain_weekdays_include_every_match() {
         let r = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261207T090000\nRRULE:FREQ=MONTHLY;BYDAY=MO;COUNT=5\nEND:VEVENT", Date::new(2026, 12, 1), 50);
-        assert_eq!(r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-07 9:00", "2026-12-14 9:00", "2026-12-21 9:00", "2026-12-28 9:00", "2027-01-04 9:00",]);
+        assert_eq!(r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-07 09:00", "2026-12-14 09:00", "2026-12-21 09:00", "2026-12-28 09:00", "2027-01-04 09:00",]);
     }
     #[test]
     fn monthly_weekdays_are_counted_in_date_order() {
         let r = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261207T090000\nRRULE:FREQ=MONTHLY;BYDAY=-1FR,1MO;COUNT=3\nEND:VEVENT", Date::new(2026, 12, 1), 62);
-        assert_eq!(r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-07 9:00", "2026-12-25 9:00", "2027-01-04 9:00"]);
+        assert_eq!(r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-07 09:00", "2026-12-25 09:00", "2027-01-04 09:00"]);
     }
     #[test]
     fn monthly_overlapping_weekdays_count_once() {
         let r = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20260803T090000\nRRULE:FREQ=MONTHLY;BYDAY=1MO,-5MO;COUNT=3\nEXDATE:20260907T090000\nEND:VEVENT", Date::new(2026, 8, 1), 92);
-        assert_eq!(r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-08-03 9:00", "2026-10-05 9:00"]);
+        assert_eq!(r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-08-03 09:00", "2026-10-05 09:00"]);
     }
     #[test]
     fn monthly_weekdays_respect_start_and_until() {
         let r = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261209T090000\nRRULE:FREQ=MONTHLY;BYDAY=WE,MO;UNTIL=20270104T090000\nEND:VEVENT", Date::new(2026, 12, 1), 45);
         assert_eq!(
             r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
-            ["2026-12-09 9:00", "2026-12-14 9:00", "2026-12-16 9:00", "2026-12-21 9:00", "2026-12-23 9:00", "2026-12-28 9:00", "2026-12-30 9:00", "2027-01-04 9:00",]
+            ["2026-12-09 09:00", "2026-12-14 09:00", "2026-12-16 09:00", "2026-12-21 09:00", "2026-12-23 09:00", "2026-12-28 09:00", "2026-12-30 09:00", "2027-01-04 09:00",]
         );
     }
     #[test]
@@ -578,7 +578,7 @@ mod tests {
         let r = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261221T090000\nRRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=7\nEND:VEVENT", Date::new(2026, 12, 21), 14);
         assert_eq!(
             r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
-            ["2026-12-21 9:00", "2026-12-22 9:00", "2026-12-23 9:00", "2026-12-24 9:00", "2026-12-25 9:00", "2026-12-28 9:00", "2026-12-29 9:00"]
+            ["2026-12-21 09:00", "2026-12-22 09:00", "2026-12-23 09:00", "2026-12-24 09:00", "2026-12-25 09:00", "2026-12-28 09:00", "2026-12-29 09:00"]
         );
     }
     #[test]

@@ -515,6 +515,9 @@ pub struct View {
     /// How much glow the ink needs on what is behind, and when that was looked at.
     glow: f32,
     looked: Option<Instant>,
+    /// A title too long for its place, and how far it was moved when last painted.
+    title: Option<(f32, f32)>,
+    rolled: f32,
 }
 fn spring(value: &mut f32, velocity: &mut f32, target: f32, dt: f32) {
     let step = dt / 4.;
@@ -554,6 +557,8 @@ impl View {
             goal: None,
             glow: 0.,
             looked: None,
+            title: None,
+            rolled: 0.,
         }
     }
     pub fn pos(&self) -> POINT {
@@ -637,7 +642,7 @@ impl View {
             self.velocity = (0., 0.);
             let hover = if inside { self.hit(p, m) } else { Hit::None };
             let active = if self.opened { self.page == MUSIC && m.track.playing } else { !silent && m.event.is_none() };
-            return self.glide(now, m, paint, hover, active);
+            return self.glide(now, dt, m, paint, hover, active);
         }
         (self.stage, self.goal) = (None, None);
         let moving = (self.w, self.h) != target;
@@ -721,15 +726,19 @@ impl View {
         change
     }
     /// On live glass: set the movement off once, and paint only when something on the page changes. True while it moves.
-    fn glide(&mut self, now: Instant, m: &Model, paint: &Painter, hover: Hit, active: bool) -> bool {
+    fn glide(&mut self, now: Instant, dt: f32, m: &Model, paint: &Painter, hover: Hit, active: bool) -> bool {
         let look = crate::glass::revision();
         let goal = (self.opened, if self.opened { self.page } else { 0 }, (self.w, self.h));
         let anew = self.look != look || !self.shown || self.stage.is_none();
         let fresh = anew || self.goal != Some(goal);
         let lit = self.look_behind(now, fresh);
-        let redraw = fresh || lit || self.hover != hover || self.stamp != m.revision || (active && now.duration_since(self.last_draw).as_millis() >= 48);
-        self.hover = hover;
         let scale = self.screen.scale;
+        // The bars move by themselves, so only a long title needs the page painted again.
+        let elapsed = now.duration_since(m.track_time).as_secs_f32();
+        let rolled = |t: Option<(f32, f32)>| t.map_or(0., |(full, wide)| (crate::draw::title_offset(full, wide, elapsed) * scale).round());
+        let rolls = active && now.duration_since(self.last_draw).as_millis() >= 48 && rolled(self.title) != self.rolled;
+        let redraw = fresh || lit || self.hover != hover || self.stamp != m.revision || rolls;
+        self.hover = hover;
         if redraw {
             let motion = Motion { reduced: !m.prefs.motion, ..Default::default() };
             let was = self.goal;
@@ -768,6 +777,8 @@ impl View {
             } else {
                 compact(&c, m, now)
             }
+            self.title = c.rolls.get();
+            self.rolled = rolled(self.title);
             let ink = c.lit(self.glow);
             drop(c);
             let light = resized.then(|| paint.surface(self.w, self.h, scale)).flatten().map(|c| {
@@ -806,6 +817,7 @@ impl View {
             self.stamp = m.revision;
             self.look = look;
         }
+        let mut dancing = false;
         if let Some(s) = &mut self.stage {
             let music = m.prefs.bars && !m.track.title.is_empty();
             let bars = |x: f32, middle: f32, tall: f32, step: f32, wide: f32, n, color| Bars { x: x * scale, middle: middle * scale, tall: tall * scale, step: step * scale, wide: wide * scale, n, color };
@@ -815,17 +827,11 @@ impl View {
                 _ => None,
             };
             let _ = s.wave(want);
-            // A little longer than until the next levels: they never arrive and stop, they run into one another.
-            let time = Duration::from_millis(95);
-            if self.opened {
-                s.levels(&m.levels, time)
-            } else {
-                s.levels(&crate::wave::few(&m.levels), time)
-            }
+            dancing = if self.opened { s.levels(&m.levels, dt) } else { s.levels(&crate::wave::few(&m.levels), dt) }
         }
         let moving = self.back.follow(now, scale);
         let fading = self.stage.as_mut().is_some_and(|s| s.tidy(now));
-        moving || fading
+        moving || fading || dancing
     }
     /// Above other topmost windows, with the glass right behind.
     pub fn raise(&self) {

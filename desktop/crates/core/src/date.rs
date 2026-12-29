@@ -87,7 +87,7 @@ pub fn stamp(secs: i64) -> String {
 pub fn clock(minutes: i64, h24: bool) -> String {
     let (h, m) = (minutes / 60 % 24, minutes % 60);
     if h24 {
-        format!("{h}:{m:02}")
+        format!("{h:02}:{m:02}")
     } else {
         format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
     }
@@ -146,6 +146,7 @@ mod tests {
         assert_eq!(clock(0, false), "12:00 AM");
         assert_eq!(clock(13 * 60 + 5, false), "1:05 PM");
         assert_eq!(clock(13 * 60 + 5, true), "13:05");
+        assert_eq!((clock(9 * 60 + 23, true), clock(0, true)), ("09:23".into(), "00:00".into()));
         assert_eq!(countdown(3723), "1:02:03");
         assert_eq!(span(4 * 3600 + 13 * 60), "4h 13m");
         assert_eq!((span(0), span(4), span(59), span(61), exact(90)), ("0m".into(), "4s".into(), "59s".into(), "1m".into(), "1m 30s".into()));

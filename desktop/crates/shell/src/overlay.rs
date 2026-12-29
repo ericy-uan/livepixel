@@ -149,6 +149,8 @@ pub struct Overlay {
     thumbs_for: Vec<(isize, Rect)>,
     strip: Option<Strip>,
     strip_at: Option<Instant>,
+    /// How often in a row the space was lost right after it had been asked for.
+    strip_tries: u32,
     pub bar: Vec<(Element, Surface)>,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Element, Carrier)>,
@@ -218,6 +220,7 @@ impl Overlay {
             thumbs_for: vec![],
             strip: None,
             strip_at: None,
+            strip_tries: 0,
             bar: vec![],
             carriers: vec![],
             pop: None,
@@ -294,13 +297,17 @@ impl Overlay {
     }
     /// Re-apply the reserved strip if Explorer dropped it from this screen's work area.
     pub fn check_strip(&mut self, st: &State) {
-        if self.strip.is_none() || self.strip_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
-            return;
-        }
+        // Explorer needs a moment. If something keeps taking the space away, do not fight over it all the time.
+        let wait = Duration::from_secs(1 << self.strip_tries.min(6));
+        let Some(strip) = self.strip.as_ref().filter(|_| self.strip_at.is_none_or(|t| t.elapsed() >= wait)) else { return };
         let height = ((layout::STRIP + st.cfg.bar.gap - layout::MARGIN) * self.scale).round() as i32;
         let top = st.cfg.bar.edge == Edge::Top;
         if livepixel_platform::taskbar::work_area(self.m.id).is_some_and(|w| livepixel_platform::taskbar::strip_uncovered(w, &self.m, top, height)) {
-            self.reserve(st, true);
+            strip.renew(&self.m, top, height);
+            self.strip_at = Some(Instant::now());
+            self.strip_tries += 1;
+        } else {
+            self.strip_tries = 0;
         }
     }
     /// The part of the monitor the bar needs, down to the edge: `left, top, right, bottom`.

@@ -273,6 +273,12 @@ impl Strip {
             unsafe { SHAppBarMessage(ABM_SETPOS, &mut d) };
         });
     }
+    /// Ask again after the space got lost. Explorer does nothing about a request it already knows,
+    /// so this one differs by a pixel first.
+    pub fn renew(&self, m: &crate::util::Monitor, top: bool, height: i32) {
+        self.set(m, top, height + 1);
+        self.set(m, top, height);
+    }
 }
 impl Drop for Strip {
     fn drop(&mut self) {

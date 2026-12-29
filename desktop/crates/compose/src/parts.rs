@@ -173,6 +173,10 @@ impl Wave {
         }
         Ok(())
     }
+    /// The same at once, for somebody who does the moving. Not to be mixed with `set`.
+    pub fn put(&self, levels: &[f32]) -> Result<()> {
+        BAR.iter().take(self.shapes.len()).zip(levels).try_for_each(|(n, v)| self.props.InsertScalar(n, v.clamp(0.0, 1.0)))
+    }
 }
 
 /// A line of text too long for its place, passing by with soft edges.

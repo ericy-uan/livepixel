@@ -38,7 +38,7 @@ pub fn signal(v: f32, amber: f32, red: f32, calm: u32) -> u32 {
     (crate::glass::SIGNAL << 24) | (part(255., 255.) << 16) | (part(189., 92.) << 8) | part(46., 88.)
 }
 // Keep one copy of the title. Pause at both ends of a long name.
-fn title_offset(full: f32, available: f32, t: f32) -> f32 {
+pub fn title_offset(full: f32, available: f32, t: f32) -> f32 {
     let range = (full - available).max(0.);
     let leg = range + 32.;
     let p = (t * 27.).rem_euclid(2. * leg);
@@ -423,6 +423,7 @@ impl Painter {
                 bits: bits.cast(),
                 scale,
                 moved: Cell::new((0., 0.)),
+            rolls: Cell::new(None),
                 beds: Default::default(),
                 size,
                 dib,
@@ -462,6 +463,8 @@ pub struct Canvas<'a> {
     scale: f32,
     /// The sum of all `shift` calls, in pixels.
     moved: Cell<(f32, f32)>,
+    /// The width of a title that is too long for its place, and that of the place.
+    pub rolls: Cell<Option<(f32, f32)>>,
     /// Places that glow in their own way: x, y, width, height in pixels, and how much ink counts there.
     beds: std::cell::RefCell<Vec<([f32; 4], f32)>>,
     size: SIZE,
@@ -1097,6 +1100,7 @@ impl Canvas<'_> {
         if let Some(wide) = glyphs.and_then(|g| g.measure(&data, px, BOLD)) {
             // The same margin on both sides.
             let full = (wide + px / 3.).ceil();
+            self.rolls.set((full > width).then_some((full, width)));
             let left = x - title_offset(full, width, elapsed);
             let clip = Some([x, cy - px, width, px * 2.]);
             if self.direct(&data, left, cy, full, px, BOLD, INK, false, clip) {
@@ -1124,6 +1128,7 @@ impl Canvas<'_> {
             );
             GdipDeleteFont(f);
             let full = bounds.Width.ceil() + 3.;
+            self.rolls.set((full > width).then_some((full, width)));
             GdipSetClipRect(self.g, x, cy - px, width, px * 2., CombineModeReplace);
             let shift = title_offset(full, width, elapsed);
             self.plain(&data, x - shift, cy, full, px, BOLD, INK, false);

@@ -31,7 +31,22 @@ pub struct Stage {
     inks: ContainerVisual,
     pages: Vec<Page>,
     sheets: Vec<Light>,
+    /// Where the bars are, and where they were last drawn.
     heard: Vec<f32>,
+    drawn: Vec<f32>,
+}
+/// One step of the bars towards the music. True while they are still on their way.
+fn run(bars: &mut [f32], to: &[f32], dt: f32) -> bool {
+    let share = 1. - (-dt / 0.04).exp();
+    let mut moving = false;
+    for (v, to) in bars.iter_mut().zip(to) {
+        *v += (to - *v) * share;
+        if (to - *v).abs() < 0.004 {
+            *v = *to
+        }
+        moving |= *v != *to
+    }
+    moving
 }
 /// The bars of the music on a page, in its pixels.
 #[derive(Clone, Copy, PartialEq)]
@@ -60,7 +75,7 @@ impl Stage {
             kids.RemoveAll()?;
             kids.InsertAtTop(&lights)?;
             kids.InsertAtTop(&inks)?;
-            Ok(Self { made: back.made(), lights, inks, pages: vec![], sheets: vec![], heard: vec![] })
+            Ok(Self { made: back.made(), lights, inks, pages: vec![], sheets: vec![], heard: vec![], drawn: vec![] })
         })()
         .ok()
     }
@@ -130,16 +145,27 @@ impl Stage {
             kids.InsertAtTop(&wave.visual)?;
             p.wave = Some((b, wave));
             self.heard.clear();
+            self.drawn.clear();
         }
         Ok(())
     }
-    /// Let the bars run on to these levels from wherever they are.
-    pub fn levels(&mut self, levels: &[f32], time: Duration) {
-        if let Some((_, w)) = self.pages.last().and_then(|p| p.wave.as_ref()) {
-            if self.heard != levels && w.set(levels, time).is_ok() {
-                self.heard = levels.to_vec()
-            }
+    /// Let the bars run towards these levels. True while they are on their way.
+    ///
+    /// The steps are made here, some 60 a second. Left to the compositor it would never come to rest while
+    /// music plays, and draw every screen with the blur under the glass at its full rate, up to 240 times a second.
+    pub fn levels(&mut self, levels: &[f32], dt: f32) -> bool {
+        let Some((b, w)) = self.pages.last().and_then(|p| p.wave.as_ref()) else { return false };
+        if self.heard.len() != levels.len() {
+            self.heard = vec![0.; levels.len()]
         }
+        let moving = run(&mut self.heard, levels, dt);
+        // Less than a third of a pixel is not worth a frame, except to come to rest.
+        let near = if moving { 0.33 / b.tall } else { 0. };
+        let same = self.drawn.len() == self.heard.len() && self.drawn.iter().zip(&self.heard).all(|(a, b)| (a - b).abs() <= near);
+        if !same && w.put(&self.heard).is_ok() {
+            self.drawn.clone_from(&self.heard)
+        }
+        moving
     }
     /// Take away what has faded. True while something still has to.
     pub fn tidy(&mut self, now: Instant) -> bool {
@@ -151,5 +177,23 @@ impl Stage {
             self.sheets.retain(|s| !over(&s.gone) || kids.Remove(&s.layer.visual).is_err());
         }
         self.pages.len() > 1 || self.sheets.len() > 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_bars_glide_and_come_to_rest() {
+        let (mut bars, to) = ([0f32, 1.], [1f32, 0.]);
+        let (mut last, mut steps) = (bars[0], 0);
+        while run(&mut bars, &to, 0.016) {
+            assert!(bars[0] > last && bars[0] - last < 0.4, "no jump");
+            last = bars[0];
+            steps += 1;
+        }
+        assert_eq!(bars, to);
+        assert!((8..25).contains(&steps), "{steps}");
+        assert!(!run(&mut bars, &to, 0.016));
     }
 }
