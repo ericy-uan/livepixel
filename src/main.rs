@@ -3,6 +3,7 @@ mod activity;
 mod alerts;
 mod backing;
 mod behind;
+mod bubble;
 mod capture;
 mod caret;
 mod clock;

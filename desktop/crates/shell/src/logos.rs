@@ -1,8 +1,12 @@
-//! The marks of the AI services, taken from their own apps on this computer.
+//! The marks of the AI services. That of Codex comes along, others are taken from their own apps on this computer.
 use crate::state::State;
 use crate::ui::{letter, Ui};
+use livepixel_compose::Bitmap;
 use livepixel_core::Rect;
-use livepixel_platform::apps::App;
+use livepixel_platform::{apps::App, image};
+use std::rc::Rc;
+
+thread_local! {static CODEX: Option<Rc<Bitmap>> = image::decode(include_bytes!("../../../../src/codex.png"), 0).ok().map(|p| Bitmap::new(p.w, p.h, p.bgra));}
 
 /// Known by id first: the Codex app calls itself ChatGPT.
 fn find<'a>(apps: &'a [App], maker: &str) -> Option<&'a App> {
@@ -35,7 +39,10 @@ pub fn logo(ui: &Ui, maker: &str, r: Rect) {
         return;
     }
     if maker.eq_ignore_ascii_case("codex") {
-        return ui.p.icon('\u{e99a}', r, r.w / 1.16, ui.c.text);
+        return CODEX.with(|b| match b {
+            Some(b) => ui.p.image_fit(b, r, 1.0),
+            None => ui.p.icon('\u{e99a}', r, r.w / 1.16, ui.c.text),
+        });
     }
     // Asking for a missing icon also has it loaded.
     match app_id(ui.st, maker).and_then(|id| ui.st.icon(&id)) {

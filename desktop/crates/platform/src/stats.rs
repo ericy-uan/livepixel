@@ -50,6 +50,8 @@ pub struct Process {
     pub net: f64,
     /// Bytes downloaded and uploaded today.
     pub today: (u64, u64),
+    /// Bytes per second read from and written to the drives.
+    pub disk: (f64, f64),
 }
 /// What the list of programs goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,7 @@ pub enum By {
     Gpu,
     Vram,
     Network,
+    Disk,
 }
 
 /// How long disks and the list of programs stay as they are while the rest is read more often.
@@ -80,6 +83,7 @@ pub struct Sampler {
     per_flow: HashMap<u32, (u64, u64)>,
     flows: HashMap<String, f64>,
     today: crate::traffic::Today,
+    disk_use: crate::diskuse::Sampler,
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -149,6 +153,12 @@ impl Sampler {
         self.flows.clear();
         self.process_total = 0;
         self.top_at = None;
+        self.disk_use = Default::default();
+    }
+    /// The apps that keep the drives at work.
+    pub fn top_disk(&mut self, n: usize) -> Vec<Process> {
+        let all: Vec<_> = self.disk_use.look(moved()).into_iter().map(|u| Process { exe: u.exe, disk: (u.read, u.write), ..Default::default() }).collect();
+        hungriest(&all, n, By::Disk)
     }
 
     /// The hungriest programs, processes of one program added together. By the graphics card only those that use it.
@@ -267,6 +277,7 @@ fn hungriest(all: &[Process], n: usize, by: By) -> Vec<Process> {
         By::Cpu => out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory))),
         By::Gpu => out.sort_by(|a, b| b.gpu.total_cmp(&a.gpu).then(b.memory.cmp(&a.memory))),
         By::Vram => out.sort_by_key(|p| std::cmp::Reverse(p.vram)),
+        By::Disk => out.sort_by(|a, b| (b.disk.0 + b.disk.1).total_cmp(&(a.disk.0 + a.disk.1))),
         By::Network => {
             let today = |p: &Process| p.today.0 + p.today.1;
             out.sort_by(|a, b| b.net.total_cmp(&a.net).then(today(b).cmp(&today(a))));
@@ -363,6 +374,13 @@ fn drive(letter: char) -> Option<u32> {
 }
 fn drive_times(n: u32) -> Option<(i64, i64)> {
     ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
+}
+
+/// The bytes the built-in drives have read and written since the computer started.
+pub fn moved() -> (u64, u64) {
+    let numbers: std::collections::BTreeSet<u32> = fixed().into_iter().filter_map(drive).collect();
+    let each = numbers.into_iter().filter_map(|n| ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE));
+    each.fold((0, 0), |s, p| (s.0 + p.BytesRead as u64, s.1 + p.BytesWritten as u64))
 }
 
 /// The letters of the disks that are built in, or behave like it.

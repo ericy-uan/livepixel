@@ -36,7 +36,7 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 - Middle-click the dynamic island to pin it open, and again to release it.
 - Scroll over it for master volume. On the timer page, scrolling changes the timer by one minute. Right-click it or use the tray icon for settings and **Quit LivePixel**. Hiding the dynamic island leaves global shortcuts and the radial menu enabled.
 - Hold **Mouse Forward (XButton2)** and aim. Release to fire the highlighted action. Release in the centre, press Escape or right-click beside the wheel to cancel. While LivePixel runs, this replaces the normal Forward action. Outside the ring, the nearest direction remains selected. Aim at the displayed wheel when near a screen edge.
-- Right-click a band segment to reassign it. To edit both menus or add global keyboard shortcuts, use the tray. After saving text edits, choose **Reload config**.
+- Click a segment of the action band to run it. The highlight glides along the band to the action under the pointer. Right-click a segment to reassign it. To edit both menus or add global keyboard shortcuts, use the tray. After saving text edits, choose **Reload config**.
 - **Notification previews** shows the app, title and message of new Windows notifications for a moment on both screens. Click one to open the app it came from. Turn it off in the tray or in the settings before you share your screen. The app does not save notification content.
 
 ## Panel tabs from left to right
@@ -52,6 +52,10 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 ## Network on the taskbar
 
 The network panel lists the apps with the most traffic: the speed of each right now, and what it has downloaded and uploaded today. Windows tells the exact split of the live speed to administrators only, so that figure is both ways together. The amounts of today are those Windows keeps itself. They can be some minutes behind.
+
+## Disk activity on the taskbar
+
+The storage panel lists the apps that read and write the most right now. Windows gives the exact list to administrators only, so these figures are an estimate: what the drives really moved is exact, and it is shared out among the apps that asked for it. Reading from memory does not count.
 
 ## OpenCapture
 
@@ -119,4 +123,4 @@ cargo test --release --test desktop -- --ignored --nocapture
 
 ## Licence and credits
 
-GPL-3.0-only, see [LICENSE](LICENSE). The taskbar in `desktop/` is a modified version of [Smooth](https://github.com/fursonek/smooth) by the Smooth contributors (GPL-3.0). Its `compose`, `motion` and `shapes` crates are MIT or Apache-2.0. Icons are from [Coolicons](Coolicons-LICENSE.txt) (MIT). Other notices are in [Third-party notices.txt](Third-party%20notices.txt).
+GPL-3.0-only, see [LICENSE](LICENSE). The taskbar in `desktop/` is a modified version of [Smooth](https://github.com/fursonek/smooth) by the Smooth contributors (GPL-3.0). Its `compose`, `motion` and `shapes` crates are MIT or Apache-2.0. Icons are from [Coolicons](Coolicons-LICENSE.txt) (MIT). The Codex mark belongs to OpenAI. Other notices are in [Third-party notices.txt](Third-party%20notices.txt).

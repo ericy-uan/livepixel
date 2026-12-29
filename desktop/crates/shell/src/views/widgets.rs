@@ -33,7 +33,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Element::Memory if st.stats.vram.is_some() => (620.0, PAD * 2.0 + 30.0 + 92.0 + TOP as f32 * 38.0),
             Element::Memory | Element::Cpu | Element::Gpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + TOP as f32 * 38.0),
             Element::Network => (360.0, (PAD * 2.0 + 30.0 + 150.0 + 66.0 + 12.0 + TOP as f32 * FLOW).min(max)),
-            Element::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
+            Element::Disk => (360.0, (PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 34.0 + TOP as f32 * FLOW + 44.0).min(max)),
             Element::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
             Element::Github => (400.0, 260.0),
             Element::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
@@ -145,8 +145,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 ui.p.fill(rect(b.x, b.y, (b.w * v).max(7.0), b.h), 3.5, disk_color(d.free, d.total));
                 ui.spot(r, &name, 16.0, Act::Url(format!("{}:\\", d.letter)));
             }
-            a.cut_top(6.0);
-            ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
+            ui.button(a.cut_bottom(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
+            busiest(ui, a);
         }
         Element::Ai => limits(ui, a),
         Element::Github => github(ui, a),
@@ -229,9 +229,36 @@ fn top(ui: &mut Ui, mut a: Rect, by: By) {
             By::Gpu => share(p.gpu),
             By::Vram => bytes(p.vram),
             By::Network => speed(p.net),
+            By::Disk => pace(p.disk.0 + p.disk.1),
         };
         ui.right(&much, r.cut_right(74.0), 12.5, 600, c.text);
         ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
+    }
+}
+
+/// Bytes per second.
+fn pace(v: f64) -> String {
+    format!("{}/s", bytes(v as u64))
+}
+/// The apps that keep the drives at work: all of it, and below what is read and what is written.
+fn busiest(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    a.cut_top(10.0);
+    let mut h = a.cut_top(24.0);
+    ui.right("estimated", h.cut_right(80.0), 11.5, 400, c.faint);
+    ui.text("Most disk activity", h, 13.0, 600, c.text);
+    if st.top.is_empty() {
+        return ui.text("Hardly any right now", a.cut_top(FLOW), 12.5, 400, c.dim);
+    }
+    for p in st.top.iter().take(TOP.min((a.h / FLOW) as usize)) {
+        let mut r = a.cut_top(FLOW);
+        ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
+        r.cut_left(10.0);
+        ui.right(&pace(p.disk.0 + p.disk.1), rect(r.right() - 84.0, r.y + 4.0, 84.0, 18.0), 12.5, 600, c.text);
+        ui.text(&st.app_name(&p.exe), rect(r.x, r.y + 4.0, r.w - 90.0, 18.0), 13.0, 400, c.text);
+        for (i, (what, v)) in [("Read", p.disk.0), ("Write", p.disk.1)].into_iter().enumerate() {
+            ui.text(&format!("{what} {}", pace(v)), rect(r.x + i as f32 * 124.0, r.y + 22.0, 120.0, 16.0), 11.5, 400, if v > 0.0 { c.dim } else { c.faint });
+        }
     }
 }
 

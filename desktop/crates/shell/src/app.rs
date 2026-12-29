@@ -573,6 +573,7 @@ impl App {
                         Some(Element::Cpu) => Some(os::stats::By::Cpu),
                         Some(Element::Gpu) => Some(os::stats::By::Gpu),
                         Some(Element::Network) => Some(os::stats::By::Network),
+                        Some(Element::Disk) => Some(os::stats::By::Disk),
                         _ => None,
                     },
                 };

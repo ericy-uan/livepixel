@@ -23,6 +23,8 @@ use windows::{
     },
 };
 
+use livepixel_compose::parts::{Outline, Step};
+
 pub const INK: u32 = 0xff111c2b;
 pub const DIM: u32 = 0xff3a485a;
 pub const FAINT: u32 = 0x331d324e;
@@ -545,6 +547,52 @@ fn trim(line: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
     points.reverse();
     points
 }
+/// The same line with `n` points, evenly spaced.
+fn even(line: &[(f32, f32)], n: usize) -> Vec<(f32, f32)> {
+    let far = |p: &[(f32, f32)]| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1);
+    let whole: f32 = line.windows(2).map(far).sum();
+    let (mut i, mut before) = (0, 0.);
+    (0..n)
+        .map(|k| {
+            let want = whole * k as f32 / (n - 1) as f32;
+            while i + 2 < line.len() && before + far(&line[i..i + 2]) < want {
+                before += far(&line[i..i + 2]);
+                i += 1
+            }
+            let Some(&[p, q]) = line.get(i..i + 2).and_then(|v| v.first_chunk()) else { return line[0] };
+            let t = ((want - before) / far(&[p, q]).max(0.0001)).clamp(0., 1.);
+            (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t)
+        })
+        .collect()
+}
+/// A band given by its two long sides, with rounded corners. With `points` each side gets that many.
+pub fn outline(one: &[(f32, f32)], other: &[(f32, f32)], r: f32, points: Option<usize>) -> Outline {
+    let side = |line| {
+        let line = trim(line, r);
+        points.map_or(line.clone(), |n| even(&line, n))
+    };
+    let (a, b) = (side(one), side(other));
+    let toward = |from: (f32, f32), to: (f32, f32)| {
+        let d = (to.0 - from.0).hypot(to.1 - from.1).max(0.01);
+        let k = (r / d).min(0.5);
+        (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k)
+    };
+    let turn = |p: (f32, f32), c: (f32, f32), q: (f32, f32)| {
+        let near = |e: (f32, f32)| (e.0 + (c.0 - e.0) * 0.56, e.1 + (c.1 - e.1) * 0.56);
+        Step::Turn([near(p), near(q), q])
+    };
+    let (a0, a1) = (one[0], one[one.len() - 1]);
+    let (b0, b1) = (other[0], other[other.len() - 1]);
+    let mut steps: Vec<_> = a[1..].iter().map(|p| Step::Line(*p)).collect();
+    steps.push(turn(a[a.len() - 1], a1, toward(a1, b1)));
+    steps.push(Step::Line(toward(b1, a1)));
+    steps.push(turn(toward(b1, a1), b1, b[b.len() - 1]));
+    steps.extend(b[..b.len() - 1].iter().rev().map(|p| Step::Line(*p)));
+    steps.push(turn(b[0], b0, toward(b0, a0)));
+    steps.push(Step::Line(toward(a0, b0)));
+    steps.push(turn(toward(a0, b0), a0, a[0]));
+    Outline { start: a[0], steps }
+}
 impl Canvas<'_> {
     pub fn blit(mut self, dc: HDC) {
         unsafe {
@@ -737,29 +785,20 @@ impl Canvas<'_> {
         unsafe {
             let mut path = null_mut();
             GdipCreatePath(FillModeWinding, &mut path);
-            let (a, b) = (trim(one, r), trim(other, r));
-            let toward = |from: (f32, f32), to: (f32, f32)| {
-                let d = (to.0 - from.0).hypot(to.1 - from.1).max(0.01);
-                let k = (r / d).min(0.5);
-                (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k)
-            };
-            let turn = |p: (f32, f32), c: (f32, f32), q: (f32, f32)| {
-                let near = |e: (f32, f32)| (e.0 + (c.0 - e.0) * 0.56, e.1 + (c.1 - e.1) * 0.56);
-                let (m, n) = (near(p), near(q));
-                GdipAddPathBezier(path, p.0, p.1, m.0, m.1, n.0, n.1, q.0, q.1);
-            };
-            let run = |line: &mut dyn Iterator<Item = &(f32, f32)>| {
-                let points: Vec<_> = line.map(|p| PointF { X: p.0, Y: p.1 }).collect();
-                GdipAddPathLine2(path, points.as_ptr(), points.len() as i32);
-            };
-            let (a0, a1) = (one[0], one[one.len() - 1]);
-            let (b0, b1) = (other[0], other[other.len() - 1]);
-            run(&mut a.iter());
-            turn(a[a.len() - 1], a1, toward(a1, b1));
-            turn(toward(b1, a1), b1, b[b.len() - 1]);
-            run(&mut b.iter().rev());
-            turn(b[0], b0, toward(b0, a0));
-            turn(toward(a0, b0), a0, a[0]);
+            let o = outline(one, other, r, None);
+            let mut at = o.start;
+            for s in &o.steps {
+                at = match *s {
+                    Step::Line(p) => {
+                        GdipAddPathLine(path, at.0, at.1, p.0, p.1);
+                        p
+                    }
+                    Step::Turn([m, n, q]) => {
+                        GdipAddPathBezier(path, at.0, at.1, m.0, m.1, n.0, n.1, q.0, q.1);
+                        q
+                    }
+                }
+            }
             GdipClosePathFigure(path);
             self.raise(path);
             GdipDeletePath(path);

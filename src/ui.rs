@@ -1,5 +1,5 @@
 use crate::{backing::Way, stage::{Bars, Entry, Paper, Stage}};
-use livepixel_motion::Spring;
+use livepixel_motion::{Motion, Spring};
 use livepixel_shapes::color;
 use windows::Win32::Foundation::RECT;
 use crate::{
@@ -40,7 +40,7 @@ const TABS: [(&str, &str); 7] = [
     // It has a mark of its own.
     ("", "Claude"),
 ];
-/// The mark of OpenAI, for everything about Codex.
+/// Stands in for the mark of Codex.
 const OPENAI: &str = "\u{e99a}";
 /// From one tab to the next.
 const TAB: f32 = 34.;
@@ -539,6 +539,8 @@ pub struct View {
     /// A title too long for its place, and how far it was moved when last painted.
     title: Option<(f32, f32)>,
     rolled: f32,
+    /// The bubble of the quick actions could not be made, so it is painted.
+    still: bool,
 }
 /// The glass on its way: opening lands softly and hardly swings, closing never does.
 fn journey(open: bool, m: &Model) -> Option<Spring> {
@@ -598,6 +600,7 @@ impl View {
             looked: None,
             title: None,
             rolled: 0.,
+            still: false,
         }
     }
     pub fn monitor(&self) -> windows::Win32::Graphics::Gdi::HMONITOR {
@@ -822,7 +825,7 @@ impl View {
             let mut frame = None;
             if self.opened && around {
                 let Some(c) = paint.surface(self.w, self.h, scale) else { return false };
-                self.frame(&c, m);
+                self.frame(&c, m, self.still);
                 frame = Some(c.lit(self.glow));
             }
             let Some(c) = paint.surface(self.w, self.h, scale) else { return false };
@@ -893,6 +896,14 @@ impl View {
                 _ => None,
             };
             let _ = s.wave(want);
+            let slot = match self.hover {
+                Hit::Slot(i) if self.opened && !self.still => Some((i, m.ring.slots.len())),
+                _ => None,
+            };
+            if s.choose(slot, scale, Motion { reduced: !m.prefs.motion, ..Default::default() }).is_err() {
+                self.still = true;
+                self.goal = None
+            }
             dancing = if self.opened { s.levels(&m.levels, dt) } else { s.levels(&crate::wave::few(&m.levels), dt) }
         }
         let moving = self.back.follow(now, scale);
@@ -916,11 +927,12 @@ impl View {
         }
     }
     fn panel(&self, c: &Canvas, m: &Model, now: Instant) {
-        self.frame(c, m);
+        self.frame(c, m, true);
         self.middle(c, m, now)
     }
     /// What stays from page to page: the actions around the edge and the tabs. Leaves the canvas at the middle.
-    fn frame(&self, c: &Canvas, m: &Model) {
+    /// With `bubble` the one of the quick actions is painted, for want of one that moves.
+    fn frame(&self, c: &Canvas, m: &Model, bubble: bool) {
         // Continuous U-shaped surround. Space the actions along the two arcs and three straight segments.
         c.inset();
         let n = m.ring.slots.len();
@@ -928,9 +940,9 @@ impl View {
             let (x, y, _, _) = band((i as f32 + 0.5) / n as f32);
             let on = self.hover == Hit::Slot(i);
             let (_, icon) = m.ring.info(i);
-            if on {
+            if on && bubble {
                 let (outer, inner) = section(i, n);
-                c.segment(&outer, &inner, if n > 14 { 6. } else { 9. });
+                c.segment(&outer, &inner, crate::bubble::corner(n));
             }
             c.icon(
                 icon,
@@ -1314,14 +1326,16 @@ fn blend([a, b]: [u32; 2], t: f32) -> u32 {
 }
 /// The picture of a page.
 fn mark(c: &Canvas, page: usize, icon: &str, x: f32, y: f32, px: f32, color: u32) {
-    if page == CLAUDE {
-        // As on the taskbar: the picture of the app itself.
-        let app = mixer::claude();
-        if app.is_some() {
-            c.art(app, (x - px / 2.).round(), (y - px / 2.).round(), px)
-        } else {
-            c.spark(x, y, px, color)
-        }
+    // As on the taskbar.
+    let picture = match page {
+        CODEX => mixer::codex(),
+        CLAUDE => mixer::claude(),
+        _ => &None,
+    };
+    if picture.is_some() {
+        c.art(picture, (x - px / 2.).round(), (y - px / 2.).round(), px)
+    } else if page == CLAUDE {
+        c.spark(x, y, px, color)
     } else {
         c.icon(icon, x, y, px, color)
     }
@@ -1397,7 +1411,7 @@ fn compact(c: &Canvas, m: &Model, now: Instant) {
 // Unit normal and centre along the U. The inverse projection shares the same arc lengths.
 const ARC: f32 = 48. * std::f32::consts::FRAC_PI_2;
 const LEG: f32 = 152.;
-const TOTAL: f32 = 2. * (LEG + ARC) + 312.;
+pub const TOTAL: f32 = 2. * (LEG + ARC) + 312.;
 fn band(t: f32) -> (f32, f32, f32, f32) {
     let mirror = t > 0.5;
     let d = if mirror { 1. - t } else { t } * TOTAL;
@@ -1441,11 +1455,19 @@ fn band_index(x: f32, y: f32, n: usize) -> Option<usize> {
 type Side = Vec<(f32, f32)>;
 /// The two long sides of a whole section, from the pill's outline to the lip of the middle.
 fn section(i: usize, n: usize) -> (Side, Side) {
+    let (from, to) = span(i, n);
+    stretch(from, to, ((to - from) * TOTAL / 3.).ceil().max(28.) as usize)
+}
+/// Where a section begins and ends on the band.
+pub fn span(i: usize, n: usize) -> (f32, f32) {
     // A little air next to the dividers. The two ends go on up to the top edge.
     let (gap, end) = (1.5 / TOTAL, 2. / TOTAL);
     let from = if i == 0 { -end } else { i as f32 / n as f32 + gap };
     let to = if i + 1 == n { 1. + end } else { (i + 1) as f32 / n as f32 - gap };
-    let steps = ((to - from) * TOTAL / 3.).ceil().max(28.) as usize;
+    (from, to)
+}
+/// The two long sides of any stretch of the band.
+pub fn stretch(from: f32, to: f32, steps: usize) -> (Side, Side) {
     (0..=steps)
         .map(|k| {
             let (x, y, a, b) = band(from + (to - from) * k as f32 / steps as f32);
@@ -1847,6 +1869,21 @@ fn live_motion() {
                         look(&v, &format!("live-slide-{name}-{go}-{ms:04}.bmp"));
                     }
                     println!("{name}: slowest step while sliding {worst:.1} ms");
+                }
+                // Along the quick actions, round a corner, and back before it has arrived.
+                let seat = |i: usize| {
+                    let n = m.ring.slots.len();
+                    let (x, y, _, _) = band((i as f32 + 0.5) / n as f32);
+                    POINT { x: middle.x + ((x - WIDTH / 2.) * k) as i32, y: at.y + ((20. + y) * k) as i32 }
+                };
+                for (go, slot) in [("a", 1usize), ("b", 3), ("c", 0), ("d", m.ring.slots.len() - 1)] {
+                    let t = Instant::now();
+                    let mut worst = 0f32;
+                    for ms in [30u64, 70, 120, 200].into_iter().chain((go != "b").then_some(500)) {
+                        pump(t + Duration::from_millis(ms), &mut || worst = worst.max(step(&mut v, seat(slot))));
+                        look(&v, &format!("live-slot-{name}-{go}-{ms:04}.bmp"));
+                    }
+                    println!("{name}: slowest step while the bubble moves {worst:.1} ms");
                 }
                 let t = Instant::now();
                 for ms in [60u64, 140, 260, 600] {

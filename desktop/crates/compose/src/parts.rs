@@ -10,6 +10,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 use windows::core::*;
+use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
+use windows::Win32::Foundation::E_NOTIMPL;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
@@ -115,6 +120,110 @@ impl Frame {
             fade(&self.visual, None, 0.0, time, Duration::ZERO)?;
         }
         Ok(())
+    }
+}
+
+/// One part of an outline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    Line((f32, f32)),
+    /// A Bézier curve: two points that pull at it, and its end.
+    Turn([(f32, f32); 3]),
+}
+/// A closed shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outline {
+    pub start: (f32, f32),
+    pub steps: Vec<Step>,
+}
+impl Outline {
+    pub fn scaled(mut self, k: f32) -> Self {
+        let by = |p: (f32, f32)| (p.0 * k, p.1 * k);
+        self.start = by(self.start);
+        for s in &mut self.steps {
+            *s = match *s {
+                Step::Line(p) => Step::Line(by(p)),
+                Step::Turn(t) => Step::Turn(t.map(by)),
+            }
+        }
+        self
+    }
+    fn path(&self, gfx: &Gfx) -> Result<CompositionPath> {
+        unsafe {
+            let g = gfx.factory.CreatePathGeometry()?;
+            let sink = g.Open()?;
+            sink.BeginFigure(v2(self.start.0, self.start.1), D2D1_FIGURE_BEGIN_FILLED);
+            for s in &self.steps {
+                match s {
+                    Step::Line(p) => sink.AddLine(v2(p.0, p.1)),
+                    Step::Turn([a, b, c]) => sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(a.0, a.1), point2: v2(b.0, b.1), point3: v2(c.0, c.1) }),
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            let source: IGeometrySource2D = Source(g.cast()?).into();
+            CompositionPath::Create(&source)
+        }
+    }
+}
+/// How the compositor gets hold of a Direct2D shape.
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct Source(ID2D1Geometry);
+impl IGeometrySource2D_Impl for Source_Impl {}
+impl IGeometrySource2DInterop_Impl for Source_Impl {
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
+        Ok(self.0.clone())
+    }
+    fn TryGetGeometryUsingFactory(&self, _: Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
+        Err(E_NOTIMPL.into())
+    }
+}
+/// A highlight of any shape that changes into another one.
+pub struct Blob {
+    pub visual: ShapeVisual,
+    geo: CompositionPathGeometry,
+}
+impl Blob {
+    /// `face` runs from the upper left to the lower right corner; `rim` are lines around it, with their width.
+    pub fn new(gfx: &Gfx, area: (f32, f32), face: &[(f32, Color)], rim: &[(Color, f32)]) -> Result<Blob> {
+        let c = &gfx.compositor;
+        let visual = c.CreateShapeVisual()?;
+        visual.SetSize(v2(area.0, area.1))?;
+        visual.SetOpacity(0.0)?;
+        let geo = c.CreatePathGeometry()?;
+        let brush = c.CreateLinearGradientBrush()?;
+        brush.SetStartPoint(v2(0.0, 0.0))?;
+        brush.SetEndPoint(v2(1.0, 1.0))?;
+        for (at, col) in face {
+            brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(*at, ui_color(*col))?)?;
+        }
+        let fill = c.CreateSpriteShapeWithGeometry(&geo)?;
+        fill.SetFillBrush(&brush)?;
+        visual.Shapes()?.Append(&fill)?;
+        for (col, wide) in rim {
+            let line = c.CreateSpriteShapeWithGeometry(&geo)?;
+            line.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(*col))?)?;
+            line.SetStrokeThickness(*wide)?;
+            visual.Shapes()?.Append(&line)?;
+        }
+        Ok(Blob { visual, geo })
+    }
+    /// This shape, at once.
+    pub fn put(&self, gfx: &Gfx, o: &Outline) -> Result<()> {
+        self.geo.StopAnimation(h!("Path"))?;
+        self.geo.SetPath(&o.path(gfx)?)
+    }
+    /// Through these shapes, evenly in `time`. All of them must be built of the same steps.
+    pub fn run(&self, gfx: &Gfx, way: &[Outline], time: Duration) -> Result<()> {
+        let c = &gfx.compositor;
+        let a = c.CreatePathKeyFrameAnimation()?;
+        let straight = c.CreateLinearEasingFunction()?;
+        let last = (way.len().max(2) - 1) as f32;
+        for (i, o) in way.iter().enumerate() {
+            a.InsertKeyFrameWithEasingFunction(i as f32 / last, &o.path(gfx)?, &straight)?;
+        }
+        a.SetDuration(span(time))?;
+        self.geo.StartAnimation(h!("Path"), &a)
     }
 }
 

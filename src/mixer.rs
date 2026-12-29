@@ -92,15 +92,22 @@ pub fn claude() -> &'static Option<Cover> {
     let app = std::env::var("LOCALAPPDATA").map(|d| d + r"\AnthropicClaude\claude.exe").unwrap_or_default();
     icon(Some(&app).filter(|a| std::path::Path::new(a).is_file()).map(|a| a.as_str()))
 }
-/// Loaded once for each program, failures too. No path shares the empty one.
+/// The mark of Codex. It comes with LivePixel.
+pub fn codex() -> &'static Option<Cover> {
+    keep("codex", || Some(include_bytes!("codex.png").to_vec()))
+}
+/// No path shares the empty one.
 fn icon(path: Option<&str>) -> &'static Option<Cover> {
-    let key = path.unwrap_or_default();
+    keep(path.unwrap_or_default(), || path.and_then(|p| unsafe { icon_png(p) }))
+}
+/// Loaded once for each key, failures too.
+fn keep(key: &str, load: impl FnOnce() -> Option<Vec<u8>>) -> &'static Option<Cover> {
     if let Some(found) = ICONS.with(|icons| icons.borrow().get(key).copied()) {
         return found;
     }
     // Not borrowed while loading: the shell may pump messages, which can lead back here.
     let mut cover = None;
-    if let Some(png) = path.and_then(|p| unsafe { icon_png(p) }) {
+    if let Some(png) = load() {
         Cover::update(&mut cover, &Some(Arc::new(png)));
     }
     // Leaked on purpose, one per program: thread-local destructors would drop a Cover after

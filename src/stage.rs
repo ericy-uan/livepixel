@@ -1,13 +1,16 @@
 //! What is on the island's live glass: a sheet of light that is stretched with it, and the page in ink.
 //! Open and closed fade into one another while the compositor moves the glass, so nothing is painted for a frame.
 //! From page to page only the middle moves: the old one leaves to one side and the new one follows from the other.
-use crate::backing::{gfx, picture, repaint, Backing};
+use crate::{
+    backing::{gfx, picture, repaint, Backing},
+    bubble::Bubble,
+};
 use livepixel_compose::{
     glass::{fade, go, scale},
     parts::Wave,
     Layer,
 };
-use livepixel_motion::Spring;
+use livepixel_motion::{Motion, Spring};
 use livepixel_shapes::{color::rgb, rect};
 use std::time::{Duration, Instant};
 use windows::{
@@ -32,6 +35,9 @@ struct Body {
 }
 struct Page {
     frame: Option<Layer>,
+    /// Under the chosen quick action, and under all ink.
+    bubble: Option<Bubble>,
+    size: (f32, f32),
     holder: ContainerVisual,
     /// The bodies are seen only inside this.
     port: ContainerVisual,
@@ -152,7 +158,7 @@ impl Stage {
             }
         }
         let body = Body { ink, gone: None, wave: None };
-        self.pages.push(Page { frame, holder, port, at: paper.at, bodies: vec![body], gone: None });
+        self.pages.push(Page { frame, bubble: None, size: (w as f32, h as f32), holder, port, at: paper.at, bodies: vec![body], gone: None });
         self.tidy(now);
         Ok(())
     }
@@ -182,6 +188,19 @@ impl Stage {
             repaint(layer, px)?
         }
         p.bodies.last().map_or(Ok(()), |b| repaint(&b.ink, &paper.body))
+    }
+    /// Send the bubble to quick action `i` of `n`, or away.
+    pub fn choose(&mut self, want: Option<(usize, usize)>, scale: f32, motion: Motion) -> Result<()> {
+        let Some(p) = self.pages.last_mut().filter(|p| p.frame.is_some()) else { return Ok(()) };
+        if p.bubble.is_none() {
+            if want.is_none() {
+                return Ok(());
+            }
+            let b = Bubble::new(p.size)?;
+            p.holder.Children()?.InsertAtBottom(&b.blob.visual)?;
+            p.bubble = Some(b)
+        }
+        p.bubble.as_mut().map_or(Ok(()), |b| b.choose(want, scale, motion, Instant::now()))
     }
     /// Put the bars of the music on the page, or take them off it.
     pub fn wave(&mut self, want: Option<Bars>) -> Result<()> {
