@@ -55,6 +55,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             );
             resize(h)
         }
+        // Coming back to the window: see whether its values are still the current ones.
+        WM_ACTIVATE => {
+            if w.0 as u16 as u32 != WA_INACTIVE {
+                let _ = PostMessageW(Some(h), EVENT, WPARAM(1), LPARAM(0));
+            }
+            return DefWindowProcW(h, msg, w, l);
+        }
         WM_GETMINMAXINFO => {
             let info = &mut *(l.0 as *mut MINMAXINFO);
             let s = (GetDpiForWindow(h).max(96) as f32) / 96.;
@@ -230,6 +237,9 @@ unsafe fn run() -> AnyResult<()> {
     let mut session = control::Session::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         if msg.hwnd == h && msg.message == EVENT {
+            if msg.wParam.0 == 1 && session.stale() {
+                view.PostWebMessageAsJson(w!(r#"{"event":"changed"}"#))?;
+            }
             for request in QUEUE.with(|q| q.take()) {
                 let id = request["id"].clone();
                 let response = match session.handle(h, &request) {

@@ -20,7 +20,13 @@ const send=(op,arg={})=>new Promise((resolve,reject)=>{
     window.chrome.webview.postMessage({id,op,...arg});
 });
 window.chrome.webview.addEventListener("message",e=>{
-    const m=e.data,t=pending.get(m.id);if(!t)return;pending.delete(m.id);if(m.error)t.reject(new Error(m.error));else t.resolve(m.value);
+    const m=e.data;
+    if(m.event==='changed'){
+        if(dirty)status('These settings were changed elsewhere. Discard your changes to see the current ones.',true);
+        else load().catch(problem);
+        return
+    }
+    const t=pending.get(m.id);if(!t)return;pending.delete(m.id);if(m.error)t.reject(new Error(m.error));else t.resolve(m.value);
 });
 function status(s='',error=false){$('message').textContent=s;$('message').classList.toggle('error',error);}
 function problem(e){status(e.message||String(e),true)}
@@ -243,7 +249,7 @@ function spiral(){
     const gaps=n>1?list.map((_,i)=>{const a=(i-.5)*2*Math.PI/n-Math.PI/2;return `<path class="gap" d="M${160+75*Math.cos(a)} ${160+75*Math.sin(a)}L${160+136*Math.cos(a)} ${160+136*Math.sin(a)}"/>`}).join(''):'';
     return header('Radial animation','',btn('resetSpiral','Reset animation','e72c','flat'))+
     `<div class="stage big" data-do="play" title="Play again"><div class="glassy wheel trial" id="trial"><svg viewBox="0 0 320 320" aria-hidden="true"><g id="gaps">${gaps}</g>${spots}<g id="hub"><circle class="hub" cx="160" cy="160" r="57"/><text class="name" x="160" y="164">Cancel</text></g></svg></div></div>`+
-    group(pref('wheelMotion','Spiral out of the pointer',p.motion?'When off, the menu appears at once.':'Spring animation is off in Appearance, so the menu appears at once.')+row('Preview','',btn('play','Play','e768')))+
+    group(pref('wheelMotion','Spiral out of the pointer',p.motion?'When off, the menu appears at once.':'Spring animation is off in Appearance, so the menu appears at once.')+row('Preview','<span id="lasts"></span>',btn('play','Play','e768')))+
     (p.wheelMotion?group(slider('wheelTurn','Turn',0,540,5,'°','At zero, the actions move straight outwards.')+
     row('Direction','',select('prefs.wheelReverse',p.wheelReverse,[[false,'Clockwise'],[true,'Anticlockwise']],'Direction'))+
     slider('wheelSpeed','Speed',50,200,5,'%')+slider('wheelBounce','Bounce',0,100,5,'%')+
@@ -263,10 +269,12 @@ function play(){
     const p=config.prefs,movers=[...box.querySelectorAll('.mover')],n=movers.length,hub=$('hub'),gaps=$('gaps');
     const rest=()=>{box.style.transform='';for(const g of [...movers,hub,gaps]){g.removeAttribute('transform');g.style.opacity=''}};
     rest();
+    $('lasts').textContent='';
     if(!p.wheelMotion||!p.motion)return;
     const k=p.wheelSpeed/100,b=p.wheelBounce/100,calm=b<=.5?1-.8*b:.7-.2*b,keep=z=>Math.min(1,Math.max(.45,z));
     const turn=p.wheelTurn*Math.PI/180*(p.wheelReverse?-1:1),gap=p.wheelGap/1000/k;
     const time=(.78+.08*Math.max(0,Math.abs(turn)/3.6-1))/k,begun=performance.now();
+    $('lasts').textContent=`Takes ${(time+gap*(n-1)/n).toFixed(2)} seconds.`;
     const frame=now=>{
         if(!box.isConnected)return;
         const t=(now-begun)/1000;
@@ -522,7 +530,7 @@ $('apply').onclick=async()=>{
     finally{$('view').inert=false;$('nav').inert=false}
 };
 $('undo').onclick=async()=>{
-    if(await confirmation('Discard changes?','Restore the last saved settings on all pages.','Discard')){adopt(structuredClone(original));render()}
+    if(await confirmation('Discard changes?','Restore the last saved settings on all pages.','Discard'))await load().catch(problem);
 };
 load().catch(problem);
 

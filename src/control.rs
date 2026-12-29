@@ -113,6 +113,15 @@ impl Values {
             oc: oc_read(),
         })
     }
+    /// Not the same on disk; OpenCapture's settings are its own.
+    fn differs(&self, other: &Self) -> bool {
+        self.band != other.band
+            || self.wheel != other.wheel
+            || self.keys != other.keys
+            || self.trigger != other.trigger
+            || self.prefs != other.prefs
+            || self.percent != other.percent
+    }
     fn fill_ids(&self) -> HashSet<String> {
         self.band
             .iter()
@@ -355,12 +364,7 @@ impl Session {
             serde_json::from_value(req["fills"].clone()).map_err(|_| "Invalid saved text.")?;
         let ids = data.fill_ids();
         let before = Values::load()?;
-        if old.band != before.band
-            || old.wheel != before.wheel
-            || old.keys != before.keys
-            || old.trigger != before.trigger
-            || old.prefs != before.prefs
-            || old.percent != before.percent
+        if old.differs(&before)
             || old.oc != before.oc && old.oc != data.oc
         {
             return Err("Settings changed elsewhere. Close and reopen this window before saving.".into());
@@ -409,6 +413,13 @@ impl Session {
         data.oc = oc_read();
         self.loaded = Some(data.clone());
         Ok(json!({"data":data,"running":running}))
+    }
+    /// Somebody else has changed the files since this window read them.
+    pub fn stale(&self) -> bool {
+        match (&self.loaded, Values::load()) {
+            (Some(old), Ok(now)) => old.differs(&now),
+            _ => false,
+        }
     }
     pub fn handle(&mut self, h: HWND, req: &Value) -> Answer<Value> {
         match req["op"].as_str().unwrap_or("") {
