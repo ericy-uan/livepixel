@@ -79,6 +79,10 @@ fn act(v: &mut View, m: &mut Model, k: Hit) {
             if target == "shelf" {
                 v.page = SHELF;
                 v.offset = 0;
+            } else if target == "mixer" {
+                v.page = MIXER;
+                v.offset = 0;
+                m.rows = mixer::rows().unwrap_or_default()
             } else if livepixel::vault::key(target).is_some() {
                 m.request = Some((
                     target.to_owned(),
@@ -303,11 +307,15 @@ unsafe fn run() -> Result<()> {
                     }
                     continue;
                 }
-                shell::SHELF => {
+                shell::PAGE => {
+                    let page = if wp.0 == MIXER { MIXER } else { SHELF };
+                    if page == MIXER {
+                        m.rows = mixer::rows().unwrap_or_default()
+                    }
                     let here = shell::screen_at(cursor);
                     if let Some(v) = views.iter_mut().find(|v| v.monitor() == here) {
                         m.hidden = false;
-                        v.show(SHELF);
+                        v.show(page);
                     }
                     continue;
                 }

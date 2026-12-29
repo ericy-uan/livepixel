@@ -109,6 +109,10 @@ mod tests {
         assert!(p.import_videos);
         assert_eq!(p.edge, 72);
         assert_eq!(p.stats, ["cpu", "gpu", "ram", "vram", "disk", "network"]);
+        let p: Prefs = serde_json::from_str(r#"{"wheelTurn":9000,"wheelSpeed":1,"wheelBounce":200,"wheelGap":5000}"#).unwrap();
+        let p = p.normalized();
+        assert_eq!((p.wheel_turn, p.wheel_speed, p.wheel_bounce, p.wheel_gap), (540, 50, 100, 300));
+        assert!(p.wheel_motion && !p.wheel_reverse);
         let p: Prefs = serde_json::from_str(r#"{"stats":["ram","nonsense","ram","uptime"]}"#).unwrap();
         assert_eq!(p.normalized().stats, ["ram", "uptime"]);
     }

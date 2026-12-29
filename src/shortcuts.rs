@@ -126,10 +126,11 @@ fn perform(step: &str) {
             "quick" => shell::shortcut(VK_A),
             "mute" => perform("keys:VolumeMute"),
             "captures" => shell::open_newest(&capture::folders()[0]),
-            "shelf" => {
+            "shelf" | "mixer" => {
+                let page = if step == "mixer" { crate::ui::MIXER } else { crate::ui::SHELF };
                 let owner = HWND(WINDOW.load(Ordering::Relaxed) as _);
                 unsafe {
-                    let _ = PostMessageW(Some(owner), shell::SHELF, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(owner), shell::PAGE, WPARAM(page), LPARAM(0));
                 }
             }
             "opencapture:capture" => capture::ask(false),

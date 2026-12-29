@@ -17,6 +17,16 @@ pub const STATS: [&str; 9] = [
 pub struct Prefs {
     pub scale: u16,
     pub wheel_scale: u16,
+    /// The radial menu spirals out of the pointer. Off: it is there at once.
+    pub wheel_motion: bool,
+    /// How far round its actions come, in degrees.
+    pub wheel_turn: u16,
+    /// Against the clock.
+    pub wheel_reverse: bool,
+    pub wheel_speed: u16,
+    pub wheel_bounce: u8,
+    /// From the first action to the last, in milliseconds.
+    pub wheel_gap: u16,
     pub opacity: u8,
     pub edge: u8,
     pub taskbar: bool,
@@ -73,6 +83,12 @@ impl Default for Prefs {
         Self {
             scale: 100,
             wheel_scale: 100,
+            wheel_motion: true,
+            wheel_turn: 205,
+            wheel_reverse: false,
+            wheel_speed: 100,
+            wheel_bounce: 50,
+            wheel_gap: 90,
             opacity: 28,
             edge: 72,
             top: 0,
@@ -144,6 +160,10 @@ impl Prefs {
     pub fn normalized(mut self) -> Self {
         self.scale = self.scale.clamp(75, 160);
         self.wheel_scale = self.wheel_scale.clamp(75, 160);
+        self.wheel_turn = self.wheel_turn.min(540);
+        self.wheel_speed = self.wheel_speed.clamp(50, 200);
+        self.wheel_bounce = self.wheel_bounce.min(100);
+        self.wheel_gap = self.wheel_gap.min(300);
         self.opacity = self.opacity.clamp(10, 92);
         self.top = self.top.min(100);
         self.close_delay = self.close_delay.min(1000);

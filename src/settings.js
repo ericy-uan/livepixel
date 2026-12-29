@@ -13,7 +13,7 @@ const select=(key,v,items,title='Choose an option')=>`<select data-bind="${key}"
 const field=(key,v,hint='',extra='')=>`<input data-bind="${key}" aria-label="${escapeText(hint||key)}" autocomplete="off" spellcheck="false" value="${escapeText(v)}" placeholder="${escapeText(hint)}" ${extra}>`;
 const range=(key,v,min,max,step,unit,title='',reverse=false)=>`<input aria-label="${title||key}" type="range" min="${min}" max="${max}" step="${step}" value="${reverse?100-v:v}" data-bind="${key}" data-reverse="${+reverse}" data-unit="${unit}"><output>${reverse?100-v:v}${unit}</output>`;
 const rec=(key,label)=>btn("record:"+key,label||'Set shortcut','e765','record');
-const tabs=[['appearance','Appearance','e790'],['band','Quick actions','e945'],['wheel','Radial menu','ecca'],['system','System tab','e9d9'],['keys','Shortcuts','e765'],['windows','Windows shortcuts','lock'],['exclusions','App exclusions','close'],['taskbar','Taskbar','e7f4'],['sections','Bar elements','e71d'],['start','Start menu','e8a9'],['capture','OpenCapture','e722'],['language','Chinese input','e775']];
+const tabs=[['appearance','Appearance','e790'],['band','Quick actions','e945'],['wheel','Radial menu','ecca'],['spiral','Radial animation','e72c'],['system','System tab','e9d9'],['keys','Shortcuts','e765'],['windows','Windows shortcuts','lock'],['exclusions','App exclusions','close'],['taskbar','Taskbar','e7f4'],['sections','Bar elements','e71d'],['start','Start menu','e8a9'],['capture','OpenCapture','e722'],['language','Chinese input','e775']];
 let config,original,defaults,choices,blockable=[],fills={},draft={},page='appearance',chosen={wheel:0,band:0,keys:0},revision=0,callNumber=0,pending=new Map(),dirty=false,recording='',library,appLoading=false;
 const send=(op,arg={})=>new Promise((resolve,reject)=>{
     const id=++callNumber;pending.set(id,{resolve,reject});
@@ -57,7 +57,7 @@ function render(reset=false){
     if(!$('nav').querySelector('[data-do="go:'+page+'"].on'))$('nav').innerHTML=tabs.map(([k,t,g])=>`<button title="${t}" data-do="go:${k}" class="${page===k?'on':''}" ${page===k?'aria-current="page"':''}>${ic(g)}<span>${t}</span></button>`).join('');
     const y=reset?0:$('scroll').scrollTop;
     if(page==='band'||page==='wheel'||page==='keys')actionsPage();
-    else $('view').innerHTML=({appearance,system,taskbar,start,capture,language,exclusions,sections,windows:windowsKeys})[page]();
+    else $('view').innerHTML=({appearance,system,taskbar,start,capture,language,exclusions,sections,spiral,windows:windowsKeys})[page]();
     $('scroll').scrollTop=y;
     updateStyle();
 }
@@ -233,8 +233,60 @@ function wheelDiagram(){
     const name=escapeText(cut(caption(list[pick]),102,12));
     return `<div class="stage layout big"><div class="glassy wheel"><svg viewBox="0 0 320 320" aria-label="Radial menu">${out}<circle class="hub" cx="160" cy="160" r="57"/><text class="name" id="diagramLabel" x="160" y="157">${name}</text><text class="soft" x="160" y="175">Release</text></svg></div></div>`;
 }
-function diagram(){
-    if(page==='wheel')return wheelDiagram();
+// The same menu, icons only, to try the settings out on.
+function spiral(){
+    const p=config.prefs,list=config.wheel,n=list.length;
+    const spots=list.map((v,i)=>{
+        const a=i*2*Math.PI/n-Math.PI/2,g=glyph(v[1]).codePointAt(0).toString(16);
+        return `<g class="mover"><svg x="${160+106*Math.cos(a)-14}" y="${160+106*Math.sin(a)-14}" width="28" height="28" viewBox="0 0 24 24"><path class="line" d="${shapes[g]||shapes.app}"/></svg></g>`
+    }).join('');
+    const gaps=n>1?list.map((_,i)=>{const a=(i-.5)*2*Math.PI/n-Math.PI/2;return `<path class="gap" d="M${160+75*Math.cos(a)} ${160+75*Math.sin(a)}L${160+136*Math.cos(a)} ${160+136*Math.sin(a)}"/>`}).join(''):'';
+    return header('Radial animation','',btn('resetSpiral','Reset animation','e72c','flat'))+
+    `<div class="stage big" data-do="play" title="Play again"><div class="glassy wheel trial" id="trial"><svg viewBox="0 0 320 320" aria-hidden="true"><g id="gaps">${gaps}</g>${spots}<g id="hub"><circle class="hub" cx="160" cy="160" r="57"/><text class="name" x="160" y="164">Cancel</text></g></svg></div></div>`+
+    group(pref('wheelMotion','Spiral out of the pointer',p.motion?'When off, the menu appears at once.':'Spring animation is off in Appearance, so the menu appears at once.')+row('Preview','',btn('play','Play','e768')))+
+    (p.wheelMotion?group(slider('wheelTurn','Turn',0,540,5,'°','At zero, the actions move straight outwards.')+
+    row('Direction','',select('prefs.wheelReverse',p.wheelReverse,[[false,'Clockwise'],[true,'Anticlockwise']],'Direction'))+
+    slider('wheelSpeed','Speed',50,200,5,'%')+slider('wheelBounce','Bounce',0,100,5,'%')+
+    slider('wheelGap','Delay between actions',0,300,10,' ms','From the first action to the last.')):'')
+}
+// The way of a spring from 0 to 1, as in motion/src/lib.rs. The numbers below are those of spiral.rs.
+function spring(w,z,t){
+    if(t<=0)return 0;
+    if(z>.999)return 1-(1+w*t)*Math.exp(-w*t);
+    const d=w*Math.sqrt(1-z*z);
+    return 1-Math.exp(-z*w*t)*(Math.cos(d*t)+z*w/d*Math.sin(d*t))
+}
+let playing=0;
+function play(){
+    cancelAnimationFrame(playing);
+    const box=$('trial');if(!box)return;
+    const p=config.prefs,movers=[...box.querySelectorAll('.mover')],n=movers.length,hub=$('hub'),gaps=$('gaps');
+    const rest=()=>{box.style.transform='';for(const g of [...movers,hub,gaps]){g.removeAttribute('transform');g.style.opacity=''}};
+    rest();
+    if(!p.wheelMotion||!p.motion)return;
+    const k=p.wheelSpeed/100,b=p.wheelBounce/100,calm=b<=.5?1-.8*b:.7-.2*b,keep=z=>Math.min(1,Math.max(.45,z));
+    const turn=p.wheelTurn*Math.PI/180*(p.wheelReverse?-1:1),gap=p.wheelGap/1000/k;
+    const time=(.78+.08*Math.max(0,Math.abs(turn)/3.6-1))/k,begun=performance.now();
+    const frame=now=>{
+        if(!box.isConnected)return;
+        const t=(now-begun)/1000;
+        if(t>time+gap+.1){rest();return}
+        box.style.transform=`scale(${.2+.8*spring(16.5*k,Math.min(1,Math.max(.62,calm+.06)),t)})`;
+        movers.forEach((g,i)=>{
+            const s=t-gap*i/n,a=i*2*Math.PI/n-Math.PI/2,far=106*spring(15.5*k,keep(calm),s),r=a-turn*(1-spring(10.5*k,1,s));
+            const size=.15+.85*spring(15.5*k,keep(calm),s);
+            g.setAttribute('transform',`translate(${160+far*Math.cos(r)} ${160+far*Math.sin(r)}) scale(${size}) translate(${-160-106*Math.cos(a)} ${-160-106*Math.sin(a)})`);
+            g.style.opacity=Math.min(1,Math.max(0,s*k/.11))
+        });
+        hub.setAttribute('transform',`translate(160 160) scale(${.25+.75*spring(18*k,keep(1-1.25*(1-calm)),t)}) translate(-160 -160)`);
+        const late=t-.17/k;
+        gaps.setAttribute('transform',`rotate(${-Math.max(-180,Math.min(180,21*turn))*(1-spring(15*k,keep(calm+.18),late))} 160 160)`);
+        gaps.style.opacity=Math.min(1,Math.max(0,late*k/.22));
+        playing=requestAnimationFrame(frame)
+    };
+    playing=requestAnimationFrame(frame)
+}
+function diagram(){    if(page==='wheel')return wheelDiagram();
     const list=config[page],n=list.length,i=chosen[page],circle=page==='wheel';
     const place=(t,d=34.5)=>circle?[50+d*Math.sin(2*Math.PI*t),50-d*Math.cos(2*Math.PI*t),360*t-90]:bandPoint(t);
     const rule=list.map((_,j)=>{
@@ -289,7 +341,7 @@ function actionsPage(){
         const trigger=config.trigger,mode=['xbutton1','xbutton2','off'].find(t=>t===trigger.toLowerCase())||'custom';
         out+=group(row('Hold to open','',`<div class="inline">${select('trigger',mode,[['xbutton2','Mouse forward'],['xbutton1','Mouse back'],['custom','Keyboard'],['off','Off']],'Radial trigger')}${mode==='custom'?rec('triggerKey',trigger):''}</div>`))
     }
-    if(page==='wheel')out+=group(slider('wheelScale','Menu size',75,160,5,'%')+row('Disable in apps','The mouse button keeps its usual function there.',btn('go:exclusions','App exclusions')));
+    if(page==='wheel')out+=group(slider('wheelScale','Menu size',75,160,5,'%')+row('Opening animation','',btn('go:spiral','Customise'))+row('Disable in apps','The mouse button keeps its usual function there.',btn('go:exclusions','App exclusions')));
     const rows=list.map((v,i)=>`<button class="slot ${i===chosen[page]?'on':''}" data-do="pick:${i}"><span class="num">${i+1}</span>${ic(glyph(v[1]).codePointAt(0).toString(16))}<span class="label">${escapeText(caption(v))}</span>${ic('e76c')}</button>`).join('');
     let old=document.querySelector('.slotlist')?.scrollTop||0;
     $('view').innerHTML=out+`<div class="split"><div>${global?'':diagram()}<div class="card slotlist" style="${global?'max-height:450px':''}">${rows||'<div class="empty">No global shortcuts</div>'}</div></div>${actionEditor()}</div>`;
@@ -353,7 +405,8 @@ function revise(e){
         if(key.startsWith('prefs.preferred.')&&key.endsWith('.0')){value=value.toLowerCase().replace(/[^a-z]/g,'');el.value=value}
         bind(key,value)
     }
-    changed();if(draw||key==='prefs.blockShortcuts')render();else updateStyle();
+    changed();if(draw||key==='prefs.blockShortcuts'||key==='prefs.wheelMotion')render();else updateStyle();
+    if(page==='spiral')play();
 }
 
 function captureKeys(e){
@@ -408,7 +461,8 @@ async function command(button){
     }
     if(k==='block'){const v=config.prefs.blockedKeys,at=v.indexOf(a);if(at<0)v.push(a);else v.splice(at,1);v.sort((x,y)=>blockable.indexOf(x)-blockable.indexOf(y));changed();render();return}
     if(k==='blockAll'||k==='blockNone'){config.prefs.blockedKeys=k==='blockAll'?[...blockable]:[];changed();render();return}
-    if(k==='go'){page=a;render(true);return}
+    if(k==='play'){play();return}
+    if(k==='go'){page=a;render(true);if(a==='spiral')play();return}
     if(k==='pick'){chosen[page]=n;render();return}
     if(k==='record'){recording=a;$('recordValue').textContent='Waiting for keys…';$('record').showModal();return}
     if(k==='add'){
@@ -419,6 +473,7 @@ async function command(button){
     }else if(k==='move'){reorder(list,i,i+n);chosen[page]=i+n;draft={}}
     else if(k==='revertSlot'){list[i]=[...original[page][i]];delete draft[page+i];delete fills[slot()[1]];}
     else if(k==='resetLook'){for(const key of ['scale','opacity','edge','top','closeDelay','motion','bars','codex'])config.prefs[key]=defaults[key];}
+    else if(k==='resetSpiral'){for(const key of ['wheelMotion','wheelTurn','wheelReverse','wheelSpeed','wheelBounce','wheelGap'])config.prefs[key]=defaults[key];setTimeout(play);}
     else if(k==='delStep'||k==='addStep'){
         const items=slot()[1].split('|').map(s=>s.trim());if(k==='delStep')items.splice(n,1);else items.push('keys:Enter');setTarget(items.join(' | '));
     }else if(k==='browse'||k==='folderAction'||k==='folder'||k==='stepBrowse'){

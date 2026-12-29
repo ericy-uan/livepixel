@@ -60,6 +60,7 @@ output{min-width:52px;text-align:right;font:600 13px "Segoe UI";font-variant-num
 .row .inline{max-width:56%}
 .stage.big{height:auto;padding:22px}
 .wheel{width:min(320px,100%);aspect-ratio:1;border-radius:50%;background:linear-gradient(180deg,rgba(250,250,250,calc(var(--opacity,.28) + .1)),rgba(241,241,241,calc(var(--opacity,.28) + .04)))!important;backdrop-filter:blur(14px) saturate(1.35)!important}
+.trial{width:230px;pointer-events:none}.stage[data-do]{cursor:pointer}
 .wheel>svg{display:block;width:100%;height:100%;overflow:visible}
 .wheel text{font:600 11px "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;text-anchor:middle;fill:#1b1c1e;pointer-events:none}
 .wheel .name{font-size:12px}.wheel .soft{font-weight:400;fill:#48494c}

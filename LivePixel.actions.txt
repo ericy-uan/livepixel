@@ -1,5 +1,5 @@
 spotify:
-Sound Mixer	ms-settings:apps-volume
+Sound Mixer	mixer
 taskmgr.exe
 Captures Folder	captures
 shelf

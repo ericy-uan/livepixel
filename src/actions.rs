@@ -1,7 +1,7 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 pub const DEFAULT: &str = include_str!("../LivePixel.shortcuts.txt");
 pub const BAND: &str = include_str!("../LivePixel.actions.txt");
-pub const OPTIONS: [(&str, &str, &str); 22] = [
+pub const OPTIONS: [(&str, &str, &str); 23] = [
     ("Spotify", "\u{e90b}", "spotify:"),
     ("Captures", "\u{e8c6}", "captures"),
     ("Clipboard history", "\u{e77f}", "clipboard"),
@@ -17,7 +17,8 @@ pub const OPTIONS: [(&str, &str, &str); 22] = [
     ("Task Manager", "\u{e9d9}", "taskmgr.exe"),
     ("Notepad", "\u{e70b}", "notepad.exe"),
     ("Battery settings", "\u{e83e}", "ms-settings:batterysaver"),
-    ("Volume mixer", "\u{e767}", "ms-settings:apps-volume"),
+    ("Sound mixer", "\u{e767}", "mixer"),
+    ("Windows volume mixer", "\u{e767}", "ms-settings:apps-volume"),
     ("Quick settings", "\u{e71d}", "quick"),
     ("Mute / unmute", "\u{e74f}", "mute"),
     ("Show desktop", "\u{e770}", "desktop"),

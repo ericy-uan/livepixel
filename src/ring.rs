@@ -66,7 +66,7 @@ impl Ring {
             "mute" => return true,
             "videos" => shell::open_newest(&crate::capture::folders()[1]),
             t if livepixel::vault::key(t).is_some() => {}
-            t if ["keys:", "open:", "wait:", "text:", "opencapture:", "shelf"]
+            t if ["keys:", "open:", "wait:", "text:", "opencapture:", "shelf", "mixer"]
                 .iter()
                 .any(|prefix| t.starts_with(prefix)) =>
             {

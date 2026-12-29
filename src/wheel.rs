@@ -4,9 +4,9 @@ use crate::{
     shortcuts::{execute, Bindings},
     backing::Way,
     behind::Behind,
-    spiral::Spiral,
+    spiral::{Spin, Spiral},
 };
-use livepixel_motion::{Motion, Spring};
+use livepixel_motion::Motion;
 use std::f32::consts::{FRAC_PI_2, TAU};
 use windows::Win32::{
     Foundation::*,
@@ -20,6 +20,7 @@ pub struct Wheel {
     pub hwnd: HWND,
     pub active: bool,
     moves: bool,
+    spin: Option<Spin>,
     shape: crate::glass::Shape,
     back: crate::backing::Backing,
     count: usize,
@@ -43,6 +44,7 @@ impl Wheel {
             hwnd,
             active: false,
             moves: true,
+            spin: None,
             request: None,
             shape: crate::glass::Shape::default(),
             back: Default::default(),
@@ -75,6 +77,7 @@ impl Wheel {
             let r = info.rcMonitor;
             let prefs = livepixel::Prefs::load();
             self.moves = prefs.motion;
+            self.spin = (prefs.motion && prefs.wheel_motion).then(|| Spin::from(&prefs));
             self.scale = (dx as f32 / 96. * prefs.wheel_scale as f32 / 100.)
                 .min(((r.right - r.left).min(r.bottom - r.top) - 4) as f32 / SIZE);
             let half = (SIZE / 2. * self.scale).ceil() as i32;
@@ -116,16 +119,16 @@ impl Wheel {
         }
         let way = Way {
             anchor: (0.5, 0.5),
-            from: (!motion.reduced).then_some((self.origin, 34. * self.scale)),
-            spring: (!motion.reduced).then_some(Spring::new(16.5, 0.66)),
+            from: self.spin.map(|_| (self.origin, 34. * self.scale)),
+            spring: self.spin.map(|s| s.glass()),
         };
         if !self.back.glide(self.hwnd, at, (SIZE, SIZE), SIZE / 2., self.scale, way) {
             return false;
         }
-        if let (Some(g), false) = (self.back.glass(), motion.reduced) {
+        if let (Some(g), false) = (self.back.glass(), self.spin.is_none()) {
             let _ = g.shadow_in(motion.content_in(), motion.content_in());
         }
-        self.spiral = Spiral::start(&self.back, paint, &b.wheel, at, self.origin, self.scale, behind.as_ref(), motion);
+        self.spiral = Spiral::start(&self.back, paint, &b.wheel, at, self.origin, self.scale, behind.as_ref(), motion, self.spin);
         self.spiral.is_some()
     }
     /// Still fading away. Call it until it says no.

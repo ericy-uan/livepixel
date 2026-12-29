@@ -69,7 +69,7 @@ Win+Q and Win+S open Search in LivePixel. **LivePixel Settings → Windows short
 
 ## Customise the U-shaped band
 
-Choose 1–20 actions in **LivePixel.actions.txt**, one per line. Blank lines and lines starting with # are ignored. Actions and inset dividers space themselves along the curved band. Positions run down the left, across the bottom from left to right, then up the right. Use a full path without quotes, an app, a shortcut file, a folder, an HTTPS URL or a Windows URI such as `ms-settings:sound`. Special values are `captures`, `shelf`, `settings`, `opencapture:capture`, `opencapture:record`, `clipboard`, `notifications`, `quick`, `desktop` and `mute`. Put a name and a tab in front of an action to rename it. The Clipboard action opens Windows clipboard history if available.
+Choose 1–20 actions in **LivePixel.actions.txt**, one per line. Blank lines and lines starting with # are ignored. Actions and inset dividers space themselves along the curved band. Positions run down the left, across the bottom from left to right, then up the right. Use a full path without quotes, an app, a shortcut file, a folder, an HTTPS URL or a Windows URI such as `ms-settings:sound`. Special values are `captures`, `shelf`, `mixer`, `settings`, `opencapture:capture`, `opencapture:record`, `clipboard`, `notifications`, `quick`, `desktop` and `mute`. Put a name and a tab in front of an action to rename it. The Clipboard action opens Windows clipboard history if available.
 
 ## Native Rust shortcuts and radial menu
 

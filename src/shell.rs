@@ -21,8 +21,8 @@ pub const RELOAD: u32 = livepixel::SETTINGS_CHANGED;
 /// The taskbar changed the shared timer.
 pub const TIMER: u32 = WM_APP + 9;
 pub const REVEAL: u32 = WM_APP + 8;
-/// Open the file shelf where the pointer is.
-pub const SHELF: u32 = WM_APP + 10;
+/// Open the file shelf or the mixer where the pointer is. Its first value is the page.
+pub const PAGE: u32 = WM_APP + 10;
 thread_local! {static PENDING:RefCell<Vec<(HWND,u32,WPARAM,LPARAM)>>=const{RefCell::new(Vec::new())};}
 pub fn pending() -> Vec<(HWND, u32, WPARAM, LPARAM)> {
     PENDING.with(|v| v.take())
@@ -32,7 +32,7 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_DROPFILES | WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_LBUTTONDOWN
-        | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_SETTINGCHANGE | TIMER | WM_MOUSEWHEEL | WM_CAPTURECHANGED | TRAY | REVEAL | SHELF
+        | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_SETTINGCHANGE | TIMER | WM_MOUSEWHEEL | WM_CAPTURECHANGED | TRAY | REVEAL | PAGE
         | RELOAD => {
             PENDING.with(|v| v.borrow_mut().push((hwnd, msg, wp, lp)));
             LRESULT(0)
