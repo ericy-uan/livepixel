@@ -167,7 +167,7 @@ impl App {
                 self.dirty |= topic::TIMER;
             }
             Act::AskStart => {
-                if self.st.results.is_empty() && !self.st.chat.open && crate::views::start::can_ask(&self.st) {
+                if (self.st.results.is_empty() || self.st.chat.open) && !self.st.chat.provisional && crate::views::start::can_ask(&self.st) {
                     let q = self.st.draft(Field::Search).trim().to_string();
                     self.ask(&q, false);
                     self.st.drafts.insert(Field::Search, TextBox::default());

@@ -2,6 +2,7 @@
 //! address is ever used, and models that Ollama would hand on to a server are refused.
 use crate::jobs::{Link, Msg};
 use livepixel_platform::util::thread;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -13,16 +14,50 @@ const PORT: u16 = 11434;
 const RECOMMENDED: &str = "qwen3.5:4b";
 const ROLE: &str = "You answer inside a small Start menu on Windows. If the text is a word or term, define it. If it is a question, answer it. \
 Begin with the answer itself. Use plain text without Markdown and at most 120 words unless asked for more. Answer in the language of the question. \
-You have no internet access. Say so when something recent matters, and say when you are not sure.";
+You have no internet access. Say so when something recent matters, and say when you are not sure. \
+For arithmetic, use the previous numeric result for follow-up calculations. Double-check basic sums.";
 /// How much of the conversation the model gets to see again.
 const REMEMBERED: usize = 8;
 
+/// First displayed token includes model load, prompt evaluation and transport.
+/// Generation speed is calculated from the runner's token count and nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Timing {
+    pub first_ms: Option<u64>,
+    pub tokens_per_second: Option<f64>,
+}
+impl Timing {
+    fn finish(&mut self, v: &Value) {
+        if let (Some(count), Some(duration)) = (v["eval_count"].as_u64(), v["eval_duration"].as_u64()) {
+            if count > 0 && duration > 0 {
+                self.tokens_per_second = Some(count as f64 * 1e9 / duration as f64);
+            }
+        }
+    }
+    pub fn label(self, waiting: bool) -> String {
+        let speed = match self.tokens_per_second {
+            Some(tps) => format!("{tps:.1} tokens/s"),
+            None if waiting => "Generating…".into(),
+            None => "— tokens/s".into(),
+        };
+        let first = match self.first_ms {
+            Some(ms) if ms >= 1000 => format!("{:.2} s", ms as f64 / 1000.0),
+            Some(ms) => format!("{ms} ms"),
+            None => "—".into(),
+        };
+        format!("{speed}   ·   First token {first}")
+    }
+}
+
 /// One question and what came of it.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Exchange {
     pub question: String,
     pub answer: String,
     pub failed: Option<String>,
+    pub timing: Timing,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Chat {
@@ -36,6 +71,7 @@ pub struct Chat {
 }
 pub enum Part {
     Text(String),
+    Measured(Timing),
     Done,
     Failed(String),
 }
@@ -86,6 +122,7 @@ impl Chat {
         let Some(e) = self.exchanges.last_mut() else { return false };
         match part {
             Part::Text(t) => e.answer.push_str(&t),
+            Part::Measured(m) => e.timing = m,
             Part::Done => {
                 self.waiting = None;
                 if shown(&e.answer).is_empty() {
@@ -122,9 +159,10 @@ pub fn shown(s: &str) -> String {
 }
 
 pub fn start(link: &Link, n: u64, model: String, messages: Vec<Value>) {
+    let since = Instant::now();
     let link = link.clone();
     thread("answer", move || {
-        let end = match answer(n, &model, messages, |t| link.send(Msg::Answer(n, Part::Text(t)))) {
+        let end = match answer(n, &model, messages, since, |part| link.send(Msg::Answer(n, part))) {
             Ok(()) => Part::Done,
             Err(e) => Part::Failed(e),
         };
@@ -224,7 +262,7 @@ fn chat_request(model: &str, messages: Vec<Value>) -> Value {
     if model.starts_with("qwen3.5:") {
         // Start needs the first visible word quickly. Bound the cache on laptop GPUs.
         ask["think"] = json!(false);
-        ask["options"] = json!({"num_ctx": 4096, "num_predict": 640, "temperature": 0.3});
+        ask["options"] = json!({"num_ctx": 4096, "num_predict": 640, "temperature": 0.0, "presence_penalty": 0.0});
     }
     ask
 }
@@ -232,7 +270,7 @@ fn metadata(path: &str, body: Option<&Value>) -> Said<Value> {
     let r = request(wake()?, path, body)?;
     serde_json::from_reader(r.take(4 << 20)).map_err(|_| "Could not read the local model details from Ollama.".into())
 }
-fn answer(n: u64, wanted: &str, messages: Vec<Value>, mut text: impl FnMut(String)) -> Said<()> {
+fn answer(n: u64, wanted: &str, messages: Vec<Value>, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let model = choose(&metadata("/api/tags", None)?, wanted)?;
     // Check the resolved model too. A local-looking alias can refer to a cloud model.
     let info = metadata("/api/show", Some(&json!({"model": model})))?;
@@ -246,6 +284,7 @@ fn answer(n: u64, wanted: &str, messages: Vec<Value>, mut text: impl FnMut(Strin
         return Ok(());
     }
     let ask = chat_request(&model, messages);
+    let mut timing = Timing::default();
     let mut r = request(wake()?, "/api/chat", Some(&ask))?;
     let mut line = String::new();
     loop {
@@ -262,9 +301,15 @@ fn answer(n: u64, wanted: &str, messages: Vec<Value>, mut text: impl FnMut(Strin
             return Err(e.into());
         }
         if let Some(t) = v["message"]["content"].as_str().filter(|t| !t.is_empty()) {
-            text(t.into());
+            if timing.first_ms.is_none() && !t.trim().is_empty() {
+                timing.first_ms = Some(since.elapsed().as_millis() as u64);
+                emit(Part::Measured(timing));
+            }
+            emit(Part::Text(t.into()));
         }
         if v["done"] == true {
+            timing.finish(&v);
+            emit(Part::Measured(timing));
             return Ok(());
         }
     }
@@ -325,15 +370,30 @@ mod tests {
             let (n, messages) = chat.ask(question, false);
             let since = Instant::now();
             let mut first = None;
-            answer(n, RECOMMENDED, messages, |t| {
-                first.get_or_insert_with(|| since.elapsed());
-                assert!(chat.hear(n, Part::Text(t)));
+            answer(n, RECOMMENDED, messages, since, |part| {
+                if matches!(part, Part::Text(_)) {
+                    first.get_or_insert_with(|| since.elapsed());
+                }
+                assert!(chat.hear(n, part));
             }).unwrap();
             assert!(chat.hear(n, Part::Done));
-            let got = shown(&chat.exchanges.last().unwrap().answer);
+            let turn = chat.exchanges.last().unwrap();
+            let got = shown(&turn.answer);
+            assert!(turn.timing.first_ms.is_some() && turn.timing.tokens_per_second.is_some());
+            eprintln!("{}", turn.timing.label(false));
             eprintln!("First text {first:?}, total {:?}, answer {got}", since.elapsed());
             assert!(got.contains(expected), "expected {expected}, got {got}");
         }
+    }
+    #[test]
+    fn timing_uses_the_runner_counts_and_marks_missing_values() {
+        let mut timing = Timing { first_ms: Some(82), ..Default::default() };
+        timing.finish(&json!({"eval_count":10,"eval_duration":0}));
+        assert_eq!(timing.tokens_per_second, None);
+        timing.finish(&json!({"eval_count":51,"eval_duration":2_000_000_000u64}));
+        assert_eq!(timing.label(false), "25.5 tokens/s   ·   First token 82 ms");
+        timing.first_ms = Some(2012);
+        assert!(timing.label(false).ends_with("2.01 s"));
     }
     #[test]
     fn plain_text() {

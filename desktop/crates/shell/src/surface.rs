@@ -327,6 +327,9 @@ impl Page {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
                     let was = self.body.take();
+                    // Follow a streamed answer only while the reader is at the end.
+                    let follow = matches!(w, What::Start) && cx.st.chat.open && cx.st.chat.exchanges.len() > 1
+                        && (swap || was.as_ref().is_none_or(|b| b.limit() - b.scroll < 4.0));
                     let mut b = Body::new(cx, &self.root, area, total)?;
                     if swap {
                         b.scroll = 0.0;
@@ -337,6 +340,10 @@ impl Page {
                     } else if let Some(old) = was {
                         self.drop_part(&old.clip);
                         b.scroll = old.scroll.clamp(0.0, b.limit());
+                        glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
+                    }
+                    if follow {
+                        b.scroll = b.limit();
                         glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     }
                     // It must be in its place before it is seen for the first time.
