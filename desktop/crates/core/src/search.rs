@@ -22,6 +22,16 @@ pub fn fold(c: char) -> char {
 
 /// Higher is better; `None` when `query` does not match. Every query word must match somewhere.
 pub fn score(query: &str, name: &str) -> Option<i32> {
+    rank(query, name, false)
+}
+
+/// When Start also answers questions, a few letters scattered through an app
+/// name should not prevent an answer. Keep word prefixes and app initials.
+pub fn launcher_score(query: &str, name: &str) -> Option<i32> {
+    rank(query, name, true)
+}
+
+fn rank(query: &str, name: &str, launcher: bool) -> Option<i32> {
     let name: Vec<char> = name.chars().collect();
     let low: Vec<char> = name.iter().map(|&c| fold(c)).collect();
     let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
@@ -30,12 +40,14 @@ pub fn score(query: &str, name: &str) -> Option<i32> {
     for word in query.split_whitespace() {
         any = true;
         let q: Vec<char> = word.chars().map(fold).collect();
-        total += word_score(&q, &low, &start)?;
+        // A word may have no visible boundary in a Chinese app name.
+        let fuzzy = !launcher || !word.is_ascii();
+        total += word_score(&q, &low, &start, fuzzy)?;
     }
     any.then_some(total - (low.len() as i32) / 4)
 }
 
-fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option<i32> {
+fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool, fuzzy: bool) -> Option<i32> {
     let n = q.len();
     if n > low.len() {
         return None;
@@ -49,6 +61,8 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
                 800
             } else if start(i) {
                 600
+            } else if !fuzzy {
+                continue;
             } else {
                 300 - i.min(40) as i32
             };
@@ -64,7 +78,7 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
         return Some(500 + n as i32 * 4);
     }
     // Letters in order, starting at a word, without big holes.
-    if n < 3 {
+    if !fuzzy || n < 3 {
         return None;
     }
     (0..low.len())

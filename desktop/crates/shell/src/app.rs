@@ -1742,6 +1742,9 @@ impl App {
             }
         }
         let fresh = self.panel() != Some(&what);
+        if fresh && self.panel() == Some(&What::Start) {
+            self.leave_start();
+        }
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.passing = None;
@@ -1790,8 +1793,7 @@ impl App {
             What::Start => {
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected) = (vec![], 0);
-                // The conversation is kept, but whoever opens Start mostly wants to start something.
-                (self.st.chat.open, self.st.chat.provisional) = (false, false);
+                self.st.chat.leave();
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
                 if self.st.cfg.search.recent {
@@ -1846,6 +1848,9 @@ impl App {
         self.close_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
+        if p.what == What::Start {
+            self.leave_start();
+        }
         if p.what == What::Switcher {
             self.clear_switch();
         }
@@ -2210,11 +2215,18 @@ impl App {
             crate::host::Kept { total: t.total, ends: crate::host::unix() + left, paused: t.paused.map(|_| left), focus: t.focus }
         }));
     }
+    pub fn leave_start(&mut self) {
+        self.cancel(Tick::Ask);
+        self.st.chat.leave();
+        self.st.drafts.insert(Field::Search, TextBox::default());
+        (self.st.results, self.st.selected) = (vec![], 0);
+    }
     pub fn ask(&mut self, q: &str, provisional: bool) {
         self.cancel(Tick::Ask);
         self.st.chat.stop();
         let (n, messages) = self.st.chat.ask(q, provisional);
-        crate::ask::start(&self.link, n, self.st.cfg.bar.ask_model.clone(), messages);
+        let job = self.st.chat.generation(self.st.cfg.bar.ask_model.clone(), messages);
+        crate::ask::start(&self.link, n, job);
         self.dirty |= topic::SEARCH | topic::VIEW;
     }
 

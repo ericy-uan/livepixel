@@ -166,18 +166,19 @@ impl App {
                 self.cancel(Tick::Second);
                 self.dirty |= topic::TIMER;
             }
-            Act::Chat(open) => {
-                self.st.chat.open = open;
-                self.st.chat.provisional = false;
-                self.st.drafts.insert(Field::Search, TextBox::default());
-                (self.st.results, self.st.selected) = (vec![], 0);
+            Act::AskStart => {
+                if (self.st.results.is_empty() || self.st.chat.open) && !self.st.chat.provisional && crate::views::start::can_ask(&self.st) {
+                    let q = self.st.draft(Field::Search).trim().to_string();
+                    self.ask(&q, false);
+                    self.st.drafts.insert(Field::Search, TextBox::default());
+                    self.set_field(Some(Field::Search));
+                    self.dirty |= topic::EDIT;
+                }
+            }
+            Act::SearchAgain | Act::ChatNew => {
+                self.leave_start();
                 self.set_field(Some(Field::Search));
                 self.dirty |= topic::SEARCH | topic::EDIT | topic::VIEW;
-            }
-            Act::ChatNew => {
-                self.st.chat.stop();
-                self.st.chat.exchanges.clear();
-                self.act(Act::Chat(false), at);
             }
             Act::ChatStop => {
                 self.st.chat.stop();

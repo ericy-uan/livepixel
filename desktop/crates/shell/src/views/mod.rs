@@ -146,8 +146,8 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
-        // Each question starts at the top of the list again.
-        What::Start if st.chat.open => ("startchat".into(), st.chat.exchanges.len().to_string()),
+        // The compositor grows the first answer into a thread on the first follow-up.
+        What::Start if st.chat.open => ((if st.chat.exchanges.len() > 1 { "thread" } else { "startchat" }).into(), st.chat.exchanges.len().to_string()),
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),

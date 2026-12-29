@@ -101,15 +101,16 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         return vec![];
     }
     let mut v = vec![];
+    let score = if st.cfg.bar.ask { search::launcher_score } else { search::score };
     if st.cfg.bar.search_first {
         for a in &st.apps {
-            if let Some(s)=search::score(q,&a.name) {
+            if let Some(s)=score(q,&a.name) {
                 let known=st.tasks.iter().any(|t|t.id==a.id) as i32*25;
                 v.push(app_hit(st,&a.id,s+known));
             }
         }
         for (name,url,glyph) in PAGES {
-            if let Some(s)=search::score(q,tr(name)).max(search::score(q,name)) {
+            if let Some(s)=score(q,tr(name)).max(score(q,name)) {
                 v.push(hit(tr(name),tr("Windows settings"),IconRef::Glyph(*glyph),tr("Settings"),Act::Url(url.to_string()),s-35));
             }
         }
@@ -118,7 +119,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             ("Windows Settings",Act::Url("ms-settings:".to_owned()))
         ]{
             if v.iter().any(|h|h.title.eq_ignore_ascii_case(name)){continue}
-            if let Some(s)=search::score(q,name){
+            if let Some(s)=score(q,name){
                 v.push(hit(name,"",IconRef::Glyph(g::SETTINGS),tr("Settings"),action,s+15));
             }
         }
@@ -137,7 +138,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     for a in &st.apps {
-        if let Some(s) = search::score(q, &a.name) {
+        if let Some(s) = score(q, &a.name) {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
             v.push(app_hit(st, &a.id, s + known));
@@ -162,17 +163,17 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         if name == "Weather" && st.weather.is_none() {
             continue;
         }
-        if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
+        if let Some(s) = score(q, tr(name)).max(score(q, name)) {
             v.push(hit(tr(name), livepixel_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
         }
     }
     for (name, url, glyph) in PAGES {
-        if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
+        if let Some(s) = score(q, tr(name)).max(score(q, name)) {
             v.push(hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
         }
     }
     for w in &st.wins {
-        if q.chars().count() >= 3 {
+        if q.chars().count() >= 3 && (!st.cfg.bar.ask || w.title.eq_ignore_ascii_case(q)) {
             if let Some(s) = search::score(q, &w.title).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
                 v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
@@ -181,6 +182,11 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     }
     if let Some(u) = search::as_url(q) {
         v.push(hit(q, tr("Open in the browser"), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(u), 940));
+    }
+    // A generic web search always matches. Leave unmatched text for the local
+    // model in both Start layouts. Explicit URLs and search shortcuts still work.
+    if st.cfg.bar.ask && v.is_empty() {
+        return v;
     }
     let e = st.cfg.search.engine;
     v.push(hit(q, &tr("Search with {}").replace("{}", e.name()), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(e.url(q)), 40));
@@ -223,6 +229,28 @@ mod tests {
         assert_eq!(first("shut"), "Shut down");
         assert_eq!(first("how tall is the eiffel tower"), "how tall is the eiffel tower");
         assert!(results(&st, "  ").is_empty());
+    }
+    #[test]
+    fn local_answers_yield_to_apps_and_settings_in_both_layouts() {
+        let mut st = state();
+        st.apps.push(livepixel_platform::apps::App { id: "vscode".into(), name: "Visual Studio Code".into(), ..Default::default() });
+        st.cfg.bar.ask = true;
+        for search_first in [true, false] {
+            st.cfg.bar.search_first = search_first;
+            for (q, name) in [(" NOTEPAD ", "Notepad"), ("notep", "Notepad"), ("vsc", "Visual Studio Code"), ("studio code", "Visual Studio Code"), ("windows update", "Windows Update")] {
+                assert_eq!(results(&st, q)[0].title, name);
+            }
+            for q in ["What is Notepad?", "为什么天空是蓝色的？", "How do I update Windows?", "photosynthesis", "team", "AI"] {
+                assert!(results(&st, q).is_empty(), "{q} should use local answers");
+            }
+        }
+        assert_eq!(results(&st, "timer 10")[0].title, "Timer 10m");
+        assert_eq!(results(&st, "2+2*3")[0].title, "8");
+        assert_eq!(results(&st, "yt lofi beats")[0].title, "YouTube: lofi beats");
+        assert_eq!(results(&st, "rust-lang.org")[0].title, "rust-lang.org");
+        st.cfg.bar.ask = false;
+        assert_eq!(results(&st, "team")[0].title, "Steam");
+        assert!(!results(&st, "photosynthesis").is_empty());
     }
     #[test]
     fn pinning_from_the_results_can_be_taken_back() {

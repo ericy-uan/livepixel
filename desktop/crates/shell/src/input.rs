@@ -801,7 +801,7 @@ impl App {
                 self.later(Tick::Files, 120);
                 self.cancel(Tick::Ask);
                 if self.st.results.is_empty() && crate::views::start::worth_asking(&self.st) {
-                    self.after(Tick::Ask, 1100);
+                    self.after(Tick::Ask, 800);
                 }
                 self.dirty |= topic::SEARCH;
             }
@@ -830,12 +830,12 @@ impl App {
         let searching = start && !chatting && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
-            VK_ESCAPE if chatting && self.st.draft(Field::Search).is_empty() => return self.act(Act::Chat(false), self.keyboard()),
+            VK_ESCAPE if chatting && self.st.draft(Field::Search).is_empty() => return self.act(Act::SearchAgain, self.keyboard()),
             VK_RETURN if self.focus.is_none() && !menu && start => {
                 let q = self.st.draft(Field::Search).trim().to_string();
-                if self.st.chat.provisional || chatting || self.st.results.is_empty() && crate::views::start::worth_asking(&self.st) {
+                if self.st.cfg.bar.ask && (chatting || self.st.results.is_empty() && crate::views::start::can_ask(&self.st)) {
                     // An early question that is already being answered only becomes a real one.
-                    if !std::mem::take(&mut self.st.chat.provisional) && !q.is_empty() {
+                    if !self.st.chat.accept() && !q.is_empty() {
                         self.ask(&q, false);
                     }
                     self.st.drafts.insert(Field::Search, TextBox::default());

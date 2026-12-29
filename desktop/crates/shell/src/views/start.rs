@@ -29,9 +29,13 @@ fn listed(st: &State) -> &[livepixel_platform::apps::App] {
         &[]
     }
 }
+pub fn can_ask(st: &State) -> bool {
+    st.cfg.bar.ask && !st.draft(Field::Search).trim().is_empty()
+}
 /// Long enough to mean something, and wanted.
 pub fn worth_asking(st: &State) -> bool {
-    st.cfg.bar.ask && st.draft(Field::Search).trim().chars().count() >= if st.draft(Field::Search).is_ascii() { 3 } else { 1 }
+    let q = st.draft(Field::Search).trim();
+    can_ask(st) && (!q.is_ascii() || q.len() >= 2)
 }
 fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
@@ -39,7 +43,8 @@ fn searching(st: &State) -> bool {
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if st.chat.open {
-        return (640.0, 520.0f32.min(ctx.h - 24.0));
+        let (width, height): (f32, f32) = if st.chat.exchanges.len() > 1 { (704.0, 570.0) } else { (640.0, 370.0) };
+        return (width.min(ctx.w - 24.0), height.min(ctx.h - 24.0));
     }
     if searching(st) {
         let list = (st.results.len().min(ROWS) as f32 * ROW).max(CARD + 3.0 * LINE);
@@ -58,12 +63,17 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
-    let top = a.cut_top(48.0);
-    let hint = if st.chat.open { "Ask a follow-up" } else if st.cfg.bar.ask { "Search apps and settings, or ask anything" } else { "Search apps and Windows settings" };
-    ui.field(top, Field::Search, hint, Some(if st.chat.open { g::EDIT } else { g::SEARCH }), 15.0);
-    a.cut_top(12.0);
+    let threaded = st.chat.open && st.chat.exchanges.len() > 1;
+    let mut field = if threaded { a.cut_bottom(48.0) } else { a.cut_top(48.0) };
+    let hint = if st.chat.open && !st.chat.provisional { "Ask a follow-up" } else if st.cfg.bar.ask { "Search apps and settings, or ask anything" } else { "Search apps and Windows settings" };
+    if st.chat.open && !st.chat.provisional {
+        ui.icon_button(field.cut_right(44.0).inset(0.0, 2.0), g::UP, "Send follow-up", Act::AskStart);
+        field.cut_right(6.0);
+    }
+    ui.field(field, Field::Search, hint, Some(if st.chat.open { g::EDIT } else { g::SEARCH }), 15.0);
+    if threaded { a.cut_bottom(12.0); } else { a.cut_top(12.0); }
     if st.chat.open {
-        return conversation(ui, a);
+        return conversation(ui, a, threaded);
     }
     if searching(st) {
         return results(ui, a);
@@ -84,10 +94,6 @@ pub fn draw(ui: &mut Ui) {
     ui.center(&initial, pic, 13.5, 600, c.on_accent);
     ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
     ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
-    if !st.chat.exchanges.is_empty() {
-        let r = foot.cut_right(172.0);
-        ui.button(r.center(164.0, 34.0), None, "Last conversation", Kind::Quiet, Act::Chat(true));
-    }
     for (gl, l, act) in [
         // Behind a menu, so that no single click turns the computer off.
         (g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))),
@@ -115,54 +121,84 @@ fn tile(ui: &mut Ui, r: Rect, id: &str) {
     ui.center(&name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), 12.0, 400, ui.c.text);
 }
 
-/// Questions and answers, the newest first, so that it is in sight without scrolling.
-fn conversation(ui: &mut Ui, mut a: Rect) {
+/// Keep a single reply compact. The first follow-up grows the same glass into a thread.
+fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
     let (st, c) = (ui.st, ui.c);
-    let mut foot = a.cut_bottom(36.0);
-    a.cut_bottom(10.0);
-    let height: f32 = st.chat.exchanges.iter().enumerate().map(|(i, _)| exchange(ui, i, a.w).2 + GAP).sum();
-    ui.out.body = Some((a, height.max(a.h)));
-    ui.button(foot.cut_left(84.0).inset(0.0, 1.0), None, "Search", Kind::Normal, Act::Chat(false));
-    foot.cut_left(8.0);
-    ui.button(foot.cut_left(150.0).inset(0.0, 1.0), None, "New conversation", Kind::Quiet, Act::ChatNew);
-    if st.chat.waiting.is_some() {
-        ui.button(foot.cut_right(70.0).inset(0.0, 1.0), None, "Stop", Kind::Normal, Act::ChatStop);
+    let mut controls = if threaded { a.cut_top(34.0) } else { a.cut_bottom(34.0) };
+    if threaded {
+        a.cut_top(12.0);
     } else {
-        ui.right("Runs on this PC. Answers can be wrong.", foot, 11.5, 400, c.faint);
+        a.cut_bottom(10.0);
     }
+    ui.button(controls.cut_left(98.0), Some(g::BACK), "Search", Kind::Normal, Act::SearchAgain);
+    controls.cut_left(10.0);
+    if st.chat.waiting.is_some() {
+        ui.button(controls.cut_right(72.0), None, "Stop", Kind::Normal, Act::ChatStop);
+    } else {
+        ui.button(controls.cut_right(108.0), Some(g::ADD), "New chat", Kind::Normal, Act::ChatNew);
+    }
+    let label = if st.cfg.bar.ask_model.is_empty() { "On this PC".to_owned() } else { format!("{}   ·   On this PC", st.cfg.bar.ask_model) };
+    ui.center(&label, controls.inset(6.0, 0.0), 12.0, 500, c.dim);
+    let height = (0..st.chat.exchanges.len()).map(|i| exchange(ui, i, a.w, threaded).height + GAP).sum::<f32>();
+    ui.out.body = Some((a, height.max(a.h)));
 }
 const GAP: f32 = 12.0;
-/// What an exchange says now, with the heights of the question and of all of it.
-fn exchange(ui: &Ui, i: usize, w: f32) -> (String, f32, f32) {
-    let st = ui.st;
-    let e = &st.chat.exchanges[i];
-    let waiting = st.chat.waiting.is_some() && i + 1 == st.chat.exchanges.len();
+const INSET: f32 = 15.0;
+struct ExchangeLayout {
+    said: String,
+    question: Rect,
+    reply: Rect,
+    height: f32,
+    waiting: bool,
+}
+fn exchange(ui: &Ui, i: usize, w: f32, threaded: bool) -> ExchangeLayout {
+    let chat = &ui.st.chat;
+    let e = &chat.exchanges[i];
+    let waiting = chat.waiting.is_some() && i + 1 == chat.exchanges.len();
     let mut said = crate::ask::shown(&e.answer);
     if let Some(why) = &e.failed {
         said = if said.is_empty() { why.clone() } else { format!("{said}\n\n{why}") };
     } else if said.is_empty() {
         said = if waiting { "Thinking…" } else { "Stopped." }.into();
     }
-    let q = ui.p.height(&e.question, 13.0, 600, w - 72.0).ceil();
-    let h = 14.0 + q + 7.0 + ui.p.height(&said, 14.0, 400, w - 32.0).ceil() + 15.0;
-    (said, q, h)
+    let limit = w - 4.0;
+    let qw = if threaded { (ui.p.measure(&e.question, 14.0, 400) + 2.0 * INSET + 2.0).max(46.0).min(w * 0.76) } else { limit };
+    let aw = if threaded { (ui.p.measure(&said, 14.0, 400) + 2.0 * INSET + 2.0).max(284.0).min(w * 0.84) } else { limit };
+    let qh = ui.p.height(&e.question, 14.0, 400, qw - 2.0 * INSET).ceil() + 22.0;
+    let ah = ui.p.height(&said, 14.0, 400, aw - 2.0 * INSET).ceil() + 49.0;
+    let question = rect(w - qw - 2.0, 2.0, qw, qh);
+    let reply = rect(2.0, qh + if threaded { 10.0 } else { -5.0 }, aw, ah);
+    ExchangeLayout { said, question, reply, height: reply.bottom() + 2.0, waiting }
+}
+fn bubble(ui: &Ui, r: Rect, mine: bool) {
+    let c = ui.c;
+    let body = if mine { c.track.mix(c.raised, 0.6) } else { c.card };
+    ui.p.fill_gradient(r, 18.0, &[(0.0, body.mix(c.rim, 0.12)), (0.62, body), (1.0, body.mix(c.rim, 0.04))], false);
+    ui.p.stroke(r, 18.0, 0.75, c.line.mix(c.rim, 0.35));
 }
 fn talk(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let area = ui.p.area();
     let mut y = area.y;
-    for i in (0..st.chat.exchanges.len()).rev() {
-        let (said, q, h) = exchange(ui, i, area.w);
-        let r = rect(area.x, y, area.w, h);
-        y += h + GAP;
-        ui.card(r);
-        let e = &st.chat.exchanges[i];
-        let style = livepixel_compose::TextStyle { size: 13.0, weight: 600, align: livepixel_compose::Align::Left, color: c.dim, wrap: true };
-        ui.p.text(&e.question, rect(r.x + 16.0, r.y + 14.0, r.w - 72.0, q + 1.0), style);
+    let threaded = st.chat.exchanges.len() > 1;
+    for (i, e) in st.chat.exchanges.iter().enumerate() {
+        let item = exchange(ui, i, area.w, threaded);
+        let q = item.question.offset(area.x, y);
+        let r = item.reply.offset(area.x, y);
+        y += item.height + GAP;
+        if threaded {
+            bubble(ui, q, true);
+            bubble(ui, r, false);
+        } else {
+            bubble(ui, rect(q.x, q.y, q.w, r.bottom() - q.y), false);
+        }
+        ui.para(&e.question, q.inset(INSET, 11.0), 14.0, if threaded { c.text } else { c.dim });
         let bad = e.failed.is_some() && e.answer.is_empty();
-        ui.para(&said, rect(r.x + 16.0, r.y + 14.0 + q + 7.0, r.w - 32.0, 4000.0), 14.0, if bad { c.warn } else { c.text });
+        ui.para(&item.said, r.inset(INSET, 11.0), 14.0, if bad { c.warn } else { c.text });
         if !crate::ask::shown(&e.answer).is_empty() {
-            ui.icon_button(rect(r.right() - 42.0, r.y + 8.0, 30.0, 30.0), g::COPY, "Copy answer", Act::Copy(crate::ask::shown(&e.answer)));
+            let line = rect(r.x + INSET, r.bottom() - 30.0, r.w - 61.0, 22.0);
+            ui.text(&e.timing.label(item.waiting), line, 11.5, 400, c.dim);
+            ui.icon_button(rect(r.right() - 38.0, r.bottom() - 34.0, 30.0, 30.0), g::COPY, "Copy answer", Act::Copy(crate::ask::shown(&e.answer)));
         }
     }
 }
@@ -209,6 +245,17 @@ pub fn body(ui: &mut Ui) {
 
 fn results(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
+    if st.results.is_empty() {
+        if can_ask(st) {
+            let mut prompt = a.center(a.w, 68.0);
+            ui.button(prompt.cut_top(36.0).center(176.0, 36.0), None, "Ask on this PC", Kind::Normal, Act::AskStart);
+            let hint = if worth_asking(st) { "Press Enter or pause for an answer" } else { "Press Enter for an answer" };
+            ui.center(hint, prompt, 12.0, 400, c.dim);
+        } else {
+            ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
+        }
+        return;
+    }
     let mut foot = a.cut_bottom(20.0);
     for (key, what) in [("Enter", tr("Open")), ("Ctrl + Enter", tr("As administrator")), ("↑ ↓", tr("Choose")), ("Esc", tr("Close"))] {
         let w = ui.p.measure(key, 11.0, 600) + 12.0;
@@ -222,14 +269,6 @@ fn results(ui: &mut Ui, mut a: Rect) {
     a.cut_bottom(12.0);
     let mut side = a.cut_right(a.w * 0.4);
     a.cut_right(14.0);
-    if st.results.is_empty() {
-        if worth_asking(st) {
-            ui.empty(a, g::SEARCH, "No matching app or setting", "Press Enter to ask the AI on this PC");
-        } else {
-            ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
-        }
-        return;
-    }
     for (i, h) in st.results.iter().take(ROWS).enumerate() {
         let r = a.cut_top(ROW);
         let q = r.inset(0.0, 1.5);
