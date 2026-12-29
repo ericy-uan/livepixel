@@ -1,10 +1,7 @@
 //! Shared on-disk model for the overlay and its separate Windows settings window.
 mod options;
 pub use options::{blocked, Prefs, BLOCKABLE, STATS};
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 pub mod actions;
 pub mod catalog;
 pub mod companion;
@@ -51,26 +48,8 @@ fn store_in(path: &std::path::Path, key: &str, value: serde_json::Value) -> bool
     all[key] = value;
     serde_json::to_vec_pretty(&all).is_ok_and(|b| replace(path, &b).is_ok())
 }
-// Replace in the same directory so a hot reload never observes a partial file.
-pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        path.extension().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let res = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    let result = res.and_then(|_| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
-}
+mod user_data;
+pub use user_data::replace;
 #[cfg(test)]
 mod tests {
     use super::*;

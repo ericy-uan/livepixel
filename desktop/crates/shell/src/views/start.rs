@@ -94,10 +94,6 @@ pub fn draw(ui: &mut Ui) {
     ui.center(&initial, pic, 13.5, 600, c.on_accent);
     ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
     ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
-    if st.cfg.bar.ask && !st.chat.exchanges.is_empty() {
-        let r = foot.cut_right(172.0);
-        ui.button(r.center(164.0, 34.0), None, "Last conversation", Kind::Quiet, Act::Chat(true));
-    }
     for (gl, l, act) in [
         // Behind a menu, so that no single click turns the computer off.
         (g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))),
@@ -134,7 +130,7 @@ fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
     } else {
         a.cut_bottom(10.0);
     }
-    ui.button(controls.cut_left(98.0), Some(g::BACK), "Search", Kind::Normal, Act::Chat(false));
+    ui.button(controls.cut_left(98.0), Some(g::BACK), "Search", Kind::Normal, Act::SearchAgain);
     controls.cut_left(10.0);
     if st.chat.waiting.is_some() {
         ui.button(controls.cut_right(72.0), None, "Stop", Kind::Normal, Act::ChatStop);

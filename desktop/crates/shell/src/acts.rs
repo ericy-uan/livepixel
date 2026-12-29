@@ -175,21 +175,10 @@ impl App {
                     self.dirty |= topic::EDIT;
                 }
             }
-            Act::Chat(open) => {
-                if open && !self.st.cfg.bar.ask {
-                    return;
-                }
-                self.st.chat.open = open;
-                self.st.chat.provisional = false;
-                self.st.drafts.insert(Field::Search, TextBox::default());
-                (self.st.results, self.st.selected) = (vec![], 0);
+            Act::SearchAgain | Act::ChatNew => {
+                self.leave_start();
                 self.set_field(Some(Field::Search));
                 self.dirty |= topic::SEARCH | topic::EDIT | topic::VIEW;
-            }
-            Act::ChatNew => {
-                self.st.chat.stop();
-                self.st.chat.exchanges.clear();
-                self.act(Act::Chat(false), at);
             }
             Act::ChatStop => {
                 self.st.chat.stop();
