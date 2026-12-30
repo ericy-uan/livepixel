@@ -49,6 +49,18 @@ impl Timing {
             }
         }
     }
+    /// A task asks the model several times. Its first word is that of the first reply, the tokens add up.
+    #[allow(dead_code)] // For work on the computer, which only Start does.
+    pub fn after(self, earlier: Self) -> Self {
+        let all = [earlier, self];
+        let seconds: f64 = all.iter().filter_map(|t| Some(t.tokens? as f64 / t.tokens_per_second.filter(|r| *r > 0.0)?)).sum();
+        let counted: u64 = all.iter().filter(|t| t.tokens_per_second.is_some_and(|r| r > 0.0)).filter_map(|t| t.tokens).sum();
+        Self {
+            first_ms: earlier.first_ms.or(self.first_ms),
+            tokens: all.iter().filter_map(|t| t.tokens).reduce(|a, b| a + b),
+            tokens_per_second: if seconds > 0.0 { Some(counted as f64 / seconds) } else { self.tokens_per_second.or(earlier.tokens_per_second) },
+        }
+    }
     pub fn label(self, waiting: bool) -> String {
         let mut fields = Vec::new();
         let loading = waiting && self.first_ms.is_none();
@@ -396,7 +408,7 @@ impl Generation {
             return Ok(None);
         }
         let (mut text, mut timing) = (String::new(), Timing::default());
-        converse(&self.cancel, ready.runner().as_deref(), task_request(&model, messages, form), Instant::now(), |part| match part {
+        converse(&self.cancel, ready.runner().as_deref(), task_request(&model, messages, form), self.since, |part| match part {
             Part::Text(t) => text.push_str(&t),
             Part::Measured(m) => {
                 timing = m;
@@ -961,6 +973,17 @@ mod tests {
         assert_eq!(timing.label(false), "51 tokens   ·   25.5 tokens/s   ·   First token 82 ms");
         timing.first_ms = Some(2012);
         assert!(timing.label(false).ends_with("2.01 s"));
+    }
+    #[test]
+    fn the_replies_of_one_task_are_counted_together() {
+        let t = |first, tokens, rate| Timing { first_ms: Some(first), tokens: Some(tokens), tokens_per_second: Some(rate) };
+        let all = t(9000, 100, 100.0).after(t(4000, 100, 50.0).after(Timing::default()));
+        assert_eq!((all.first_ms, all.tokens), (Some(4000), Some(200)));
+        assert!((all.tokens_per_second.unwrap() - 200.0 / 3.0).abs() < 1e-6, "{all:?}");
+        // The second reply has only begun.
+        let begun = Timing::default().after(t(4000, 100, 50.0));
+        assert_eq!((begun.first_ms, begun.tokens, begun.tokens_per_second), (Some(4000), Some(100), Some(50.0)));
+        assert_eq!(Timing::default().after(Timing::default()), Timing::default());
     }
     #[test]
     fn plain_text() {

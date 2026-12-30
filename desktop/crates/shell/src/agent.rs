@@ -462,8 +462,10 @@ pub fn run(job: Job, gen: Generation, mut emit: impl FnMut(Part)) {
             talk,
             &mut hands,
             |talk| {
-                Ok(gen.form(&mut lease, talk, &form, |p| {
-                    if let Part::Measured(m) = &p {
+                let earlier = turn.borrow().timing;
+                Ok(gen.form(&mut lease, talk, &form, |mut p| {
+                    if let Part::Measured(m) = &mut p {
+                        *m = m.after(earlier);
                         turn.borrow_mut().timing = *m;
                     }
                     (emit.borrow_mut())(p)
