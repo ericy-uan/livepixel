@@ -48,25 +48,15 @@ use windows::{
 };
 
 fn slide(v: &View, m: &mut Model, k: Hit, p: POINT) {
-    let x = v.local(p).0 - 48.;
-    let value = |a: f32, len: f32| ((x - a) / len).clamp(0., 1.);
+    let part = along(k, v.page, v.local(p).0);
     match k {
-        Hit::Volume => {
-            let f = if v.page == MIXER {
-                value(MIX_X, MIX_W)
-            } else {
-                value(207., 123.)
-            };
-            m.sys.send(Command::Volume((100. * f).round() as u8))
-        }
+        Hit::Volume => m.sys.send(Command::Volume((100. * part).round() as u8)),
         Hit::Row(i) => {
             if let Some(row) = m.rows.get_mut(i) {
-                row.set(Some((100. * value(MIX_X, MIX_W)).round() as u8))
+                row.set(Some((100. * part).round() as u8))
             }
         }
-        Hit::Seek => m.sys.send(Command::Seek(
-            m.track.start + (m.track.duration * 1e7 * value(61., 238.) as f64) as i64,
-        )),
+        Hit::Seek => m.sys.send(Command::Seek(m.track.start + (m.track.duration * 1e7 * part as f64) as i64)),
         _ => {}
     }
     m.revision += 1
@@ -127,8 +117,8 @@ fn act(v: &mut View, m: &mut Model, k: Hit) {
         Hit::Set(n) => m.timer.preset(n),
         Hit::More => m.wind(1, now),
         Hit::Less => m.wind(-1, now),
-        Hit::Up => v.offset = v.offset.saturating_sub(3),
-        Hit::Down => v.offset += 3,
+        Hit::Up => v.offset = v.offset.saturating_sub(COLUMNS),
+        Hit::Down => v.offset += COLUMNS,
         Hit::File(i) => {
             if let Some(file) = m.files.get(i) {
                 shell::open(file)
@@ -393,12 +383,12 @@ unsafe fn run() -> Result<()> {
                         );
                         continue;
                     }
-                    if v.opened && v.page == MIXER && m.rows.len() > 3 && !matches!(hit, Hit::Volume | Hit::Mute) {
+                    if v.opened && v.page == MIXER && m.rows.len() > SHOWN && !matches!(hit, Hit::Volume | Hit::Mute) {
                         // The list is longer than the page.
                         v.offset = if delta > 0 {
-                            v.offset.saturating_sub(1)
+                            v.offset.saturating_sub(COLUMNS)
                         } else {
-                            (v.offset + 1).min(m.rows.len() - 3)
+                            (v.offset + COLUMNS).min(last(m.rows.len()))
                         };
                         m.revision += 1;
                         continue;
@@ -426,7 +416,7 @@ unsafe fn run() -> Result<()> {
                     Hit::File(i) => {
                         if i < m.files.len() {
                             m.files.remove(i);
-                            v.offset = v.offset.min(m.files.len().saturating_sub(1));
+                            v.offset = v.offset.min(last(m.files.len()));
                             m.revision += 1
                         }
                     }

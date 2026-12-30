@@ -60,51 +60,104 @@ fn han(text: &[u16]) -> bool {
 /// A soft glow around everything in a picture: dark behind light ink, light behind dark ink.
 fn glow((w, h, px): &mut (u32, u32, Vec<u8>), beds: &[([f32; 4], f32)], reach: f32, strength: f32, light: bool) {
     let (w, h) = (*w as usize, *h as usize);
-    let r = (reach.round() as usize).max(1);
     if strength <= 0.01 || w == 0 || h == 0 {
         return;
     }
-    // Only ink glows, not the thin glass that lies under it.
-    let mut a: Vec<f32> = px.chunks_exact(4).map(|p| ((p[3] as f32 / 255. - 0.5) * 2.).max(0.)).collect();
-    for ([x, y, bw, bh], v) in beds {
-        for row in y.max(0.) as usize..((y + bh).ceil().max(0.) as usize).min(h) {
-            for col in x.max(0.) as usize..((x + bw).ceil().max(0.) as usize).min(w) {
-                a[row * w + col] = *v
+    // It is soft, so half the size will do for the blur: a quarter of the work.
+    let r = ((reach / 2.).round() as usize).max(1);
+    let (sw, sh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut a = vec![0f32; sw * sh];
+    for (y, row) in px.chunks_exact(w * 4).enumerate() {
+        let to = &mut a[y / 2 * sw..][..sw];
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            // Only ink glows, not the thin glass that lies under it.
+            if p[3] > 127 {
+                to[x / 2] += (p[3] as f32 / 255. - 0.5) * 0.5
             }
         }
     }
-    let mut b = vec![0f32; a.len()];
+    for ([x, y, bw, bh], v) in beds {
+        let near = |v: f32, most: usize| ((v / 2.).round().max(0.) as usize).min(most);
+        let (left, right) = (near(*x, sw), near(x + bw, sw));
+        for row in near(*y, sh)..near(y + bh, sh) {
+            a[row * sw + left..row * sw + right.max(left)].fill(*v)
+        }
+    }
     // Three runs of a box each way come close enough to a round blur.
-    let run = |from: &[f32], to: &mut [f32], lines: usize, len: usize, step: usize, next: usize| {
-        for line in 0..lines {
-            let at = |i: usize| line * next + i * step;
-            let mut sum: f32 = (0..r.min(len)).map(|i| from[at(i)]).sum();
-            for i in 0..len {
-                if i + r < len {
-                    sum += from[at(i + r)]
+    let mut b = vec![0f32; a.len()];
+    let mut sums = vec![0f32; sw];
+    let share = 1. / (2 * r + 1) as f32;
+    for _ in 0..3 {
+        for (from, to) in a.chunks_exact(sw).zip(b.chunks_exact_mut(sw)) {
+            let mut sum: f32 = from[..r.min(sw)].iter().sum();
+            for i in 0..sw {
+                if i + r < sw {
+                    sum += from[i + r]
                 }
                 if i > r {
-                    sum -= from[at(i - r - 1)]
+                    sum -= from[i - r - 1]
                 }
-                to[at(i)] = sum.max(0.) / (2 * r + 1) as f32
+                to[i] = sum.max(0.) * share
             }
         }
-    };
-    for _ in 0..3 {
-        run(&a, &mut b, h, w, 1, w);
-        run(&b, &mut a, w, h, w, 1);
+        // All columns at once, row by row, as they lie in memory.
+        sums.fill(0.);
+        for row in b.chunks_exact(sw).take(r) {
+            sums.iter_mut().zip(row).for_each(|(s, v)| *s += v)
+        }
+        for i in 0..sh {
+            if i + r < sh {
+                sums.iter_mut().zip(&b[(i + r) * sw..]).for_each(|(s, v)| *s += v)
+            }
+            if i > r {
+                sums.iter_mut().zip(&b[(i - r - 1) * sw..]).for_each(|(s, v)| *s -= v)
+            }
+            a[i * sw..][..sw].iter_mut().zip(&sums).for_each(|(to, s)| *to = s.max(0.) * share)
+        }
     }
-    for (p, spread) in px.chunks_exact_mut(4).zip(a) {
-        let own = p[3] as f32 / 255.;
-        let add = (1. - (-spread * 4.2).exp()) * strength * (1. - own);
-        let add = (add * 255. + 0.5) as u8;
-        p[3] = p[3].saturating_add(add);
-        if light {
-            for c in &mut p[..3] {
-                *c = c.saturating_add(add)
+    for v in &mut a {
+        *v = if *v < 1e-4 { 0. } else { (1. - (-*v * 4.2).exp()) * strength }
+    }
+    // Back to full size: three quarters of the nearest one, a quarter of the next.
+    let next = |i: usize, most: usize| if i % 2 == 0 { (i / 2).saturating_sub(1) } else { (i / 2 + 1).min(most - 1) };
+    for (y, row) in px.chunks_exact_mut(w * 4).enumerate() {
+        let (one, other) = (&a[y / 2 * sw..][..sw], &a[next(y, sh) * sw..][..sw]);
+        sums.iter_mut().zip(one.iter().zip(other)).for_each(|(s, (p, q))| *s = p * 0.75 + q * 0.25);
+        for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            let spread = sums[x / 2] * 0.75 + sums[next(x, sw)] * 0.25;
+            if spread < 0.002 || p[3] == 255 {
+                continue;
+            }
+            let add = (spread * (255 - p[3]) as f32 + 0.5) as u8;
+            p[3] = p[3].saturating_add(add);
+            if light {
+                for c in &mut p[..3] {
+                    *c = c.saturating_add(add)
+                }
             }
         }
     }
+}
+#[test]
+fn the_glow_is_round_and_leaves_ink_alone() {
+    let (w, h) = (81usize, 61usize);
+    let mut p = (w as u32, h as u32, vec![0u8; w * h * 4]);
+    for y in 28..32 {
+        for x in 38..42 {
+            p.2[(y * w + x) * 4 + 3] = 255
+        }
+    }
+    let ink = p.clone();
+    glow(&mut p, &[], 6., 0., true);
+    assert!(p == ink);
+    glow(&mut p, &[], 6., 0.78, true);
+    let at = |x: usize, y: usize| p.2[(y * w + x) * 4 + 3];
+    assert_eq!((at(39, 29), p.2[(29 * w + 39) * 4]), (255, 0));
+    assert!(at(36, 29) > 30 && at(36, 29) > at(32, 29) && at(32, 29) > 0);
+    for d in 1..12 {
+        assert!(at(38 - d, 29).abs_diff(at(41 + d, 29)) <= 1 && at(39, 28 - d).abs_diff(at(39, 31 + d)) <= 1);
+    }
+    assert_eq!((at(2, 29), at(78, 29), at(39, 2)), (0, 0, 0));
 }
 pub struct Cover {
     image: *mut GpImage,
@@ -869,7 +922,7 @@ impl Canvas<'_> {
             let outline = |grow: f32| {
                 let mut p = null_mut();
                 GdipCreatePath(FillModeWinding, &mut p);
-                let (l, r, b, d) = (48. - grow, 408. + grow, 180. + grow, 48. + 2. * grow);
+                let (l, r, b, d) = (48. - grow, crate::ui::WIDTH - 48. + grow, 180. + grow, 48. + 2. * grow);
                 GdipAddPathLine(p, l, 1.2, l, b - d / 2.);
                 GdipAddPathArc(p, l, b - d, d, d, 180., -90.);
                 GdipAddPathArc(p, r - d, b - d, d, d, 90., -90.);

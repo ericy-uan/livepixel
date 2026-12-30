@@ -32,7 +32,7 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 
 ## Getting around
 
-- Hover over a pill to expand that screen. It starts closing 200 ms after the pointer leaves. At 100% scale the compact music pill measures 300 × 36. The single-row display of time, date, CPU and RAM uses 452 × 36. Codex and Claude add 152 pixels each while they work, a timer 140. The expanded 360 × 180 panel and its action band occupy 456 × 228.
+- Hover over a pill to expand that screen. It starts closing 200 ms after the pointer leaves. At 100% scale the compact music pill measures 300 × 36. The single-row display of time, date, CPU and RAM uses 452 × 36. Codex and Claude add 152 pixels each while they work, a timer 140. The expanded 1044 × 180 panel and its action band occupy 1140 × 228.
 - Middle-click the dynamic island to pin it open, and again to release it.
 - Scroll over it for master volume. On the timer page, scrolling changes the timer by one minute. Right-click it or use the tray icon for settings and **Quit LivePixel**. Hiding the dynamic island leaves global shortcuts and the radial menu enabled.
 - Hold **Mouse Forward (XButton2)** and aim. Release to fire the highlighted action. Release in the centre, press Escape or right-click beside the wheel to cancel. While LivePixel runs, this replaces the normal Forward action. Outside the ring, the nearest direction remains selected. Aim at the displayed wheel when near a screen edge.
@@ -42,7 +42,7 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 ## Panel tabs from left to right
 
 1. **Music** prioritises playing Spotify, then other playing Windows sessions, then paused sessions. Hover for transport controls. Click or drag the progress bar to seek where the player allows it. Animated bars move with the sound, in the two main colours of the album cover. When there is no media session, the compact view shows local time, CPU and RAM.
-2. **Mixer** controls master volume and every app with sound on any active output. Spotify stays on top, followed by the apps that are playing. Scroll through longer lists. Click speaker icons to mute. The cog opens Windows output settings. Sessions of one executable share a slider.
+2. **Mixer** controls master volume and every app with sound on any active output. Spotify stays on top, followed by the apps that are playing. Nine fit at once. Scroll through longer lists. Click speaker icons to mute. The cog opens Windows output settings. Sessions of one executable share a slider.
 3. **File shelf** accepts files dropped from Explorer. Click to open, drag out to copy or right-click to remove a reference. Exit clears the shelf. No originals are deleted. Moving or removing a source breaks its reference.
 4. **Timer** has 5, 15 and 25 minute presets. Use + and −, or scroll, for one-minute steps, also while it runs. A timer started on the taskbar appears here and the other way round.
 5. **System** shows CPU and GPU with their temperatures, RAM, VRAM, storage left and network speed in Kb/s or Mb/s. Choose what is on it in the settings. RAM defaults to total physical memory in use across the machine, including Windows and system processes. GB follows the Windows binary convention. Use **Show RAM as percentage** in the tray to toggle units. The app saves changes in LivePixel.ram.txt beside the EXE. Power, battery, built-in brightness, mute and volume changes briefly replace the compact view when supported.

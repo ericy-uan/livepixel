@@ -19,8 +19,11 @@ use std::{
 };
 use windows::Win32::Foundation::{HWND, POINT};
 
-pub const WIDTH: f32 = 456.;
+/// The open island. The band of actions around the page is 48 wide.
+pub const WIDTH: f32 = 1140.;
 pub const HEIGHT: f32 = 228.;
+/// The page.
+const INNER: f32 = WIDTH - 96.;
 
 /// Pages, in the order of the tabs.
 pub const MUSIC: usize = 0;
@@ -43,7 +46,7 @@ const TABS: [(&str, &str); 7] = [
 /// Stands in for the mark of Codex.
 const OPENAI: &str = "\u{e99a}";
 /// From one tab to the next.
-const TAB: f32 = 34.;
+const TAB: f32 = 112.;
 /// What one AI at work takes in the compact view.
 const WORK: f32 = 152.;
 /// And a timer.
@@ -54,13 +57,24 @@ const IDLE: f32 = 452.;
 /// Where the bars of the music are in it.
 const FEW: f32 = 272.;
 /// The middle of the open island, where the pages change: left, top, right, bottom.
-const MIDDLE: [f32; 4] = [48., 42., 408., 182.];
-/// Where every slider of the mixer starts.
-pub const MIX_X: f32 = 52.;
+const MIDDLE: [f32; 4] = [48., 42., WIDTH - 48., 182.];
+/// Where every slider of the mixer starts in its column.
+const MIX_X: f32 = 52.;
 /// How long they are.
-pub const MIX_W: f32 = 248.;
-/// Apps shown at once, below the master. The shelf shows as many files.
-pub const MIX_ROWS: usize = 3;
+const MIX_W: f32 = 248.;
+/// Apps below the master, and files, stand side by side.
+pub const COLUMNS: usize = 3;
+const COLUMN: f32 = 326.;
+const MIX_ROWS: usize = 3;
+/// As many at once.
+pub const SHOWN: usize = COLUMNS * MIX_ROWS;
+/// Start and length of the sliders on the music page.
+const SEEK: [f32; 2] = [208., 758.];
+const LOUD: [f32; 2] = [800., 166.];
+/// Left edge of the bars of the music, from one to the next, and how wide one is.
+const WAVE: [f32; 3] = [862., 13., 7.];
+/// The buttons of the timer: the first one, from one to the next, their width.
+const CHOICE: [f32; 3] = [372., 98., 90.];
 /// Top of the master's row.
 const MIX_TOP: f32 = 44.;
 /// From one row to the next.
@@ -473,9 +487,8 @@ struct Stat {
 /// Columns and rows of the system tab.
 fn grid(n: usize) -> (usize, usize) {
     let cols = match n {
-        1 => 1,
-        2..=6 => 2,
-        _ => 3,
+        4 => 2,
+        _ => n.min(3),
     };
     (cols, n.div_ceil(cols))
 }
@@ -639,7 +652,7 @@ impl View {
         )
     }
     pub fn expanded(&self) -> bool {
-        self.w > 445. && self.h > 218.
+        self.w > WIDTH - 11. && self.h > HEIGHT - 10.
     }
     pub fn hit(&self, p: POINT, m: &Model) -> Hit {
         let (x, y) = self.local(p);
@@ -673,10 +686,10 @@ impl View {
             self.opened = false
         }
         if self.page == MIXER {
-            self.offset = self.offset.min(m.rows.len().saturating_sub(MIX_ROWS))
+            self.offset = self.offset.min(last(m.rows.len()))
         }
         if self.page == SHELF {
-            self.offset = self.offset.min(m.files.len().saturating_sub(1))
+            self.offset = self.offset.min(last(m.files.len()))
         }
         let silent = m.track.title.is_empty();
         let stats = if self.opened {
@@ -835,7 +848,7 @@ impl View {
             // The bars move on a layer of their own, so what they need is laid down here.
             if m.prefs.bars && !m.track.title.is_empty() {
                 if self.opened && self.page == MUSIC {
-                    c.bed(330., 63., 61., 30., 0.22)
+                    c.bed(48. + WAVE[0], 61., 13. * WAVE[1], 30., 0.22)
                 } else if !self.opened && m.event.is_none() {
                     c.bed(FEW, 11., 20., 14., 0.22)
                 }
@@ -894,7 +907,7 @@ impl View {
             let music = m.prefs.bars && !m.track.title.is_empty();
             let bars = |x: f32, middle: f32, tall: f32, step: f32, wide: f32, n, calm| Bars { x: x * scale, middle: middle * scale, tall: tall * scale, step: step * scale, wide: wide * scale, n, tones: m.tones(calm) };
             let want = match (self.opened, self.page, music) {
-                (true, MUSIC, true) => Some(bars(330., 78., 50., 4.7, 2.8, 13, INK)),
+                (true, MUSIC, true) => Some(bars(48. + WAVE[0], 76., 54., WAVE[1], WAVE[2], 13, INK)),
                 (false, _, true) if m.event.is_none() => Some(bars(FEW, 18., 21., 4., 2.5, 5, ACCENT)),
                 _ => None,
             };
@@ -975,37 +988,22 @@ impl View {
             }
         }
         c.shift(48., 0.);
-        for (i, (icon, _)) in TABS.iter().enumerate() {
-            let x = 26. + TAB * i as f32;
+        for (i, (icon, name)) in TABS.iter().enumerate() {
+            let x = 9. + TAB * i as f32;
             if self.page == i || self.hover == Hit::Tab(i) {
-                c.lens(x - 17., 7., 34., 30., 13.);
+                c.lens(x, 7., TAB - 6., 30., 13.);
             }
-            mark(c, i, icon, x, 22., 16., if self.page == i { ACCENT } else { INK });
+            let color = if self.page == i { ACCENT } else { INK };
+            mark(c, i, icon, x + 19., 22., 16., color);
+            c.text(name, x + 31., 22., TAB - 38., 12.5, BOLD, color, false);
         }
-        let label;
-        let title: &str = match self.hover {
-            Hit::Tab(i) => TABS[i].1,
-            Hit::Slot(i) => {
-                label = m.ring.info(i).0;
-                &label
-            }
-            Hit::Output => "Output settings",
-            _ => TABS[self.page].1,
+        // What the pointer is on, where the picture alone may not say it.
+        let title = match self.hover {
+            Hit::Slot(i) => m.ring.info(i).0.to_string(),
+            Hit::Output => "Output settings".into(),
+            _ => return,
         };
-        c.text(
-            title,
-            249.,
-            22.,
-            98.,
-            12.,
-            BOLD,
-            if matches!(self.hover, Hit::Slot(_)) {
-                ACCENT
-            } else {
-                DIM
-            },
-            true,
-        );
+        c.right(&title, INNER - 12., 22., INNER - 30. - TAB * TABS.len() as f32, 13., BOLD, ACCENT);
     }
     /// The page itself.
     fn middle(&self, c: &Canvas, m: &Model, now: Instant) {
@@ -1035,7 +1033,7 @@ impl View {
     /// Everything Codex or Claude does, in one view.
     fn agent(&self, c: &Canvas, f: &Feed) {
         if f.tasks.is_empty() && f.month.tokens == 0 {
-            c.text(&format!("No {} activity", TABS[self.page].1), 10., 106., 340., 15., BOLD, DIM, true);
+            c.text(&format!("No {} activity", TABS[self.page].1), 10., 110., INNER - 20., 15., BOLD, DIM, true);
             return;
         }
         let running = match f.running() {
@@ -1043,24 +1041,29 @@ impl View {
             1 => "1 task running".into(),
             n => format!("{n} tasks running"),
         };
-        for (x, name, value) in [(15., "Tokens today", count(f.today.tokens)), (133., "API cost today", f.today.money())] {
-            c.text(name, x, 54., 112., 11., REG, DIM, false);
-            c.text(&value, x, 74., 116., 21., BOLD, INK, false);
+        for (x, name, value) in [(16., "Tokens today", count(f.today.tokens)), (176., "API cost today", f.today.money())] {
+            c.text(name, x, 60., 150., 12., REG, DIM, false);
+            // Large letters keep more room at their left.
+            c.text(&value, x - 2.5, 85., 156., 26., BOLD, INK, false);
         }
-        c.right(&running, 345., 54., 100., 11., BOLD, if f.running() > 0 { MINT } else { DIM });
-        c.text(&format!("Last 30 days  ·  {} tokens  ·  {}", count(f.month.tokens), f.month.money()), 15., 97., 330., 11., REG, DIM, false);
+        c.text(&running, 344., 60., 160., 12., BOLD, if f.running() > 0 { MINT } else { DIM }, false);
+        for (x, name, value) in [(16., "Tokens, last 30 days", count(f.month.tokens)), (176., "API cost, last 30 days", f.month.money())] {
+            c.text(name, x, 128., 156., 12., REG, DIM, false);
+            c.text(&value, x - 1., 150., 156., 17., BOLD, INK, false);
+        }
+        c.line(516., 54., 516., 168., FAINT, 1.);
         for (i, l) in f.limits.iter().enumerate() {
-            let y = 120. + 30. * i as f32;
+            let y = 72. + 56. * i as f32;
             let Some(l) = l else {
-                c.text(if i == 0 { "5 h limit not known" } else { "Week limit not known" }, 15., y, 330., 11.5, REG, DIM, false);
+                c.text(if i == 0 { "5 h limit not known" } else { "Week limit not known" }, 544., y, 480., 13., REG, DIM, false);
                 continue;
             };
             let left = l.left();
             let color = if left.is_some_and(|v| v <= 15.) { signal(100., 1., 2., INK) } else { INK };
-            c.text(&l.name(), 15., y, 44., 11.5, BOLD, INK, false);
-            c.text(&l.share(), 59., y, 110., 11.5, BOLD, color, false);
-            c.right(&l.reset_time(), 345., y, 170., 11.5, REG, DIM);
-            c.bar(17., y + 13., 327., left.unwrap_or(0.) as f32 / 100., if color == INK { ACCENT } else { color }, false);
+            c.text(&l.name(), 544., y, 60., 14., BOLD, INK, false);
+            c.text(&l.share(), 604., y, 160., 14., BOLD, color, false);
+            c.right(&l.reset_time(), INNER - 16., y, 240., 13., REG, DIM);
+            c.bar(546., y + 18., INNER - 564., left.unwrap_or(0.) as f32 / 100., if color == INK { ACCENT } else { color }, false);
         }
     }
     fn music(&self, c: &Canvas, m: &Model, now: Instant) {
@@ -1070,99 +1073,46 @@ impl View {
             self.stats(c, m);
             return;
         }
-        c.art(&m.cover, 17., 49., 59.);
+        c.art(&m.cover, 16., 51., 118.);
         let phase = now.duration_since(m.track_time).as_secs_f32();
-        c.marquee(
-            &t.title,
-            84.,
-            78.,
-            if m.prefs.bars { 189. } else { 253. },
-            phase,
-            16.,
-        );
+        let wide = if m.prefs.bars { WAVE[0] - 170. } else { INNER - 170. };
+        c.marquee(&t.title, 154., if t.artist.is_empty() { 76. } else { 66. }, wide, phase, 19.);
+        c.text(&t.artist, 154., 90., wide, 13.5, REG, DIM, false);
         for i in 0..if m.prefs.bars && !crate::glass::live() { 13 } else { 0 } {
             let p = i as f32;
-            let height = 3. + 47. * m.levels[i];
-            c.rect_raw(282. + p * 4.7, 78. - height / 2., 2.8, height, 1.4, blend(m.tones(INK), p / 12.));
+            let height = 3. + 51. * m.levels[i];
+            c.rect_raw(WAVE[0] + p * WAVE[1], 76. - height / 2., WAVE[2], height, WAVE[2] / 2., blend(m.tones(INK), p / 12.));
         }
-        c.bar(
-            61.,
-            122.,
-            238.,
-            if t.duration > 0. {
-                (t.position / t.duration) as f32
-            } else {
-                0.
-            },
-            ACCENT,
-            t.seek && self.hover == Hit::Seek,
-        );
-        c.text(
-            &format_time(t.position as u64),
-            8.,
-            122.,
-            51.,
-            11.,
-            REG,
-            DIM,
-            true,
-        );
-        c.text(
-            &format_time(t.duration as u64),
-            301.,
-            122.,
-            51.,
-            11.,
-            REG,
-            DIM,
-            true,
-        );
-        self.button(c, Hit::Back, 34., 151., PREV, false);
-        self.button(
-            c,
-            Hit::Toggle,
-            81.,
-            151.,
-            if t.playing { PAUSE } else { PLAY },
-            true,
-        );
-        self.button(c, Hit::Forward, 128., 151., NEXT, false);
-        self.button(
-            c,
-            Hit::Mute,
-            182.,
-            151.,
-            if a.muted { MUTE } else { SOUND },
-            false,
-        );
-        c.bar(
-            207.,
-            151.,
-            123.,
-            if a.muted { 0. } else { a.volume as f32 / 100. },
-            INK,
-            true,
-        );
+        let done = if t.duration > 0. { (t.position / t.duration) as f32 } else { 0. };
+        c.bar(SEEK[0], 119., SEEK[1], done, ACCENT, t.seek && self.hover == Hit::Seek);
+        for (x, v) in [(148., t.position), (972., t.duration)] {
+            c.text(&format_time(v as u64), x, 119., 54., 12., REG, DIM, true);
+        }
+        self.button(c, Hit::Back, 538., 152., PREV, false);
+        self.button(c, Hit::Toggle, 587., 152., if t.playing { PAUSE } else { PLAY }, true);
+        self.button(c, Hit::Forward, 636., 152., NEXT, false);
+        self.button(c, Hit::Mute, 774., 152., if a.muted { MUTE } else { SOUND }, false);
+        let level = if a.muted { 0. } else { a.volume as f32 / 100. };
+        c.bar(LOUD[0], 152., LOUD[1], level, INK, true);
+        let value = if a.muted { "Muted".into() } else { format!("{}%", a.volume) };
+        c.text(&value, 974., 152., 50., 12., REG, DIM, true);
     }
     fn stats(&self, c: &Canvas, m: &Model) {
         let list = &m.prefs.stats;
         if list.is_empty() {
-            c.text("Choose what to show in Settings", 10., 107., 340., 13., REG, DIM, true);
+            c.text("Choose what to show in Settings", 10., 110., INNER - 20., 13., REG, DIM, true);
             return;
         }
         let (cols, rows) = grid(list.len());
-        let wide = (328. - 22. * (cols - 1) as f32) / cols as f32;
-        let step = 43f32.min(134. / rows as f32);
+        let wide = (INNER - 36. - 40. * (cols - 1) as f32) / cols as f32;
+        let step = 58f32.min(134. / rows as f32);
         let top = 110. - step * rows as f32 / 2.;
         for (i, key) in list.iter().enumerate() {
-            let x = 16. + (wide + 22.) * (i % cols) as f32;
+            let x = 18. + (wide + 40.) * (i % cols) as f32;
             let y = top + step * (i / cols) as f32;
             let s = m.stat(key);
             c.icon(s.icon, x + 7., y + 11., 14., DIM);
-            // Three columns leave no room for a name; the picture says it.
-            if cols < 3 {
-                c.text(s.name, x + 17., y + 11., wide * 0.55, 12., BOLD, DIM, false);
-            }
+            c.text(s.name, x + 18., y + 11., wide * 0.5, 13., BOLD, DIM, false);
             match &s.second {
                 Some(second) => {
                     for (v, y, down) in [(&s.value, y + 11., true), (second, y + 27., false)] {
@@ -1170,11 +1120,10 @@ impl View {
                         c.right(v, x + wide, y, 70., 12., BOLD, INK)
                     }
                 }
-                None => c.right(if cols == 3 { s.value.trim_end_matches(" left") } else { &s.value }, x + wide, y + 11., wide * 0.75, 12.5, BOLD, s.color),
+                None => c.right(&s.value, x + wide, y + 11., wide * 0.5, 13.5, BOLD, s.color),
             }
             if let Some(t) = s.heat {
-                let words = if cols == 3 { format!("{t:.0}°") } else { format!("{t:.0} °C") };
-                c.right(&words, x + wide - 42., y + 11., 44., 12., BOLD, signal(t, 60., 80., DIM));
+                c.right(&format!("{t:.0} °C"), x + wide - 50., y + 11., 60., 13., BOLD, signal(t, 60., 80., DIM));
             }
             if let Some(v) = s.level {
                 c.bar(x, y + 27., wide, v.clamp(0., 1.), if s.color != INK { s.color } else if i % 2 == 0 { ACCENT } else { MINT }, false)
@@ -1185,65 +1134,65 @@ impl View {
         let running = m.timer.watch.start.is_some();
         c.text(
             &format_time(m.timer.left(now)),
-            12.,
-            82.,
-            220.,
-            38.,
+            16.,
+            110.,
+            320.,
+            58.,
             BOLD,
             if m.timer.finished { MINT } else { INK },
             true,
         );
         if m.timer.active() {
             c.bar(
-                24.,
-                132.,
-                197.,
+                CHOICE[0],
+                110.,
+                4. * CHOICE[1] + CHOICE[2],
                 m.timer.left(now) as f32 / m.timer.seconds.max(1) as f32,
                 ACCENT,
                 false,
             )
         } else {
             for (i, s) in ["−", "5 min", "15 min", "25 min", "+"].iter().enumerate() {
-                let x = 17. + i as f32 * 46.;
+                let x = CHOICE[0] + i as f32 * CHOICE[1];
                 let k = match i {
                     0 => Hit::Less,
                     4 => Hit::More,
                     _ => Hit::Set([0, 5, 15, 25][i]),
                 };
                 if self.hover == k {
-                    c.lens(x, 122., 43., 28., 11.);
+                    c.lens(x, 93., CHOICE[2], 34., 13.);
                 } else {
-                    c.rect(x, 122., 43., 28., 11., 0x48ffffff)
+                    c.rect(x, 93., CHOICE[2], 34., 13., 0x48ffffff)
                 }
-                c.text(s, x, 136., 43., 11.5, BOLD, INK, true);
+                c.text(s, x, 110., CHOICE[2], 13., BOLD, INK, true);
             }
         }
         self.button(
             c,
             Hit::Start,
-            274.,
-            107.,
+            926.,
+            110.,
             if running { PAUSE } else { PLAY },
             true,
         );
-        self.button(c, Hit::Reset, 323., 107., RESET, false);
+        self.button(c, Hit::Reset, 982., 110., RESET, false);
     }
     fn pages(&self, c: &Canvas, n: usize) {
         if self.offset > 0 {
-            self.button(c, Hit::Up, 333., 64., "\u{e70e}", false)
+            self.button(c, Hit::Up, INNER - 27., 64., "\u{e70e}", false)
         }
-        if self.offset + MIX_ROWS < n {
-            self.button(c, Hit::Down, 333., 151., "\u{e70d}", false)
+        if self.offset + SHOWN < n {
+            self.button(c, Hit::Down, INNER - 27., 151., "\u{e70d}", false)
         }
     }
     fn shelf(&self, c: &Canvas, m: &Model) {
         if m.files.is_empty() {
-            c.icon("\u{e8b7}", 180., 96., 26., ACCENT);
+            c.icon("\u{e8b7}", INNER / 2., 96., 26., ACCENT);
             c.text(
                 "Drop files here",
                 10.,
                 131.,
-                340.,
+                INNER - 20.,
                 15.,
                 BOLD,
                 INK,
@@ -1251,47 +1200,49 @@ impl View {
             );
             return;
         }
-        for (i, file) in m.files.iter().enumerate().skip(self.offset).take(MIX_ROWS) {
-            let cy = 64. + (i - self.offset) as f32 * 42.;
+        for (i, file) in m.files.iter().enumerate().skip(self.offset).take(SHOWN) {
+            let n = i - self.offset;
+            let (x, cy) = (COLUMN * (n % COLUMNS) as f32, 64. + (n / COLUMNS) as f32 * 42.);
             if self.hover == Hit::File(i) {
-                c.rect(12., cy - 18., 298., 36., 11., FAINT)
+                c.rect(x + 12., cy - 18., 306., 36., 11., FAINT)
             }
             let name = std::path::Path::new(file)
                 .file_name()
                 .and_then(|f| f.to_str())
                 .unwrap_or(file);
-            c.icon("\u{e8a5}", 31., cy, 17., ACCENT);
-            c.text(name, 49., cy, 255., 13., BOLD, INK, false);
+            c.icon("\u{e8a5}", x + 31., cy, 17., ACCENT);
+            c.text(name, x + 49., cy, 262., 13., BOLD, INK, false);
         }
         self.pages(c, m.files.len())
     }
     fn mixer(&self, c: &Canvas, m: &Model) {
         let master = m.audio.unwrap_or_default();
-        self.channel(c, 0, "Master", master, &None, Hit::Mute);
-        let shown = m.rows.iter().enumerate().skip(self.offset).take(MIX_ROWS);
+        self.channel(c, (0., 0), "Master", master, &None, Hit::Mute);
+        let shown = m.rows.iter().enumerate().skip(self.offset).take(SHOWN);
         for (n, (i, row)) in shown.enumerate() {
             let a = Audio {
                 volume: row.level,
                 muted: row.muted,
             };
-            self.channel(c, n + 1, &row.name, a, row.icon, Hit::Silence(i));
+            self.channel(c, (COLUMN * (n % COLUMNS) as f32, n / COLUMNS + 1), &row.name, a, row.icon, Hit::Silence(i));
         }
         if m.rows.is_empty() {
-            c.text("Nothing is playing", 10., 126., 340., 13., REG, DIM, true)
+            c.text("Nothing is playing", 10., 126., INNER - 20., 13., REG, DIM, true)
         }
-        self.button(c, Hit::Output, 333., 107., "\u{e713}", false);
+        self.button(c, Hit::Output, INNER - 27., 107., "\u{e713}", false);
         self.pages(c, m.rows.len());
     }
     /// One row of the mixer. Its picture is the mute button.
-    fn channel(&self, c: &Canvas, n: usize, name: &str, a: Audio, icon: &Option<Cover>, mute: Hit) {
+    fn channel(&self, c: &Canvas, (x, n): (f32, usize), name: &str, a: Audio, icon: &Option<Cover>, mute: Hit) {
         let y = mix_top(n);
+        let long = if n == 0 { MASTER } else { MIX_W };
         if a.muted || self.hover == mute || icon.is_none() {
             let glyph = if a.muted { MUTE } else { SOUND };
-            self.button(c, mute, 30., y + 16., glyph, false);
+            self.button(c, mute, x + 30., y + 16., glyph, false);
         } else {
-            c.art(icon, 18., y + 4., 24.);
+            c.art(icon, x + 18., y + 4., 24.);
         }
-        c.text(name, MIX_X - 2., y + 9., 208., 12., BOLD, INK, false);
+        c.text(name, x + MIX_X - 2., y + 9., 208., 12., BOLD, INK, false);
         // Text is not measured here, but digits are all equally wide.
         let (value, wide) = if a.muted {
             ("Muted".into(), 32.)
@@ -1300,10 +1251,32 @@ impl View {
             let wide = 9. + 6. * (s.len() - 1) as f32;
             (s, wide)
         };
-        c.text(&value, MIX_X + MIX_W - wide - 8., y + 9., wide + 16., 11., REG, DIM, true);
+        c.text(&value, x + MIX_X + long - wide - 8., y + 9., wide + 16., 11., REG, DIM, true);
         let level = if a.muted { 0. } else { a.volume as f32 / 100. };
-        c.bar(MIX_X, y + 24., MIX_W, level, ACCENT, true);
+        c.bar(x + MIX_X, y + 24., long, level, ACCENT, true);
     }
+}
+/// The master's slider ends where the last column does.
+const MASTER: f32 = COLUMN * (COLUMNS - 1) as f32 + MIX_W;
+/// The last place a list of so many can be scrolled to, in whole rows.
+pub fn last(n: usize) -> usize {
+    n.saturating_sub(SHOWN).div_ceil(COLUMNS) * COLUMNS
+}
+/// Which column this is in, and where in it.
+fn column(x: f32) -> Option<(usize, f32)> {
+    let n = (x / COLUMN).floor();
+    (0. ..COLUMNS as f32).contains(&n).then_some((n as usize, x - n * COLUMN))
+}
+/// How far along a slider the pointer is.
+pub fn along(k: Hit, page: usize, x: f32) -> f32 {
+    let [from, long] = match k {
+        Hit::Seek => SEEK,
+        // Lists scroll by whole rows, so an app stays in its column.
+        Hit::Row(i) => [COLUMN * (i % COLUMNS) as f32 + MIX_X, MIX_W],
+        _ if page == MIXER => [MIX_X, MASTER],
+        _ => LOUD,
+    };
+    ((x - 48. - from) / long).clamp(0., 1.)
 }
 /// Top of a row of the mixer: 0 is the master, the apps follow.
 fn mix_top(n: usize) -> f32 {
@@ -1418,7 +1391,7 @@ fn compact(c: &Canvas, m: &Model, now: Instant) {
 // Unit normal and centre along the U. The inverse projection shares the same arc lengths.
 const ARC: f32 = 48. * std::f32::consts::FRAC_PI_2;
 const LEG: f32 = 152.;
-pub const TOTAL: f32 = 2. * (LEG + ARC) + 312.;
+pub const TOTAL: f32 = 2. * (LEG + ARC) + WIDTH - 144.;
 fn band(t: f32) -> (f32, f32, f32, f32) {
     let mirror = t > 0.5;
     let d = if mirror { 1. - t } else { t } * TOTAL;
@@ -1508,16 +1481,16 @@ fn hit(x: f32, y: f32, page: usize, off: usize, m: &Model) -> Hit {
     }
     match page {
         0 if !m.track.title.is_empty() => {
-            if (111.0..135.).contains(&y) && (54.0..307.).contains(&x) && m.track.seek {
+            if (108.0..132.).contains(&y) && (SEEK[0] - 8. ..SEEK[0] + SEEK[1] + 8.).contains(&x) && m.track.seek {
                 return Hit::Seek;
             }
-            if y > 134. {
+            if y > 132. {
                 return match x as i32 {
-                    12..=56 => Hit::Back,
-                    57..=104 => Hit::Toggle,
-                    105..=152 => Hit::Forward,
-                    163..=200 => Hit::Mute,
-                    201..=342 => Hit::Volume,
+                    514..=562 => Hit::Back,
+                    563..=611 => Hit::Toggle,
+                    612..=660 => Hit::Forward,
+                    755..=791 => Hit::Mute,
+                    792..=976 => Hit::Volume,
                     _ => Hit::None,
                 };
             }
@@ -1528,10 +1501,10 @@ fn hit(x: f32, y: f32, page: usize, off: usize, m: &Model) -> Hit {
             } else {
                 m.files.len()
             };
-            if x > 315. {
+            if x > INNER - 45. {
                 return if y < 85. && off > 0 {
                     Hit::Up
-                } else if y > 130. && off + MIX_ROWS < n {
+                } else if y > 130. && off + SHOWN < n {
                     Hit::Down
                 } else if page == MIXER && (85.0..=130.).contains(&y) {
                     Hit::Output
@@ -1539,12 +1512,14 @@ fn hit(x: f32, y: f32, page: usize, off: usize, m: &Model) -> Hit {
                     Hit::None
                 };
             }
+            let Some((col, inside)) = column(x) else { return Hit::None };
             if page == SHELF {
-                let i = off + ((y - 43.) / 42.) as usize;
-                if i < n && i < off + MIX_ROWS {
+                let i = off + ((y - 43.) / 42.).max(0.) as usize * COLUMNS + col;
+                if i < n && i < off + SHOWN {
                     return Hit::File(i);
                 }
             } else if let Some(row) = mix_row(y) {
+                let x = if row == 0 { x } else { inside };
                 let picture = x < 48.;
                 if !picture && y < mix_top(row) + 15. {
                     return Hit::None;
@@ -1552,24 +1527,24 @@ fn hit(x: f32, y: f32, page: usize, off: usize, m: &Model) -> Hit {
                 if row == 0 {
                     return if picture { Hit::Mute } else { Hit::Volume };
                 }
-                let i = off + row - 1;
+                let i = off + (row - 1) * COLUMNS + col;
                 if i < n {
                     return if picture { Hit::Silence(i) } else { Hit::Row(i) };
                 }
             }
         }
         TIMER => {
-            if (84.0..131.).contains(&y) {
-                if (251.0..298.).contains(&x) {
+            if (87.0..134.).contains(&y) {
+                if (902.0..950.).contains(&x) {
                     return Hit::Start;
                 }
-                if (299.0..346.).contains(&x) {
+                if (958.0..1006.).contains(&x) {
                     return Hit::Reset;
                 }
             }
             if !m.timer.active()
-                && (119.0..153.).contains(&y)
-                && (17.0..247.).contains(&x)
+                && (90.0..130.).contains(&y)
+                && (CHOICE[0]..CHOICE[0] + 5. * CHOICE[1]).contains(&x)
             {
                 return [
                     Hit::Less,
@@ -1577,7 +1552,7 @@ fn hit(x: f32, y: f32, page: usize, off: usize, m: &Model) -> Hit {
                     Hit::Set(15),
                     Hit::Set(25),
                     Hit::More,
-                ][((x - 17.) / 46.) as usize];
+                ][((x - CHOICE[0]) / CHOICE[1]) as usize];
             }
         }
         _ => {}
@@ -1600,7 +1575,7 @@ mod tests {
         let (mut w, mut v) = (150., 0.);
         for _ in 0..50 {
             spring(&mut w, &mut v, WIDTH, 0.016);
-            assert!(w < 470.)
+            assert!(w < WIDTH * 1.04)
         }
         assert_eq!(w, WIDTH);
     }
@@ -1613,7 +1588,7 @@ mod tests {
                     assert_eq!(band_index(x + r * a, y + r * b, n), Some(i));
                 }
             }
-            assert_eq!(band_index(228., 110., n), None);
+            assert_eq!(band_index(WIDTH / 2., 110., n), None);
         }
     }
     #[test]
@@ -1647,6 +1622,30 @@ mod tests {
         assert_eq!(mix_row(MIX_TOP - 1.), None);
         assert_eq!(mix_row(mix_top(MIX_ROWS + 1) + 0.5), None);
         assert!(mix_top(MIX_ROWS + 1) <= 180.);
+    }
+    #[test]
+    fn sliders_answer_where_they_are_drawn() {
+        let mut m = Model::new();
+        m.rows = (0..14).map(|i| mixer::Row::sample("App", i)).collect();
+        m.track = Track { title: "a".into(), seek: true, ..Default::default() };
+        assert_eq!([0, 9, 10, 12, 13].map(last), [0, 0, 3, 3, 6]);
+        // Below the second row of apps, in the last column, after scrolling by one row.
+        let x = 48. + 2. * COLUMN + MIX_X + MIX_W / 2.;
+        let k = hit(x, mix_top(2) + 24., MIXER, 3, &m);
+        assert_eq!(k, Hit::Row(8));
+        assert!((along(k, MIXER, x) - 0.5).abs() < 1e-3);
+        assert_eq!(hit(48. + COLUMN + 30., mix_top(1) + 16., MIXER, 0, &m), Hit::Silence(1));
+        for (page, y, k, [from, long]) in [(MIXER, mix_top(0) + 24., Hit::Volume, [MIX_X, MASTER]), (MUSIC, 152., Hit::Volume, LOUD), (MUSIC, 119., Hit::Seek, SEEK)] {
+            for part in [0.02, 0.6, 1.] {
+                let x = 48. + from + long * part;
+                assert_eq!(hit(x, y, page, 0, &m), k);
+                assert!((along(k, page, x) - part).abs() < 1e-3);
+            }
+        }
+        assert!(48. + COLUMN * 2. + MIX_X + MIX_W < WIDTH - 48. - 45.);
+        for i in 0..TABS.len() {
+            assert_eq!(hit(48. + 9. + TAB * (i as f32 + 0.5), 22., MUSIC, 0, &m), Hit::Tab(i));
+        }
     }
 }
 #[test]
@@ -1703,6 +1702,10 @@ fn render_fixtures() {
                 muted: false,
             });
             m.rows = mixer::rows().unwrap_or_default();
+            for (i, name) in ["Spotify", "Google Chrome", "Discord", "A program with quite a long name indeed", "Game"].iter().enumerate() {
+                m.rows.push(mixer::Row::sample(name, 100 - 17 * i as u8))
+            }
+            m.files = (1..=11).map(|i| format!("C:\\Example\\Screenshot 2026-12-30 number {i}.png")).collect();
             m.stats.sample();
             m.more = monitor::Reading {
                 gpu: Some(0.37),
@@ -1784,7 +1787,7 @@ fn live_motion() {
             let paint = Painter::new();
             let screen = shell::screens()[0];
             let k = screen.scale;
-            let (w, h) = ((620. * k) as i32, (440. * k) as i32);
+            let (w, h) = ((1240. * k) as i32, (440. * k) as i32);
             let at = POINT { x: screen.center - w / 2, y: screen.top + (260. * k) as i32 };
             let area = RECT { left: at.x, top: at.y, right: at.x + w, bottom: at.y + h };
             let pump = |until: Instant, each: &mut dyn FnMut()| {

@@ -48,6 +48,10 @@ impl PartialEq for Row {
     }
 }
 impl Row {
+    #[cfg(test)]
+    pub fn sample(name: &str, level: u8) -> Self {
+        Self { name: name.into(), level, muted: false, icon: &None, sessions: vec![] }
+    }
     pub fn set(&mut self, value: Option<u8>) {
         unsafe {
             if let Some(v) = value {

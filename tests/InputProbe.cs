@@ -72,8 +72,8 @@ public class InputProbe : Form {
     void Band(){
         Own();var r=Rect(view);int x=(r.l+r.r)/2;
         Cursor.Position=new Point(x,r.t);Pump(270);
-        r=Rect(view);Check(r.Width>=450 && r.Height>=220,"top pixel opens band");
-        double scale=r.Width/456.0;var packed=new IntPtr(((int)(45*scale)<<16)+(int)(24*scale));
+        r=Rect(view);Check(r.Width>=1130 && r.Height>=220,"top pixel opens band");
+        double scale=r.Width/1140.0;var packed=new IntPtr(((int)(45*scale)<<16)+(int)(24*scale));
         PostMessageW(view,513,IntPtr.Zero,packed);PostMessageW(view,514,IntPtr.Zero,packed);Pump(185);
         Cursor.Position=PointToScreen(new Point(300,181));Pump(160);
     }
