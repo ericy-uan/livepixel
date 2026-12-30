@@ -38,7 +38,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Tick {
     Minute,
     Second,
-    Stats,
     /// Something the pill shows has run out.
     Pill,
     Windows,
@@ -132,7 +131,7 @@ pub struct Services {
     pub notes: Option<Sender<notify::Cmd>>,
     pub light: Sender<power::Cmd>,
     pub power: Sender<power::Pick>,
-    pub stats: Sender<StatsAsk>,
+    pub stats: Sender<Option<StatsAsk>>,
     pub clips: Sender<()>,
     pub loader: Loader,
 }
@@ -209,6 +208,8 @@ pub struct App {
     deaf: Option<isize>,
     pub game: bool,
     visible: bool,
+    /// What the readings are of at the moment.
+    measuring: Option<StatsAsk>,
     /// The player whose sound moves the bars.
     listening: Option<String>,
     /// When other programs last got a copy of all places.
@@ -324,6 +325,7 @@ impl App {
             deaf: None,
             game: false,
             visible: true,
+            measuring: None,
             listening: None,
             published: Instant::now(),
             used: (String::new(), util::now()),
@@ -517,13 +519,27 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
-        let measured = |i: &Element| matches!(i, Element::Memory | Element::Cpu | Element::Gpu | Element::Disk | Element::Network);
-        let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
-        if stats && !self.waiting(Tick::Stats) {
-            // Real numbers as soon as possible: the processor's load needs two looks.
-            self.after(Tick::Stats, STATS_MS);
-        } else if !stats {
-            self.cancel(Tick::Stats);
+        let on_bar = |i| bar && self.st.cfg.bar.order.contains(&i);
+        let shows = |i| widget == Some(i) || on_bar(i);
+        let ask = StatsAsk {
+            disks: shows(Element::Disk),
+            disk_activity: widget == Some(Element::Disk) || on_bar(Element::Disk) && self.st.cfg.bar.disk == DiskShows::Activity,
+            gpu: shows(Element::Gpu),
+            cpu_heat: shows(Element::Cpu),
+            vram: shows(Element::Memory),
+            top: match widget {
+                Some(Element::Memory) => Some(os::stats::By::Memory),
+                Some(Element::Cpu) => Some(os::stats::By::Cpu),
+                Some(Element::Gpu) => Some(os::stats::By::Gpu),
+                Some(Element::Network) => Some(os::stats::By::Network),
+                Some(Element::Disk) => Some(os::stats::By::Disk),
+                _ => None,
+            },
+        };
+        let ask = [Element::Memory, Element::Cpu, Element::Gpu, Element::Disk, Element::Network].into_iter().any(shows).then_some(ask);
+        if ask != self.measuring {
+            self.measuring = ask;
+            let _ = self.to.stats.send(ask);
         }
         // The second hand: a running timer, or a song that is being looked at.
         let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
@@ -573,30 +589,6 @@ impl App {
                     self.timer_done();
                 }
                 self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
-            }
-            Tick::Stats => {
-                let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
-                    Some(What::Widget(i)) => Some(*i),
-                    _ => None,
-                };
-                let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
-                let disk_bar = bar && self.st.cfg.bar.order.contains(&Element::Disk);
-                let ask = StatsAsk {
-                    disks: widget == Some(Element::Disk) || disk_bar,
-                    disk_activity: widget == Some(Element::Disk) || disk_bar && self.st.cfg.bar.disk == DiskShows::Activity,
-                    gpu: widget == Some(Element::Gpu) || bar && self.st.cfg.bar.order.contains(&Element::Gpu),
-                    cpu_heat: widget == Some(Element::Cpu) || bar && self.st.cfg.bar.order.contains(&Element::Cpu),
-                    vram: widget == Some(Element::Memory) || bar && self.st.cfg.bar.order.contains(&Element::Memory),
-                    top: match widget {
-                        Some(Element::Memory) => Some(os::stats::By::Memory),
-                        Some(Element::Cpu) => Some(os::stats::By::Cpu),
-                        Some(Element::Gpu) => Some(os::stats::By::Gpu),
-                        Some(Element::Network) => Some(os::stats::By::Network),
-                        Some(Element::Disk) => Some(os::stats::By::Disk),
-                        _ => None,
-                    },
-                };
-                let _ = self.to.stats.send(ask);
             }
             Tick::Pill => {
                 let now = Instant::now();
@@ -1879,7 +1871,6 @@ impl App {
             What::Widget(Element::Memory | Element::Cpu | Element::Gpu | Element::Disk | Element::Network) => {
                 self.st.top.clear();
                 self.st.top_vram.clear();
-                self.later(Tick::Stats, 0);
             }
             What::Settings(_) => {
                 let c = &self.st.cfg;
@@ -2414,9 +2405,6 @@ impl App {
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
             if !self.run.trial {crate::host::save_pins(&now);}
-        }
-        if (was.bar.order != now.bar.order || was.bar.disk != now.bar.disk) && now.bar.order.contains(&Element::Disk) {
-            self.later(Tick::Stats, 0);
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);

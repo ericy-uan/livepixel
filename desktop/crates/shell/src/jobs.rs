@@ -14,7 +14,7 @@ use livepixel_platform::util::{data_dir, hwnd, thread, to_local};
 use livepixel_platform::Post;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -198,7 +198,7 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct StatsAsk {
     pub disks: bool,
     pub disk_activity: bool,
@@ -208,9 +208,10 @@ pub struct StatsAsk {
     pub top: Option<os::stats::By>,
 }
 
-/// Measures the computer when asked, and lists the programs that take the most of something.
-pub fn stats(link: &Link) -> Sender<StatsAsk> {
-    let (tx, rx) = channel::<StatsAsk>();
+/// Measures the computer over and over as last asked, and lists the programs that take the most of something. It keeps
+/// the time itself: were it asked for every reading, the interface would wake up twice for each.
+pub fn stats(link: &Link) -> Sender<Option<StatsAsk>> {
+    let (tx, rx) = channel::<Option<StatsAsk>>();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
@@ -219,10 +220,20 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
         let mut vram: Option<os::gpu::Memory> = None;
         // When the programs were listed, and by what.
         let mut listed: Option<(Instant, os::stats::By)> = None;
-        while let Ok(mut ask) = rx.recv() {
-            while let Ok(next) = rx.try_recv() {
-                ask = next;
+        let mut wanted = None;
+        let mut due = Instant::now();
+        loop {
+            let wait = if wanted.is_some() { due.saturating_duration_since(Instant::now()) } else { Duration::MAX };
+            match rx.recv_timeout(wait) {
+                // Something else is on show. It should not have to wait for its first numbers.
+                Ok(ask) => (wanted, due) = (rx.try_iter().last().unwrap_or(ask), Instant::now()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
+            let Some(ask) = wanted else { continue };
+            // After the computer slept nothing is made up for.
+            let apart = Duration::from_millis(crate::state::STATS_MS);
+            due = (due + apart).max(Instant::now() + apart / 2);
             let mut now = s.sample(ask.disks, ask.disk_activity);
             if ask.gpu {
                 now.gpu = gpu.get_or_insert_with(os::gpu::Sampler::default).sample(ask.top == Some(os::stats::By::Gpu));
