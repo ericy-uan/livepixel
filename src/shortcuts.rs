@@ -2,13 +2,16 @@ use crate::{capture, shell};
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicIsize, AtomicU16, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, AtomicU16, Ordering},
+        mpsc, RwLock,
+    },
     thread,
     time::Duration,
 };
 use windows::Win32::{
     Foundation::*,
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 pub const DOWN: u32 = WM_APP + 11;
@@ -16,12 +19,13 @@ pub const UP: u32 = WM_APP + 12;
 /// A left or right click beside the open radial menu.
 pub const CANCEL: u32 = WM_APP + 13;
 use livepixel::actions::{chord, key, parse, Entries, DEFAULT};
+static FILTER: RwLock<Entries> = RwLock::new(vec![]);
+/// The side button went down for the menu. Its release is ours too.
+static CAUGHT: AtomicBool = AtomicBool::new(false);
+/// The left and right button that went down beside the menu. Their release is ours too, or the app below would get half a click.
+static TAKEN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 thread_local! {
-    static FILTER:std::cell::RefCell<Entries>=const{std::cell::RefCell::new(vec![])};
     static LAST_APP:std::cell::RefCell<(isize,String)>=const{std::cell::RefCell::new((0,String::new()))};
-    static CAUGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
-    /// The left and right button that went down beside the menu. Their release is ours too, or the app below would get half a click.
-    static TAKEN:std::cell::Cell<[bool;2]>=const{std::cell::Cell::new([false;2])};
 }
 pub fn excluded(key: &str) -> bool {
     unsafe {
@@ -35,7 +39,7 @@ pub fn excluded(key: &str) -> bool {
                     crate::mixer::process_name(pid).unwrap_or_default(),
                 );
             }
-            FILTER.with_borrow(|rules| livepixel::blocked(rules, key, &cache.1))
+            FILTER.read().is_ok_and(|rules| livepixel::blocked(&rules, key, &cache.1))
         })
     }
 }
@@ -62,9 +66,7 @@ fn closing(message: u32) -> Option<(usize, bool)> {
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let button = closing(wp.0 as u32).filter(|_| code == HC_ACTION as i32);
     if let Some((i, down)) = button {
-        let mut taken = TAKEN.get();
-        let ours = std::mem::take(&mut taken[i]);
-        TAKEN.set(taken);
+        let ours = TAKEN[i].swap(false, Ordering::Relaxed);
         if !down {
             return if ours { LRESULT(1) } else { CallNextHookEx(None, code, wp, lp) };
         }
@@ -74,8 +76,7 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             && GetWindowRect(wheel, &mut r).is_ok()
             && beside(r, (*(lp.0 as *const MSLLHOOKSTRUCT)).pt)
         {
-            taken[i] = true;
-            TAKEN.set(taken);
+            TAKEN[i].store(true, Ordering::Relaxed);
             let owner = HWND(WINDOW.load(Ordering::Relaxed) as _);
             let _ = PostMessageW(Some(owner), CANCEL, WPARAM(0), LPARAM(0));
             return LRESULT(1);
@@ -88,8 +89,8 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if excluded("radial") {
                     return CallNextHookEx(None, code, wp, lp);
                 }
-                CAUGHT.set(true);
-            } else if !CAUGHT.replace(false) {
+                CAUGHT.store(true, Ordering::Relaxed);
+            } else if !CAUGHT.swap(false, Ordering::Relaxed) {
                 return CallNextHookEx(None, code, wp, lp);
             }
             let owner = HWND(WINDOW.load(Ordering::Relaxed) as _);
@@ -107,6 +108,33 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
     }
     CallNextHookEx(None, code, wp, lp)
+}
+/// Listens to the mouse on a thread of its own. Windows asks it about every movement, up to a thousand times a second,
+/// and the pointer waits for the answer: on a thread that also paints it would stand still meanwhile.
+struct Listener(u32);
+impl Listener {
+    fn new() -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        livepixel_platform::util::thread("mouse", move || unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(None).ok().map(Into::into), 0) else { return };
+            // Now it has a queue, for the message that ends it.
+            let mut m = MSG::default();
+            let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+            if tx.send(GetCurrentThreadId()).is_ok() {
+                while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+            }
+            let _ = UnhookWindowsHookEx(hook);
+        });
+        rx.recv_timeout(Duration::from_secs(2)).ok().map(Self)
+    }
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 pub fn event(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
@@ -200,8 +228,10 @@ pub struct Bindings {
     pub trigger: Option<VIRTUAL_KEY>,
     owner: HWND,
     ids: Vec<i32>,
-    hook: Option<HHOOK>,
-    /// The side button opens the menu, so the hook stays for good.
+    mouse: Option<Listener>,
+    /// Windows did not let us listen. Not to be tried again and again.
+    deaf: bool,
+    /// The side button opens the menu.
     side: bool,
     pub warning: bool,
     pub trigger_name: String,
@@ -211,7 +241,7 @@ pub struct Bindings {
 impl Bindings {
     /// Actions only: no keys, no hook.
     pub fn sample(wheel: Entries) -> Self {
-        Self { wheel, actions: vec![], trigger: None, owner: HWND::default(), ids: vec![], hook: None, side: false, warning: false, trigger_name: String::new(), focus: 0 }
+        Self { wheel, actions: vec![], trigger: None, owner: HWND::default(), ids: vec![], mouse: None, deaf: false, side: false, warning: false, trigger_name: String::new(), focus: 0 }
     }
 }
 fn path() -> PathBuf {
@@ -228,27 +258,22 @@ impl Bindings {
             .get(id.saturating_sub(2))
             .is_some_and(|o| !excluded(&format!("key:{}", o.0)))
     }
-    unsafe fn listen(&mut self) {
-        if self.hook.is_none() {
-            self.hook = SetWindowsHookExW(
-                WH_MOUSE_LL,
-                Some(mouse),
-                GetModuleHandleW(None).ok().map(Into::into),
-                0,
-            )
-            .ok()
+    fn listen(&mut self) {
+        if self.mouse.is_none() && !self.deaf {
+            self.mouse = Listener::new();
+            self.deaf = self.mouse.is_none()
         }
     }
-    /// Tell the mouse hook about the open menu. With a keyboard trigger there is a hook only as long as it is needed.
+    /// Listen to the mouse only as long as something needs it: the open menu, or the side button that opens it.
+    /// An app that has this button to itself, like a game, gets every movement straight from Windows.
     pub fn watch(&mut self, wheel: Option<HWND>) {
         WHEEL.store(wheel.map_or(0, |h| h.0 as isize), Ordering::Relaxed);
-        unsafe {
-            if wheel.is_some() {
-                self.listen()
-            } else if !self.side && TAKEN.get() == [false; 2] {
-                if let Some(h) = self.hook.take() {
-                    let _ = UnhookWindowsHookEx(h);
-                }
+        if wheel.is_some() || self.side && !excluded("radial") {
+            self.listen()
+        } else {
+            self.deaf = false;
+            if ![&CAUGHT, &TAKEN[0], &TAKEN[1]].iter().any(|b| b.load(Ordering::Relaxed)) {
+                self.mouse = None
             }
         }
     }
@@ -293,55 +318,53 @@ impl Bindings {
         }
     }
     pub fn load(owner: HWND) -> Self {
-        FILTER.with(|v| v.replace(livepixel::Prefs::load().exclusions));
-        unsafe {
-            let data = fs::read_to_string(path()).unwrap_or_else(|_| DEFAULT.into());
-            let config = parse(&data);
-            let mut warning = config.is_none();
-            let (trigger, wheel, actions) = config.unwrap_or_else(|| parse(DEFAULT).unwrap());
-            let mut keys = Self {
-                wheel,
-                actions,
-                trigger: None,
-                trigger_name: trigger.clone(),
-                focus: -1,
-                owner,
-                ids: vec![],
-                hook: None,
-                side: false,
-                warning: false,
-            };
-            WINDOW.store(owner.0 as isize, Ordering::Relaxed);
-            match trigger.to_ascii_lowercase().as_str() {
-                "xbutton1" | "xbutton2" => {
-                    BUTTON.store(
-                        if trigger.ends_with('1') { 1 } else { 2 },
-                        Ordering::Relaxed,
-                    );
-                    keys.side = true;
-                    keys.listen();
-                    warning |= keys.hook.is_none()
-                }
-                trigger => {
-                    BUTTON.store(0, Ordering::Relaxed);
-                    if trigger != "off" {
-                        keys.trigger = chord(trigger).map(|k| k.1)
-                    }
+        if let Ok(mut rules) = FILTER.write() {
+            *rules = livepixel::Prefs::load().exclusions
+        }
+        let data = fs::read_to_string(path()).unwrap_or_else(|_| DEFAULT.into());
+        let config = parse(&data);
+        let mut warning = config.is_none();
+        let (trigger, wheel, actions) = config.unwrap_or_else(|| parse(DEFAULT).unwrap());
+        let mut keys = Self {
+            wheel,
+            actions,
+            trigger: None,
+            trigger_name: trigger.clone(),
+            focus: -1,
+            owner,
+            ids: vec![],
+            mouse: None,
+            deaf: false,
+            side: false,
+            warning: false,
+        };
+        WINDOW.store(owner.0 as isize, Ordering::Relaxed);
+        match trigger.to_ascii_lowercase().as_str() {
+            "xbutton1" | "xbutton2" => {
+                BUTTON.store(
+                    if trigger.ends_with('1') { 1 } else { 2 },
+                    Ordering::Relaxed,
+                );
+                keys.side = true;
+                keys.listen();
+                warning |= keys.deaf
+            }
+            trigger => {
+                BUTTON.store(0, Ordering::Relaxed);
+                if trigger != "off" {
+                    keys.trigger = chord(trigger).map(|k| k.1)
                 }
             }
-            keys.warning = warning;
-            keys.update();
-            keys
         }
+        keys.warning = warning;
+        keys.update();
+        keys
     }
 }
 impl Drop for Bindings {
     fn drop(&mut self) {
         WHEEL.store(0, Ordering::Relaxed);
         unsafe {
-            if let Some(h) = self.hook {
-                let _ = UnhookWindowsHookEx(h);
-            }
             for id in &self.ids {
                 let _ = UnregisterHotKey(Some(self.owner), *id);
             }
@@ -368,6 +391,27 @@ mod tests {
         let r = RECT { left: -100, top: 50, right: 300, bottom: 450 };
         for (x, y, out) in [(100, 250, false), (299, 250, false), (301, 250, true), (-95, 55, true), (100, 49, true), (2500, 250, true)] {
             assert_eq!(beside(r, POINT { x, y }), out, "{x},{y}");
+        }
+    }
+    #[test]
+    fn listens_to_the_mouse_only_while_something_needs_it() {
+        unsafe {
+            let open = |id| OpenThread(THREAD_SYNCHRONIZE, false, id).unwrap();
+            let mut keys = Bindings::sample(vec![]);
+            keys.watch(None);
+            assert!(keys.mouse.is_none(), "a key opens the menu, and it is closed");
+            keys.watch(Some(GetDesktopWindow()));
+            let first = open(keys.mouse.as_ref().expect("the menu is open").0);
+            keys.watch(Some(GetDesktopWindow()));
+            assert_eq!(WaitForSingleObject(first, 0), WAIT_TIMEOUT, "one is enough");
+            CAUGHT.store(true, Ordering::Relaxed);
+            keys.watch(None);
+            assert!(keys.mouse.is_some(), "the release is still to come");
+            CAUGHT.store(false, Ordering::Relaxed);
+            keys.watch(None);
+            assert!(keys.mouse.is_none());
+            assert_eq!(WaitForSingleObject(first, 5000), WAIT_OBJECT_0, "it goes with its thread");
+            let _ = CloseHandle(first);
         }
     }
     #[test]
