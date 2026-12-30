@@ -232,6 +232,8 @@ pub struct App {
     pub taking: Option<crate::clips::Taking>,
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
+    /// A plan that begins as soon as it can be seen.
+    begin: Option<crate::ask::Consent>,
     apps_at: Option<Instant>,
     /// How long to wait before each further look at them, the next one last.
     apps_again: Vec<u64>,
@@ -334,6 +336,7 @@ impl App {
             sketch: None,
             taking: None,
             reveal: false,
+            begin: None,
             apps_at: None,
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
@@ -464,8 +467,15 @@ impl App {
                 s.recover_thumbs();
             }
             self.restyle();
+            failed = false;
             for s in &mut self.screens {
-                let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
+                failed |= s.refresh(&self.st, self.motion, &self.shown, topic::ALL).is_err();
+            }
+        }
+        // Not sooner: the first step may cover Start with another window.
+        if !failed {
+            if let Some(go) = self.begin.take() {
+                go.give();
             }
         }
         let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
@@ -2252,7 +2262,7 @@ impl App {
         self.st.model_session = None;
         self.clear_chat();
     }
-    /// A plan has come. It is shown and starts at once. The worker waits for this, because Start has to
+    /// A plan has come. It is shown and starts right after that. The worker waits for this, because Start has to
     /// be small and has to know that it may lose the keyboard before the first window opens.
     fn run_plan(&mut self) {
         let Some(go) = self.st.chat.task.clone() else { return };
@@ -2261,7 +2271,7 @@ impl App {
         self.st.acting = true;
         self.set_field(None);
         self.focus = None;
-        go.give();
+        self.begin = Some(go);
         self.dirty |= topic::SEARCH | topic::EDIT | topic::VIEW;
     }
     /// The assistant has finished or was stopped. If the user is here, Start goes on as usual. Otherwise
@@ -2283,6 +2293,7 @@ impl App {
     }
     pub fn clear_chat(&mut self) {
         self.clear_countdown();
+        self.begin = None;
         self.st.acting = false;
         self.cancel(Tick::Worked);
         self.st.chat.leave();
@@ -2291,6 +2302,7 @@ impl App {
     }
     pub fn ask(&mut self, q: &str) {
         self.clear_countdown();
+        self.begin = None;
         self.st.chat.stop();
         let (n, messages) = self.st.chat.ask(q);
         let job = self.st.chat.generation(self.st.cfg.bar.ask_model.clone(), messages, self.st.cfg.bar.ask_web);
