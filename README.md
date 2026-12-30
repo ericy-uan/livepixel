@@ -66,6 +66,10 @@ Caps Lock switches between English and Simplified Chinese. Everything works offl
 - Pick a word for the first syllables and the rest stays. Backspace turns a picked word back into letters.
 - It learns. A word you choose moves up, words you put together by hand become one word, and it notes which word followed which. This stays on this computer, in a file only your Windows account can read. Nothing is learned from password fields, and Pinyin is off in them.
 - It can suggest the next word after each one. Switch this on in the settings.
+- Punctuation is Chinese, also with Shift, and quotes close themselves. After a digit the point stays a point.
+- `v` starts numbers, sums and dates: `v123` offers 一百二十三 and 壹佰贰拾叁元整, `v3*(4+5)` offers 27, `v2026-12-30` offers 2026年12月30日. `rq`, `sj` and `xq` stand for today's date, the time and the weekday.
+- Pictures and symbols appear beside words such as 开心 or 箭头, and everyday English words beside their letters.
+- Double Pinyin (Xiaohe, Ziranma, Microsoft, Sogou), sounds that you do not tell apart (z and zh, an and ang and more) and traditional characters are optional.
 - `'` separates syllables: `xi'an` is 西安, not 先.
 
 | Key | While typing Pinyin |
@@ -76,6 +80,7 @@ Caps Lock switches between English and Simplified Chinese. Everything works offl
 | ↑ ↓, − =, Page Up, Page Down | Turn the page |
 | [ ] | Take only the first or the last character of the marked word |
 | Delete, or Ctrl + Shift + number | Never suggest this word again |
+| Shift alone | English for a moment, and back |
 | Enter | Keep the letters |
 | Esc | Cancel |
 

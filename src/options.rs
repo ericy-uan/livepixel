@@ -54,6 +54,15 @@ pub struct Prefs {
     pub learn_words: bool,
     /// Suggest the next word after one is sent.
     pub next_words: bool,
+    /// Shift alone switches to English for a moment.
+    pub shift_switch: bool,
+    /// Sounds that are not told apart, such as z-zh.
+    pub mixed_sounds: Vec<String>,
+    /// Two keys for each syllable: xiaohe, ziranma, microsoft or sogou. Empty: written out.
+    pub double_pinyin: String,
+    pub traditional: bool,
+    /// Pictures and symbols beside the words they stand for.
+    pub symbols: bool,
     pub preferred: Vec<(String, String)>,
     pub bar_scale: u16,
     pub bar_gap: u16,
@@ -126,6 +135,11 @@ impl Default for Prefs {
             match_prefix: true,
             learn_words: true,
             next_words: false,
+            shift_switch: true,
+            mixed_sounds: Vec::new(),
+            double_pinyin: String::new(),
+            traditional: false,
+            symbols: true,
             preferred: Vec::new(),
             bar_scale: 100,
             bar_gap: 10,

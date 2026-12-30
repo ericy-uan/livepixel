@@ -1,7 +1,7 @@
 //! One composition: the letters, the words already picked for its beginning, and the choices for the rest.
 //! It knows nothing of keys and windows, so all of it can be tested.
 use crate::ime::{plain, spelled, Candidate, Dictionary, Mix, Reader, LETTERS};
-use crate::memory::Memory;
+use crate::{extras, memory::Memory};
 #[derive(Default)]
 pub struct Typing {
     /// Letters not turned into words yet, with ' between syllables where somebody typed one.
@@ -14,6 +14,8 @@ pub struct Typing {
     pub size: usize,
     /// Not letters in words, but words that may come next.
     pub ahead: bool,
+    /// The letters written out, for double Pinyin.
+    full: String,
 }
 /// The words of one choice, and whether it was not the first suggestion.
 pub type Picked = (Vec<(String, Vec<u16>)>, bool);
@@ -24,6 +26,16 @@ pub struct Tools<'a> {
     pub mix: &'a Mix,
     pub preferred: &'a [(String, String)],
     pub ahead: bool,
+    pub signs: bool,
+    pub traditional: bool,
+    /// The scheme of double Pinyin, or nothing.
+    pub double: &'a str,
+}
+impl Tools<'_> {
+    /// The letters written out, when two keys stand for a syllable.
+    fn full(&self, keys: &str) -> String {
+        extras::written(self.double, keys, |s| self.dict.id(s).is_some()).unwrap_or_else(|| keys.into())
+    }
 }
 impl Typing {
     pub fn is_empty(&self) -> bool {
@@ -52,7 +64,10 @@ impl Typing {
     }
     /// The letters as they are shown, cut into syllables.
     pub fn spelling(&self) -> String {
-        let (letters, marks) = plain(&self.letters);
+        if self.numbers() {
+            return self.letters.clone();
+        }
+        let (letters, marks) = plain(&self.full);
         let c = self.choices.get(self.at).or(self.choices.first());
         // The best reading of everything shows how the rest is cut.
         let whole = self.choices.iter().find(|c| c.used == letters.len()).map_or(0, |c| c.cuts);
@@ -62,6 +77,14 @@ impl Typing {
         }
         out
     }
+    /// After v come numbers, sums and dates.
+    pub fn numbers(&self) -> bool {
+        self.letters.starts_with('v') && self.full == self.letters
+    }
+    /// With double Pinyin the key ; may stand for ing. It does when a syllable is half typed.
+    pub fn half(&self, scheme: &str) -> bool {
+        extras::semicolon(scheme) && !self.ahead && self.letters.chars().filter(|c| *c != '\'').count() % 2 == 1
+    }
     /// The letters exactly as typed, after the words already picked.
     pub fn raw(&self) -> String {
         self.done() + &self.letters.replace('\'', "")
@@ -69,7 +92,12 @@ impl Typing {
     pub fn refresh(&mut self, t: &Tools) {
         self.at = 0;
         self.choices.clear();
-        let (letters, _) = plain(&self.letters);
+        self.full = t.full(&self.letters);
+        if self.numbers() {
+            self.choices = extras::numbers(&self.letters[1..]).into_iter().map(|text| Candidate { text, used: self.letters.len(), ..Default::default() }).collect();
+            return;
+        }
+        let (letters, _) = plain(&self.full);
         if letters.is_empty() {
             return;
         }
@@ -85,10 +113,47 @@ impl Typing {
             }
         }
         let before = self.picked.last().and_then(|p| p.0.words.last()).map(|w| w.0.as_str());
-        let found = Reader { dict: t.dict, memory: t.memory, mix: t.mix }.read(&self.letters, before.or(t.memory.last()));
+        let found = Reader { dict: t.dict, memory: t.memory, mix: t.mix }.read(&self.full, before.or(t.memory.last()));
         for c in found {
             if !self.choices.iter().any(|x| x.text == c.text) {
                 self.choices.push(c)
+            }
+        }
+        if self.picked.is_empty() {
+            self.beside(&letters, t)
+        }
+        if t.traditional {
+            for c in &mut self.choices {
+                c.text = extras::traditional(&c.text)
+            }
+        }
+    }
+    /// What is no word: today's date, pictures, English.
+    fn beside(&mut self, letters: &str, t: &Tools) {
+        let extra = |text: &str| Candidate { text: text.into(), used: letters.len(), ..Default::default() };
+        let mut at = self.choices.len().min(1);
+        for text in extras::now(letters) {
+            self.choices.insert(at, extra(&text));
+            at += 1
+        }
+        if t.double.is_empty() {
+            let short = Reader { dict: t.dict, memory: t.memory, mix: t.mix }.short(letters);
+            for word in extras::english(letters) {
+                // hello is no Pinyin, but women is.
+                let first = word == letters && short > 1;
+                if short > 0 || word == letters {
+                    self.choices.insert(if first { 0 } else { self.choices.len().min(2) }, extra(word))
+                }
+            }
+        }
+        if t.signs {
+            let found: Vec<String> = self.choices.iter().take(4).filter(|c| c.used == letters.len()).flat_map(|c| extras::signs(&c.text)).collect();
+            let mut at = self.choices.len().min(if found.len() > 2 { 1 } else { 4 });
+            for text in found.into_iter().take(5) {
+                if !self.choices.iter().any(|c| c.text == text) {
+                    self.choices.insert(at, extra(&text));
+                    at += 1
+                }
             }
         }
     }
@@ -102,7 +167,7 @@ impl Typing {
         if self.ahead {
             self.clear()
         }
-        if plain(&self.letters).0.len() < LETTERS {
+        if self.letters.len() < LETTERS {
             self.letters.push(c);
             self.refresh(t)
         }
@@ -135,10 +200,17 @@ impl Typing {
         let unusual = i > 0 && self.choices[0].used == c.used;
         // Rather this short word than the long one that was suggested.
         let shorter = i > 0 && !unusual;
+        // With double Pinyin every syllable is two keys, however long it is written.
+        let used = if t.double.is_empty() || self.numbers() {
+            c.used
+        } else {
+            let (full, marks) = plain(&self.full);
+            if c.used >= full.len() { LETTERS } else { 2 * (1..=c.used).filter(|i| marks >> i & 1 == 1).count() }
+        };
         let (mut seen, mut end) = (0, self.letters.len());
         for (i, l) in self.letters.char_indices() {
             if l != '\'' {
-                if seen == c.used {
+                if seen == used {
                     end = i;
                     break;
                 }
@@ -176,7 +248,7 @@ mod tests {
     use super::*;
     pub fn with(f: impl FnOnce(&Tools)) {
         let (memory, mix) = (Memory::default(), Mix::default());
-        f(&Tools { dict: crate::ime::tests::dict(), memory: &memory, mix: &mix, preferred: &[("yxq".into(), "优先区".into())], ahead: true })
+        f(&Tools { dict: crate::ime::tests::dict(), memory: &memory, mix: &mix, preferred: &[("yxq".into(), "优先区".into())], ahead: true, signs: true, traditional: false, double: "" })
     }
     fn write(t: &mut Typing, s: &str, tools: &Tools) {
         for c in s.chars() {
@@ -205,6 +277,43 @@ mod tests {
             let (text, words) = t.choose(0, tools).unwrap();
             assert_eq!((text.as_str(), words.len()), ("你", 1));
             assert!(t.is_empty());
+        })
+    }
+    #[test]
+    fn numbers_dates_pictures_and_english() {
+        with(|tools| {
+            let mut t = Typing { size: 9, ..Default::default() };
+            let mut first = |s: &str, n: usize| {
+                t.clear();
+                write(&mut t, s, tools);
+                t.choices.iter().take(n).map(|c| c.text.clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(first("v12+3", 2), ["15", "12+3=15"]);
+            assert!(first("v", 1).is_empty());
+            assert!(first("rq", 4)[1].contains('年'));
+            assert!(first("kaixin", 6).contains(&"😊".into()));
+            assert!(first("jiantou", 6).contains(&"→".into()));
+            assert_eq!(first("hello", 1), ["hello"]);
+            assert_eq!(first("women", 1), ["我们"]);
+            assert!(first("women", 9).iter().all(|c| c != "women"));
+        })
+    }
+    #[test]
+    fn double_pinyin_and_traditional() {
+        with(|tools| {
+            let tools = &Tools { double: "xiaohe", traditional: true, preferred: &[], ..*tools };
+            let mut t = Typing { size: 9, ..Default::default() };
+            write(&mut t, "xtxihjyu", tools);
+            assert_eq!(t.spelling(), "xue'xi'han'yu");
+            assert!(t.choices.iter().any(|c| c.text == "學習"), "{:?}", t.shown());
+            let i = t.choices.iter().position(|c| c.text == "學習").unwrap();
+            assert_eq!(t.choose(i, tools), None);
+            assert_eq!((t.letters.as_str(), t.choices[0].text.as_str()), ("hjyu", "漢語"));
+            let (text, words) = t.choose(0, tools).unwrap();
+            assert_eq!((text.as_str(), words[1].0[0].0.as_str()), ("學習漢語", "汉语"));
+            write(&mut t, "vs", tools);
+            assert!(!t.numbers());
+            assert_eq!(t.choices[0].text, "中");
         })
     }
     #[test]

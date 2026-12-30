@@ -14,6 +14,7 @@ mod editor;
 mod fill;
 mod glass;
 mod mixer;
+mod extras;
 mod ime;
 mod memory;
 mod pinyin;

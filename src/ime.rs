@@ -369,8 +369,12 @@ struct Way {
     edge: Edge,
 }
 impl Reader<'_> {
-    /// What can start at every letter.
-    fn sounds(&self, letters: &str, marks: u64) -> Vec<Vec<Sound>> {
+    /// How many syllables would be first letters only. 0: it is written out.
+    pub fn short(&self, letters: &str) -> usize {
+        self.sounds(letters, 0).1
+    }
+    /// What can start at every letter, and how many syllables have to be cut short.
+    fn sounds(&self, letters: &str, marks: u64) -> (Vec<Vec<Sound>>, usize) {
         let n = letters.len();
         let mut full: Vec<Vec<Sound>> = vec![vec![]; n];
         let mut short: Vec<Vec<Sound>> = vec![vec![]; n];
@@ -449,7 +453,7 @@ impl Reader<'_> {
                 }
             }
         }
-        full
+        (full, least)
     }
     /// Every word that can start here. Longer words than the letters say go to `longer`.
     #[allow(clippy::too_many_arguments)]
@@ -519,7 +523,7 @@ impl Reader<'_> {
         if n == 0 {
             return vec![];
         }
-        let sounds = self.sounds(&letters, marks);
+        let (sounds, _) = self.sounds(&letters, marks);
         let all = (0, self.dict.entries.len());
         // Edges by start and end.
         let mut first: Vec<Vec<Edge>> = vec![vec![]; n + 1];

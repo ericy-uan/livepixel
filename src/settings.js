@@ -91,7 +91,7 @@ function language(){
     const p=config.prefs;
     const entries=p.preferred.map(([input,text],i)=>`<div class="row">${field('prefs.preferred.'+i+'.0',input,'Pinyin or initials','maxlength="48"')}${ic('e72a')}${field('prefs.preferred.'+i+'.1',text,'First suggestion','maxlength="72"')}${iconButton('deleteWord:'+i,'e74d','Remove suggestion')}</div>`).join('');
     return header('Simplified Chinese','Type with the offline Pinyin dictionary. Win+Space stays free.')+
-      group(pref('pinyin','Switch languages with Caps Lock','Normal Caps Lock is disabled while this is on.')+pref('chinesePunctuation','Chinese punctuation','Hold Shift to use English punctuation.')+pref('matchPrefix','Suggest preferred words while typing'))+
+      group(pref('pinyin','Switch languages with Caps Lock','Normal Caps Lock is disabled while this is on.')+pref('chinesePunctuation','Chinese punctuation','Also with Shift: ？ ！ )+pref('matchPrefix','Suggest preferred words while typing'))+
       `<div class="tools"><h2>Preferred suggestions</h2>${btn('addWord','Add suggestion','e710')}</div>`+
       group(entries||'<div class="empty">Add a Pinyin spelling or initials and the word you want first.</div>')+
       '<h2>While Pinyin is on</h2>'+group(row('One Shift key','Lowercase English letters.','<kbd>Shift + A</kbd>')+row('Both Shift keys','Uppercase English letters.','<kbd>Left Shift + Right Shift + A</kbd>')+row('Select a word','Space accepts the first suggestion. Choose other suggestions by number.','<kbd>1 – 9</kbd>')+row('Keep the raw input','Press Esc to cancel a composition.','<kbd>Enter</kbd>'));
