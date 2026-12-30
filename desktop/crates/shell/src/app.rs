@@ -1793,6 +1793,7 @@ impl App {
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.st.chat.leave();
+                self.st.model_session = self.st.cfg.bar.ask.then(|| crate::ask::StartSession::open(self.st.cfg.bar.ask_model.clone()));
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
                 if self.st.cfg.search.recent {
@@ -2215,6 +2216,10 @@ impl App {
         }));
     }
     pub fn leave_start(&mut self) {
+        self.st.model_session = None;
+        self.clear_chat();
+    }
+    pub fn clear_chat(&mut self) {
         self.clear_countdown();
         self.st.chat.leave();
         self.st.drafts.insert(Field::Search, TextBox::default());

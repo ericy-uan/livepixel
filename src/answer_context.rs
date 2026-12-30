@@ -463,12 +463,46 @@ fn retrieve(q: Query, cancel: &Cancel) -> Option<Evidence> {
     None
 }
 
+// Small chat models can be unreliable on elementary arithmetic. Accept only
+// an entire two-operand expression or an operation on a prior numeric answer.
+// Never interpret code, multi-step expressions, dates, or units.
+fn calculate(text: &str, previous: Option<&str>) -> Option<i64> {
+    let text = text.trim().to_lowercase();
+    let expression = text.trim_end_matches(['.', '?', '？', '=']);
+    let expression = ["? give only the number", ". give only the number", "? just the number", "? answer only"]
+        .into_iter().find_map(|suffix| expression.strip_suffix(suffix)).unwrap_or(expression);
+    let expression = ["what is ", "what's ", "calculate ", "now ", "then "]
+        .into_iter().find_map(|prefix| expression.strip_prefix(prefix)).unwrap_or(expression).trim();
+    let arithmetic = |a: i64, op: &str, b: i64| match op {
+        "+" => a.checked_add(b),
+        "-" => a.checked_sub(b),
+        "*" => a.checked_mul(b),
+        "/" if a.checked_rem(b) == Some(0) => a.checked_div(b),
+        _ => None,
+    };
+    let follow_up = [("add ", "+"), ("subtract ", "-"), ("multiply by ", "*"), ("divide by ", "/")];
+    for (prefix, op) in follow_up {
+        if let Some(b) = expression.strip_prefix(prefix) {
+            return arithmetic(previous?.trim().parse().ok()?, op, b.trim().parse().ok()?);
+        }
+    }
+    let normalized = expression.replace(" multiplied by ", "*").replace(" divided by ", "/")
+        .replace(" times ", "*").replace(" plus ", "+").replace(" minus ", "-")
+        .replace(['×', 'x'], "*").replace('÷', "/");
+    let (at, op) = normalized.char_indices().find(|(pos,c)| *pos > 0 && "+-*/".contains(*c))?;
+    arithmetic(normalized[..at].trim().parse().ok()?, &op.to_string(), normalized[at+1..].trim().parse().ok()?)
+}
+
 pub fn prepare(messages: &mut [Value], online: bool, cancel: &Cancel, mut update: impl FnMut(References)) {
     let Some((system, rest)) = messages.split_first_mut() else { return };
-    let Some(last) = rest.last_mut() else { return };
+    let Some((last, history)) = rest.split_last_mut() else { return };
     let question = last["content"].as_str().unwrap_or_default().to_owned();
     let mut role = format!("{}\n{}", super::ROLE, calendar(unsafe { GetLocalTime() }));
-    if let Some(q) = lookup(&question) {
+    let previous = history.last().filter(|m| m["role"] == "assistant").and_then(|m| m["content"].as_str());
+    if let Some(result) = calculate(&question, previous) {
+        role.push_str(&format!("\nThe local calculator has evaluated the current question. The exact result is {result}. Respond with the exact result."));
+        last["content"] = Value::String(format!("{question}\nCalculator result: {result}"));
+    } else if let Some(q) = lookup(&question) {
         let mut refs = References::default();
         if matches!(&q, Query::Weather(place) if place.is_empty()) {
             refs.note = "Specify a city for weather".into();
@@ -503,6 +537,16 @@ pub fn prepare(messages: &mut [Value], online: bool, cancel: &Cancel, mut update
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arithmetic_only_grounds_unambiguous_integer_requests() {
+        assert_eq!(calculate("What is 17 times 13? Give only the number.", None), Some(221));
+        assert_eq!(calculate("Now add 9. Give only the number.", Some("221")), Some(230));
+        assert_eq!(calculate("18÷3", None), Some(6));
+        assert_eq!(calculate("8 × 9", None), Some(72));
+        for s in ["31/12/2026", "1 / 0", "1 / 3", "add 9", "20+7*10", "Add 5 files", "9223372036854775807+1"] {
+            assert_eq!(calculate(s, None), None, "{s}");
+        }
+    }
     #[test]
     fn clock_uses_the_local_day_and_does_not_need_a_connection() {
         let time =

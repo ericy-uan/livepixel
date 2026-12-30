@@ -430,6 +430,7 @@ pub struct State {
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
+    pub model_session: Option<crate::ask::StartSession>,
     pub chat: crate::ask::Chat,
     pub countdown: crate::ask::Countdown,
 
@@ -521,6 +522,7 @@ impl State {
             wallpapers: vec![],
             recent: vec![],
             timer: None,
+            model_session: None,
             chat: Default::default(),
             countdown: Default::default(),
             tab: Tab::Stash,

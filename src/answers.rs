@@ -1,5 +1,7 @@
 //! Inference runs through Ollama on loopback. Cloud-backed models are refused.
 //! Optional information lookups use fixed public providers in a separate module.
+#[path = "local_model.rs"]
+pub mod local_model;
 #[path = "answer_context.rs"]
 pub mod context;
 #[path = "conversation_store.rs"]
@@ -126,8 +128,10 @@ pub struct Chat {
     pub exchanges: Vec<Exchange>,
     /// The number of the answer that is on its way.
     pub waiting: Option<u64>,
+    pub loading: Option<u8>,
 }
 pub enum Part {
+    Loading(u8),
     Model(String),
     References(context::References),
     Text(String),
@@ -165,6 +169,7 @@ impl Chat {
         if self.exchanges.len() > 40 {
             self.exchanges.remove(0);
         }
+        self.loading = None;
         self.cancel = Cancel::default();
         let n = NEXT.fetch_add(1, SeqCst) + 1;
         (self.open, self.waiting) = (true, Some(n));
@@ -183,6 +188,7 @@ impl Chat {
         (n, seen)
     }
     pub fn stop(&mut self) {
+        self.loading = None;
         if self.waiting.take().is_some() {
             self.cancel.stop();
         }
@@ -194,18 +200,21 @@ impl Chat {
         }
         let Some(e) = self.exchanges.last_mut() else { return false };
         match part {
+            Part::Loading(p) => self.loading = (p < 100).then_some(p),
             Part::Model(name) => e.model = name,
             Part::References(r) => e.references = r,
             Part::Text(t) => e.answer.push_str(&t),
             Part::Measured(m) => e.timing = m,
             Part::Done => {
                 self.waiting = None;
+                self.loading = None;
                 if shown(&e.answer).is_empty() {
                     e.failed = Some("The model returned no answer.".into());
                 }
             }
             Part::Failed(why) => {
                 self.waiting = None;
+                self.loading = None;
                 e.failed = Some(why);
             }
         }
@@ -412,7 +421,7 @@ fn choose(list: &Value, wanted: &str) -> Said<String> {
         .ok_or_else(|| format!("{wanted} is unavailable. Choose an installed local chat model in LivePixel Settings."))
 }
 fn chat_request(model: &str, messages: Vec<Value>) -> Value {
-    let mut ask = json!({"model": model, "messages": messages, "stream": true, "logprobs": true, "keep_alive": "5m", "options": {"num_predict": 900}});
+    let mut ask = json!({"model": model, "messages": messages, "stream": true, "logprobs": true, "keep_alive": local_model::KEEP_ALIVE, "options": {"num_ctx": 4096, "num_predict": 900}});
     if model.starts_with("qwen3.5:") || model.starts_with("lfm3:") {
         // Start needs the first visible word quickly. Bound the cache on laptop GPUs.
         ask["think"] = json!(false);
@@ -425,13 +434,17 @@ fn metadata(path: &str, body: Option<&Value>) -> Said<Value> {
     serde_json::from_reader(r.take(4 << 20)).map_err(|_| "Could not read the local model details from Ollama.".into())
 }
 fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
-    let model = choose(&metadata("/api/tags", None)?, wanted)?;
+    let tags = metadata("/api/tags", None)?;
+    let model = choose(&tags, wanted)?;
     // Check the resolved model too. A local-looking alias can refer to a cloud model.
     check_model(&model)?;
     emit(Part::Model(model.clone()));
     if cancel.stopped() {
         return Ok(());
     }
+    let lease = local_model::Lease::acquire(&model, &tags)?;
+    lease.wait(cancel, &mut emit)?;
+    if cancel.stopped() { return Ok(()); }
     context::prepare(&mut messages, online, cancel, |refs| emit(Part::References(refs)));
     if cancel.stopped() { return Ok(()); }
     let mut ask = chat_request(&model, messages);

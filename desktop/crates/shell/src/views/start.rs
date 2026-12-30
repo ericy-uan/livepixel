@@ -160,7 +160,7 @@ fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
     if st.chat.waiting.is_some() {
         let stop = ui.button(controls.cut_right(72.0), None, "Stop", Kind::Normal, Act::ChatStop);
         if let Some(turn) = st.chat.exchanges.last() {
-            stop.detail = turn.timing.label(true);
+            stop.detail = st.chat.loading.map(loading_label).unwrap_or_else(|| turn.timing.label(true));
         }
     } else {
         ui.button(controls.cut_right(108.0), Some(g::ADD), "New chat", Kind::Normal, Act::ChatNew);
@@ -176,6 +176,10 @@ fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
 }
 const GAP: f32 = 12.0;
 const INSET: f32 = 15.0;
+fn loading_label(percent: u8) -> String {
+    if percent == 0 { "Loading model   ·   0%".into() }
+    else { format!("Loading model   ·   ≈{percent}%") }
+}
 struct ExchangeLayout {
     said: String,
     question: Rect,
@@ -191,7 +195,7 @@ fn exchange(ui: &Ui, i: usize, w: f32, threaded: bool) -> ExchangeLayout {
     if let Some(why) = &e.failed {
         said = if said.is_empty() { why.clone() } else { format!("{said}\n\n{why}") };
     } else if said.is_empty() {
-        said = if waiting { e.timing.label(true) } else { "Stopped.".into() };
+        said = if waiting { chat.loading.map(loading_label).unwrap_or_else(|| e.timing.label(true)) } else { "Stopped.".into() };
     }
     let limit = w - 4.0;
     let qw = if threaded { (ui.p.measure(&e.question, 14.0, 400) + 2.0 * INSET + 2.0).max(46.0).min(w * 0.76) } else { limit };
@@ -266,7 +270,14 @@ fn talk(ui: &mut Ui) {
                 target.tip = Some(title);
             }
         }
-        if !crate::ask::shown(&e.answer).is_empty() {
+        if let Some(percent) = st.chat.loading.filter(|_| item.waiting) {
+            let track = rect(r.x + INSET, r.bottom() - 21.0, r.w - 2.0 * INSET, 6.0);
+            ui.p.fill(track, 3.0, c.text.alpha(0.12));
+            if percent > 0 {
+                let fill = rect(track.x, track.y, track.w * f32::from(percent) / 100.0, track.h);
+                ui.p.fill_gradient(fill, 3.0, &[(0.0, c.text.alpha(0.5)), (1.0, c.text.alpha(0.92))], true);
+            }
+        } else if !crate::ask::shown(&e.answer).is_empty() {
             let line = rect(r.x + INSET, r.bottom() - 30.0, r.w - 61.0, 22.0);
             ui.text(&e.timing.label(item.waiting), line, 11.5, 400, c.dim);
             ui.icon_button(rect(r.right() - 38.0, r.bottom() - 34.0, 30.0, 30.0), g::COPY, "Copy answer", Act::Copy(crate::ask::shown(&e.answer)));

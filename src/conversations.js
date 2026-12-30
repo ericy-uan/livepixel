@@ -70,14 +70,19 @@ const conversations=(()=>{
     function turnNode(t,i){
         const entry=document.createElement('article');
         entry.className='chatExchange';
-        entry.innerHTML='<div class="chatUser"></div><div class="chatReply"><div class="answerText"></div><div class="chatSources"></div>'+
+        entry.innerHTML='<div class="chatUser"></div><div class="chatReply"><div class="answerText"></div><progress class="chatLoad" max="100" aria-label="Loading model" hidden></progress><div class="chatSources"></div>'+
             '<div class="chatStats"><span></span><button class="copyChat" aria-label="Copy answer" title="Copy answer" data-copy="'+i+'">'+ic('copy')+'</button></div></div>';
         entry.querySelector('.chatUser').textContent=t.question;
         updateTurn(entry,t);
         return entry;
     }
     function updateTurn(entry,t){
-        entry.querySelector('.answerText').textContent=t.answer||t.failed||(t.pending?timing(t.timing,true):'Stopped.');
+        const progress=entry.querySelector('.chatLoad');
+        progress.hidden=!(t.pending&&Number.isFinite(t.loading)&&t.loading<100);
+        if(!progress.hidden)progress.value=t.loading;
+        entry.querySelector('.answerText').textContent=progress.hidden?
+            (t.answer||t.failed||(t.pending?timing(t.timing,true):'Stopped.')):
+            'Loading model   ·   '+(t.loading?'≈':'')+t.loading+'%';
         entry.querySelector('.chatStats span').textContent=t.answer?(t.model?t.model+'   ·   ':'')+timing(t.timing,t.pending):'';
         entry.querySelector('.copyChat').hidden=!t.answer;
         const sources=entry.querySelector('.chatSources');
@@ -181,6 +186,7 @@ const conversations=(()=>{
         if(m.text)turn.answer+=m.text;
         if(m.model)turn.model=m.model;
         if(m.references)turn.references=m.references;
+        if(Number.isFinite(m.loading))turn.loading=m.loading;
         if(m.timing)turn.timing=m.timing;
         if(active()){
             const log=$('conversationLog');

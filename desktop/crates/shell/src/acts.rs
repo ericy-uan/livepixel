@@ -176,7 +176,7 @@ impl App {
                 }
             }
             Act::SearchAgain | Act::ChatNew => {
-                self.leave_start();
+                self.clear_chat();
                 self.set_field(Some(Field::Search));
                 self.dirty |= topic::SEARCH | topic::EDIT | topic::VIEW;
             }

@@ -108,6 +108,7 @@ impl Bridge {
                     job.run(|part| {
                         let mut message = json!({"event":"answer","thread":thread,"run":token});
                         match part {
+                            Part::Loading(percent) => message["loading"] = json!(percent),
                             Part::Model(name) => message["model"] = json!(name),
                             Part::References(r) => message["references"] = json!(r),
                             Part::Text(s) => message["text"] = json!(s),
