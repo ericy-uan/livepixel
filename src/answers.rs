@@ -655,7 +655,7 @@ fn plain(why: String) -> String {
     let long = ["context size", "context length"].iter().any(|s| why.contains(s));
     if long { TOO_LONG.into() } else { why }
 }
-/// One request to a model that is ready, up to its last word.
+/// One request to a model that is ready, up to its last word. If the runner fails, Ollama takes over.
 fn converse(cancel: &Cancel, lease: &Lease, ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let Some(runner) = lease.runner() else { return hear(cancel, None, ask, since, emit) };
     let mut silent = true;
