@@ -70,6 +70,7 @@ Caps Lock switches between English and Simplified Chinese. Everything works offl
 - `v` starts numbers, sums and dates: `v123` offers 一百二十三 and 壹佰贰拾叁元整, `v3*(4+5)` offers 27, `v2026-12-30` offers 2026年12月30日. `rq`, `sj` and `xq` stand for today's date, the time and the weekday.
 - Pictures and symbols appear beside words such as 开心 or 箭头, and everyday English words beside their letters.
 - Double Pinyin (Xiaohe, Ziranma, Microsoft, Sogou), sounds that you do not tell apart (z and zh, an and ang and more) and traditional characters are optional.
+- Click a word to take it, scroll over the box to turn the page. It can show 3 to 9 words, in a row or as a list, and be larger or smaller.
 - `'` separates syllables: `xi'an` is 西安, not 先.
 
 | Key | While typing Pinyin |

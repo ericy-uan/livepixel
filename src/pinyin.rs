@@ -1,6 +1,6 @@
 //! Local composition. English typing goes straight to Windows. Nothing typed is logged or sent anywhere.
 //! Chosen Chinese words are remembered on this computer, unless the setting is off or it is a password.
-use crate::{draw::*, editor, glass::Shape, extras, ime::{Dictionary, Mix}, memory::{self, Memory}, shell, shortcuts, typing::{Tools, Typing}};
+use crate::{draw::*, editor, glass::Shape, candidates::{Plan, Spot}, extras, ime::{Dictionary, Mix}, memory::{self, Memory}, shell, shortcuts, typing::{Tools, Typing}};
 use livepixel::Prefs;
 use std::{
     cell::{Cell, RefCell},
@@ -38,6 +38,8 @@ thread_local! {
     static SHIFT:Cell<bool>=const{Cell::new(true)};
     static ALONE:Cell<Option<Instant>>=const{Cell::new(None)};
     static CAPS_DOWN:Cell<bool>=const{Cell::new(false)};
+    /// Mouse messages of the box, in its own pixels.
+    static MOUSE:RefCell<Vec<(u32,i32,i32)>>=const{RefCell::new(Vec::new())};
     static PENDING:RefCell<VecDeque<(HWND,HWND,Key)>>=const{RefCell::new(VecDeque::new())};
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -298,6 +300,21 @@ fn tools<'a>(dict: &'a Dictionary, memory: &'a Memory, mix: &'a Mix, p: &'a Pref
     Tools { dict, memory, mix, preferred: &p.preferred, ahead: p.match_prefix, signs: p.symbols, traditional: p.traditional, double: &p.double_pinyin }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let at = |l: LPARAM| ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
+    match m {
+        // The program that is written in keeps the keyboard.
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE | WM_LBUTTONUP => {
+            let (x, y) = at(l);
+            MOUSE.with_borrow_mut(|q| q.push((m, x, y)));
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            MOUSE.with_borrow_mut(|q| q.push((m, (w.0 >> 16) as i16 as i32, 0)));
+            return LRESULT(0);
+        }
+        _ => {}
+    }
     DefWindowProcW(h, m, w, l)
 }
 #[derive(Default)]
@@ -316,6 +333,11 @@ pub struct Chinese {
     /// When the words that may come next go away.
     until: Option<Instant>,
     focus: Option<(HWND, HWND)>,
+    plan: Plan,
+    scale: f32,
+    over: Option<Spot>,
+    list: bool,
+    zoom: f32,
     shape: Shape,
     back: crate::backing::Backing,
     /// Where the composition began. It stays there, so the box does not wander while typing.
@@ -325,7 +347,9 @@ pub struct Chinese {
 impl Chinese {
     pub unsafe fn configure(&mut self, owner: HWND, prefs: &Prefs) -> bool {
         self.cancel();
-        self.typing.size = 9;
+        self.typing.size = prefs.choices as usize;
+        self.list = prefs.choices_list;
+        self.zoom = prefs.choices_scale as f32 / 100.;
         PUNCT.set(prefs.chinese_punctuation);
         SHIFT.set(prefs.shift_switch);
         WRITTEN.set(prefs.double_pinyin.is_empty());
@@ -378,6 +402,7 @@ impl Chinese {
         HALF.set(false);
         self.typing.clear();
         self.focus = None;
+        self.over = None;
         self.anchor = None;
         self.back.hide();
         if !self.hwnd.is_invalid() {
@@ -395,14 +420,14 @@ impl Chinese {
                 hInstance: m.into(),
                 lpfnWndProc: Some(proc),
                 lpszClassName: CLASS,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 ..Default::default()
             });
             let Ok(h) = CreateWindowExW(
                 WS_EX_LAYERED
                     | WS_EX_NOACTIVATE
                     | WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TRANSPARENT,
+                    | WS_EX_TOOLWINDOW,
                 CLASS,
                 w!("Pinyin"),
                 WS_POPUP,
@@ -436,62 +461,16 @@ impl Chinese {
             y: place.bottom,
         };
         let (r, scale) = editor::monitor(anchor);
-        let batch = self
-            .typing
-            .shown()
-            .iter()
-            .map(|c| c.text.clone())
-            .collect::<Vec<_>>();
-        let widths = batch
-            .iter()
-            .map(|s| 28. + 16. * s.chars().count().min(8) as f32)
-            .collect::<Vec<_>>();
-        let width = (widths.iter().sum::<f32>() + 24.).clamp(236., 908.);
-        let scale = scale.min((r.right - r.left - 8) as f32 / width);
-        let (w, h) = ((width * scale).round() as i32, (74. * scale).round() as i32);
-        let Some(c) = brush.surface(width, 74., scale) else {
+        self.plan = Plan::new(&self.typing, self.list, |s, px, f| brush.measure(s, px, f));
+        let (width, height) = (self.plan.w, self.plan.h);
+        let scale = (scale * self.zoom).min((r.right - r.left - 8) as f32 / width);
+        self.scale = scale;
+        let (w, h) = ((width * scale).round() as i32, (height * scale).round() as i32);
+        let Some(c) = brush.surface(width, height, scale) else {
             return;
         };
-        c.pill(width, 74.);
-        c.text(&(self.typing.done() + &self.typing.spelling()), 22., 20., width - 104., 14., BOLD, INK, false);
-        c.text(
-            &format!(
-                "{}/{}",
-                self.typing.page() + 1,
-                self.typing.pages()
-            ),
-            width - 78.,
-            20.,
-            54.,
-            11.,
-            REG,
-            DIM,
-            true,
-        );
-        let mut x = 12.;
-        let step = (width - 24.) / widths.iter().sum::<f32>().max(1.);
-        if batch.is_empty() {
-            c.text(
-                "Enter keeps the letters",
-                22.,
-                50.,
-                205.,
-                13.,
-                REG,
-                DIM,
-                false,
-            );
-        }
-        for (i, word) in batch.iter().enumerate() {
-            let len = widths[i] * step.clamp(0.45, 1.35);
-            if i + self.typing.page() * 9 == self.typing.at {
-                c.lens(x, 34., len, 30., 15.)
-            }
-            c.text(&(i + 1).to_string(), x + 3., 48., 15., 11., REG, DIM, true);
-            c.text(word, x + 18., 48., len - 19., 15., BOLD, INK, false);
-            x += len;
-        }
-        self.shape.sync(self.hwnd, width, 74., scale);
+        self.plan.paint(&c, &self.typing, self.over);
+        self.shape.sync(self.hwnd, width, height, scale);
         let pos = POINT {
             x: (anchor.x - 10).clamp(r.left, (r.right - w).max(r.left)),
             y: if anchor.y + 6 + h <= r.bottom {
@@ -503,15 +482,47 @@ impl Chinese {
         if c.present(self.hwnd, pos) {
             shell::top(self.hwnd);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            self.back.place(self.hwnd, pos, (width, 74.), 37., scale);
+            self.back.place(self.hwnd, pos, (width, height), (height / 2.).min(crate::glass::RADIUS), scale);
             self.back.under(self.hwnd);
         }
     }
+    unsafe fn under_mouse(&self) -> bool {
+        !self.hwnd.is_invalid() && WindowFromPoint(shell::cursor()) == self.hwnd
+    }
+    /// A click takes a word, the wheel turns the page.
+    unsafe fn mouse(&mut self, brush: &Painter) {
+        let events = MOUSE.take();
+        let Some((window, focus)) = self.focus.filter(|_| !self.typing.is_empty()) else { return };
+        let mut over = self.over.filter(|_| self.under_mouse());
+        for (m, x, y) in events {
+            let key = if m == WM_MOUSEWHEEL {
+                Some(Key::Page(x < 0))
+            } else {
+                over = self.plan.hit(x as f32 / self.scale, y as f32 / self.scale);
+                match over.filter(|_| m == WM_LBUTTONUP) {
+                    Some(Spot::Word(i)) => Some(Key::Select(i)),
+                    Some(Spot::Back) => Some(Key::Page(false)),
+                    Some(Spot::Next) => Some(Key::Page(true)),
+                    None => None,
+                }
+            };
+            if let Some(key) = key {
+                PENDING.with_borrow_mut(|q| q.push_back((window, focus, key)))
+            }
+        }
+        if over != self.over {
+            self.over = over;
+            if let Some(g) = context() {
+                self.show(&g, brush)
+            }
+        }
+    }
     pub unsafe fn tick(&mut self, prefs: &Prefs, brush: &Painter) -> Option<&'static str> {
+        self.mouse(brush);
         if self.focus.is_some_and(|(h, f)| {
             GetForegroundWindow() != h
                 || context().is_none_or(|g| g.hwndFocus != f)
-                || GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0
+                || GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 && !self.under_mouse()
         }) {
             self.cancel()
         }

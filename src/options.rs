@@ -61,6 +61,11 @@ pub struct Prefs {
     /// Two keys for each syllable: xiaohe, ziranma, microsoft or sogou. Empty: written out.
     pub double_pinyin: String,
     pub traditional: bool,
+    /// Choices on a page.
+    pub choices: u8,
+    /// One below the other.
+    pub choices_list: bool,
+    pub choices_scale: u16,
     /// Pictures and symbols beside the words they stand for.
     pub symbols: bool,
     pub preferred: Vec<(String, String)>,
@@ -139,6 +144,9 @@ impl Default for Prefs {
             mixed_sounds: Vec::new(),
             double_pinyin: String::new(),
             traditional: false,
+            choices: 7,
+            choices_list: false,
+            choices_scale: 100,
             symbols: true,
             preferred: Vec::new(),
             bar_scale: 100,
@@ -196,6 +204,8 @@ impl Prefs {
             seen.push(s.clone());
             new
         });
+        self.choices = self.choices.clamp(3, 9);
+        self.choices_scale = self.choices_scale.clamp(80, 160);
         self.blocked_keys.retain(|k| BLOCKABLE.contains(&k.as_str()));
         self.ai_model.retain(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
         self

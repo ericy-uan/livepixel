@@ -5,6 +5,7 @@ mod backing;
 mod behind;
 mod bubble;
 mod capture;
+mod candidates;
 mod caret;
 mod clock;
 mod coolicons;

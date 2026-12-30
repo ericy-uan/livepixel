@@ -38,6 +38,10 @@ impl Tools<'_> {
     }
 }
 impl Typing {
+    #[cfg(test)]
+    pub fn sized(size: usize) -> Self {
+        Self { size, ..Default::default() }
+    }
     pub fn is_empty(&self) -> bool {
         self.letters.is_empty() && self.picked.is_empty() && !self.ahead
     }

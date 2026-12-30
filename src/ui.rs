@@ -1660,6 +1660,7 @@ fn render_fixtures() {
         {
             let paint = Painter::new();
             crate::fill::fixture(&paint);
+            crate::candidates::fixture(&paint);
             let mut m = Model::new();
             let now = Instant::now();
             let sum = |tokens, cost| crate::usage::Sum { tokens, cost, more: false };

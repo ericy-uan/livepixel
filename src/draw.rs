@@ -404,6 +404,12 @@ impl Painter {
             }
         }
     }
+    /// How wide a line of text is.
+    pub fn measure(&self, s: &str, px: f32, font: usize) -> f32 {
+        let data: Vec<u16> = s.encode_utf16().collect();
+        let about = || s.chars().map(|c| if c as u32 > 0x2e80 { px } else { px * 0.56 }).sum();
+        self.glyphs.as_ref().and_then(|g| g.measure(&data, px, font)).unwrap_or_else(about)
+    }
     pub fn surface(&self, w: f32, h: f32, scale: f32) -> Option<Canvas<'_>> {
         unsafe {
             let size = SIZE {
@@ -913,6 +919,9 @@ impl Canvas<'_> {
         if !self.direct(&data, x, cy, w, px, font, color, center, None) {
             self.plain(&data, x, cy, w, px, font, color, center)
         }
+    }
+    pub fn measure(&self, s: &str, px: f32, font: usize) -> f32 {
+        self.painter.measure(s, px, font)
     }
     /// Text that ends at `right`.
     #[allow(clippy::too_many_arguments)]

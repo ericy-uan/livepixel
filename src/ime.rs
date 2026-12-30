@@ -633,13 +633,15 @@ impl Reader<'_> {
             }
         };
         let mut sentences = sentences.into_iter();
+        let mut close = i32::MAX;
         if let Some((cost, s)) = sentences.next() {
+            close = cost + 16_000;
             if best.is_none_or(|b| cost < b) {
                 add(s)
             } else if let Some(e) = whole.first() {
                 add(self.single(e, &letters, n));
                 // The joined one is still offered, unless it is far fetched.
-                if best.is_some_and(|b| cost < b + 60_000) {
+                if best.is_some_and(|b| cost < b + 20_000) {
                     add(s)
                 }
             }
@@ -648,7 +650,7 @@ impl Reader<'_> {
             add(self.single(e, &letters, n))
         }
         if best.is_none() {
-            sentences.take(2).for_each(|(_, s)| add(s))
+            sentences.take_while(|s| s.0 < close).take(2).for_each(|(_, s)| add(s))
         }
         longer.sort_unstable_by_key(|l| l.0);
         for (_, e, cuts) in longer.into_iter().take(if best.is_some() { 3 } else { 5 }) {
