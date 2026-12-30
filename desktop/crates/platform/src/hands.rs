@@ -323,6 +323,28 @@ fn arrived(before: &[wins::Win], now: &[wins::Win], name: &str, owner: &str, fro
     now.iter().find(|w| named(w)).filter(|w| waited > 900 && w.hwnd == front || waited > 4000).map(|w| w.hwnd)
 }
 
+/// The program web pages open in. Empty if Windows does not say.
+fn browser() -> String {
+    use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE};
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    let r = unsafe { AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, w!("https"), w!("open"), Some(PWSTR(path.as_mut_ptr())), &mut len) };
+    if r.is_ok() { file_stem(&String::from_utf16_lossy(&path[..(len as usize).saturating_sub(1)])) } else { String::new() }
+}
+/// If a web page has opened in the window in front. `was`: the one in front before. A browser that takes
+/// long must not leave what is typed next to the document that is still in front.
+fn browsed(now: &[wins::Win], browser: &str, was: isize, front: isize, waited: u64) -> bool {
+    let Some(w) = now.iter().find(|w| w.hwnd == front) else { return false };
+    match (!browser.is_empty() && file_stem(&w.exe).eq_ignore_ascii_case(browser), front != was) {
+        (true, true) => true,
+        // It was in front already, and only gets another tab.
+        (true, false) => waited > 1200,
+        // Some sites belong to an app.
+        (false, true) => waited > 2500,
+        (false, false) => false,
+    }
+}
+
 pub struct Hands {
     apps: Vec<(String, String)>,
     /// The window that is being worked in.
@@ -418,9 +440,6 @@ impl Hands {
             }
         }
     }
-    fn known(&self) -> HashSet<isize> {
-        self.others().iter().map(|w| w.hwnd).collect()
-    }
     fn show(&mut self, target: &str, name: &str, owner: &str) -> Said<String> {
         let before = self.others();
         if !util::open(target) {
@@ -429,25 +448,22 @@ impl Hands {
         self.arrive(&before, name, owner, 9000)
     }
     fn browse(&mut self, url: &str) -> Said<String> {
-        let front = wins::foreground();
-        let known = self.known();
+        let (was, browser) = (wins::foreground(), browser());
         if !util::open(url) {
             return Err("The browser could not be opened.".into());
         }
         let since = Instant::now();
         while since.elapsed() < Duration::from_secs(9) {
             self.rest(200)?;
-            let f = wins::foreground();
-            if let Some(w) = self.others().into_iter().find(|w| w.hwnd == f) {
-                // A browser that was in front already only gets another tab.
-                if !known.contains(&f) || f != front || since.elapsed() > Duration::from_millis(1200) {
-                    self.take(w.hwnd)?;
-                    self.rest(900)?;
-                    return Ok(format!("In front: {}", self.called()));
-                }
+            let front = wins::foreground();
+            if browsed(&self.others(), &browser, was, front, since.elapsed().as_millis() as u64) {
+                self.take(front)?;
+                self.rest(900)?;
+                return Ok(format!("In front: {}", self.called()));
             }
         }
-        Ok("The page was handed to the browser.".into())
+        self.target = 0;
+        Ok("The page was handed to the browser, which is not in front.".into())
     }
 
     /// Carry out one step. What comes back is for the model and for the user.
@@ -1021,6 +1037,19 @@ mod tests {
         assert_eq!(arrived(&before, &with(&[win(6, "下载", "explorer", "")]), "Downloads", "explorer", 1, 150), Some(6), "a folder with a translated name");
         assert_eq!(arrived(&before, &before, "Inbox", "", 1, 1000), Some(1), "it was open already");
         assert_eq!(arrived(&before, &before, "Inbox", "", 2, 1000), None);
+    }
+    #[test]
+    fn a_page_is_never_looked_for_in_what_was_in_front() {
+        let win = |hwnd, exe: &str| wins::Win { hwnd, title: String::new(), aumid: String::new(), exe: format!("C:\\x\\{exe}.exe"), pid: 1, minimized: false, monitor: 0 };
+        let now = [win(1, "winword"), win(2, "Chrome"), win(3, "spotify")];
+        let at = |was, front, waited| browsed(&now, "chrome", was, front, waited);
+        assert!(!at(1, 1, 8000), "the document that was in front");
+        assert!(at(1, 2, 200), "the browser came");
+        assert!(!at(2, 2, 800) && at(2, 2, 1300), "another tab");
+        assert!(!at(1, 3, 800) && at(1, 3, 2600), "an app for this site");
+        assert!(!at(1, 9, 8000), "a window of Windows itself");
+        assert!(!browsed(&now, "", 1, 1, 8000) && browsed(&now, "", 1, 2, 2600), "a browser nobody knows");
+        assert!(!browser().contains(['\\', '.']));
     }
     #[test]
     fn volume_goes_where_it_was_asked_to() {
