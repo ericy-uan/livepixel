@@ -50,6 +50,8 @@ pub const REG: usize = 0;
 pub const BOLD: usize = 1;
 pub const ICON: usize = 2;
 const HAN: usize = 3;
+/// So many texts are kept at most, a few KB each.
+const KEPT: usize = 300;
 type Sheet = ((i32, i32, u32, u32, bool, bool, u64), std::rc::Rc<Vec<u32>>);
 // Lighting is worked out once for each size. Only an animation needs new ones.
 thread_local! {static SHEETS:std::cell::RefCell<Vec<Sheet>>=const{std::cell::RefCell::new(vec![])};}
@@ -164,6 +166,8 @@ pub struct Cover {
     _stream: IStream,
     data: Arc<Vec<u8>>,
     src: (i32, i32, i32),
+    /// As it was drawn before: size, scale and where in a pixel.
+    prints: RefCell<Vec<((u32, u32, u8, u8), Print)>>,
     /// The colours it is known by. None for a grey one.
     pub tones: Option<[livepixel_shapes::color::Color; 2]>,
 }
@@ -195,7 +199,7 @@ impl Cover {
                 return None;
             }
             let src = (((w - size) / 2) as i32, ((h - size) / 2) as i32, size as i32);
-            Some(Self { image: image.cast(), _stream: stream, data: bytes.clone(), src, tones: tones(image.cast(), src) })
+            Some(Self { image: image.cast(), _stream: stream, data: bytes.clone(), src, prints: Default::default(), tones: tones(image.cast(), src) })
         });
     }
 }
@@ -221,6 +225,61 @@ unsafe fn tones(image: *mut GpImage, (x, y, size): (i32, i32, i32)) -> Option<[l
     }
     livepixel_shapes::color::pair(&px)
 }
+/// Something drawn once and kept, cut to where there is ink. Premultiplied BGRA.
+struct Print {
+    /// From the whole pixel its place begins in.
+    at: (i32, i32),
+    wide: usize,
+    px: Vec<[u8; 4]>,
+}
+impl Print {
+    fn cut(px: &[[u8; 4]], wide: usize, (x, y): (i32, i32)) -> Self {
+        let inked = |p: &[u8; 4]| p[3] != 0;
+        let rows: Vec<_> = px.chunks_exact(wide.max(1)).collect();
+        let top = rows.iter().position(|r| r.iter().any(inked)).unwrap_or(rows.len());
+        let bottom = rows.iter().rposition(|r| r.iter().any(inked)).map_or(top, |i| i + 1);
+        let rows = &rows[top..bottom];
+        let left = rows.iter().filter_map(|r| r.iter().position(inked)).min().unwrap_or(0);
+        let right = rows.iter().filter_map(|r| r.iter().rposition(inked)).max().map_or(left, |i| i + 1);
+        Self {
+            at: (x + left as i32, y + top as i32),
+            wide: right - left,
+            px: rows.iter().flat_map(|r| &r[left..right]).copied().collect(),
+        }
+    }
+}
+/// The whole pixel before `v`, and how far on from there it is, in steps too small to see.
+fn whole(v: f32) -> (i32, u8) {
+    let steps = (v * 64.).round() as i32;
+    (steps.div_euclid(64), steps.rem_euclid(64) as u8)
+}
+/// Keeps what is asked for again and again. Numbers that come and go would pile up, so once the first half is
+/// full, whatever nobody has asked for since it was last full goes.
+struct Kept<K, V>([HashMap<K, V>; 2]);
+impl<K, V> Default for Kept<K, V> {
+    fn default() -> Self {
+        Self([HashMap::new(), HashMap::new()])
+    }
+}
+impl<K: Eq + std::hash::Hash, V: Clone> Kept<K, V> {
+    fn get(&mut self, key: &K) -> Option<V> {
+        if let Some(v) = self.0[0].get(key) {
+            return Some(v.clone());
+        }
+        let (key, v) = self.0[1].remove_entry(key)?;
+        self.put(key, v.clone());
+        Some(v)
+    }
+    fn put(&mut self, key: K, v: V) {
+        if self.0[0].len() >= KEPT / 2 {
+            self.0.swap(0, 1);
+            self.0[0].clear()
+        }
+        self.0[0].insert(key, v);
+    }
+}
+/// Text, its size, font, colour, whether it is centred, its width, the scale, and where in a pixel it starts.
+type Words = (Vec<u16>, u32, usize, u32, bool, u32, u32, u8, u8);
 /// Where and how one layout goes into a memory DC.
 struct Spot {
     dc: HDC,
@@ -243,6 +302,9 @@ struct Glyphs {
     /// Small text, large text, icons, Chinese.
     faces: [PCWSTR; 4],
     formats: RefCell<HashMap<(u32, usize, bool, bool), IDWriteTextFormat>>,
+    /// Drawing a word takes a hundred times as long as putting it there again, and most of them stay.
+    prints: RefCell<Kept<Words, std::rc::Rc<Print>>>,
+    widths: RefCell<Kept<(Vec<u16>, u32, usize), f32>>,
     #[cfg(test)]
     drawn: Cell<usize>,
 }
@@ -278,6 +340,8 @@ impl Glyphs {
                 tabular,
                 faces,
                 formats: Default::default(),
+                prints: Default::default(),
+                widths: Default::default(),
                 #[cfg(test)]
                 drawn: Default::default(),
             })
@@ -355,10 +419,64 @@ impl Glyphs {
         }
     }
     fn measure(&self, text: &[u16], px: f32, font: usize) -> Option<f32> {
+        let key = (text.to_vec(), px.to_bits(), font);
+        if let Some(w) = self.widths.borrow_mut().get(&key) {
+            return Some(w);
+        }
         let layout = self.layout(text, px, font, false, 1e5).ok()?;
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut m).ok()? };
+        self.widths.borrow_mut().put(key, m.widthIncludingTrailingWhitespace);
         Some(m.widthIncludingTrailingWhitespace)
+    }
+    /// A line of text whose layout starts at this place in pixels, and the whole pixel it is to be put at.
+    #[allow(clippy::too_many_arguments)]
+    fn print(&self, text: &[u16], px: f32, font: usize, color: u32, center: bool, w: f32, scale: f32, (x, y): (f32, f32)) -> Option<((i32, i32), std::rc::Rc<Print>)> {
+        let ((x, fx), (y, fy)) = (whole(x), whole(y));
+        let key = (text.to_vec(), px.to_bits(), font, color, center, w.to_bits(), scale.to_bits(), fx, fy);
+        if let Some(p) = self.prints.borrow_mut().get(&key) {
+            return Some(((x, y), p));
+        }
+        let layout = self.layout(text, px, font, center, w).ok()?;
+        // Letters may lean out of their box a little.
+        let lean = (px * 0.75 * scale).ceil() as i32 + 1;
+        let (wide, tall) = ((w * scale).ceil() as i32 + 2 * lean, (4. * px * scale).ceil() as i32 + 1);
+        let part = |shift: u32| ((color >> shift) & 255) as f32 / 255.;
+        let px = unsafe {
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: wide,
+                    biHeight: -tall,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let dib = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, dib.into());
+            let done = self.draw(&layout, &Spot {
+                dc,
+                area: RECT { left: 0, top: 0, right: wide, bottom: tall },
+                scale,
+                moved: (lean as f32 + fx as f32 / 64., fy as f32 / 64.),
+                origin: (0., 0.),
+                clip: None,
+                color: D2D1_COLOR_F { r: part(16), g: part(8), b: part(0), a: part(24) },
+            });
+            let _ = GdiFlush();
+            let px = done.then(|| std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), (wide * tall) as usize).to_vec());
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(dib.into());
+            px?
+        };
+        let made = std::rc::Rc::new(Print::cut(&px, wide as usize, (-lean, 0)));
+        self.prints.borrow_mut().put(key, made.clone());
+        Some(((x, y), made))
     }
     fn target(&self) -> windows::core::Result<ID2D1DCRenderTarget> {
         if let Some(t) = self.target.borrow().as_ref() {
@@ -1060,6 +1178,42 @@ impl Canvas<'_> {
         let wide = wide.unwrap_or(px * 0.56 * data.len() as f32).min(w);
         self.text(s, right - wide - px / 6., cy, wide + px / 3. + 1., px, font, color, false)
     }
+    /// Put something drawn before on top of what is there.
+    fn lay(&self, p: &Print, (x, y): (i32, i32)) {
+        if p.wide == 0 {
+            return;
+        }
+        let (x, y) = (x + p.at.0, y + p.at.1);
+        let (from, to) = ((-x).clamp(0, p.wide as i32) as usize, (self.size.cx - x).clamp(0, p.wide as i32) as usize);
+        if from >= to {
+            return;
+        }
+        let all = unsafe {
+            // GDI+ may still be at work on the same pixels.
+            GdipFlush(self.g, FlushIntentionSync);
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits.cast::<[u8; 4]>(), (self.size.cx * self.size.cy) as usize)
+        };
+        for (row, line) in p.px.chunks_exact(p.wide).enumerate() {
+            let y = y + row as i32;
+            if !(0..self.size.cy).contains(&y) {
+                continue;
+            }
+            let start = (y * self.size.cx + x + from as i32) as usize;
+            for (below, over) in all[start..][..to - from].iter_mut().zip(&line[from..to]) {
+                match over[3] {
+                    0 => {}
+                    255 => *below = *over,
+                    a => {
+                        let rest = 255 - a as u32;
+                        for (b, o) in below.iter_mut().zip(over) {
+                            *b = o.saturating_add(((*b as u32 * rest + 127) / 255) as u8)
+                        }
+                    }
+                }
+            }
+        }
+    }
     /// Text by Direct2D, inside `clip` (x, y, width, height). False when it cannot be done.
     #[allow(clippy::too_many_arguments)]
     fn direct(
@@ -1079,6 +1233,16 @@ impl Canvas<'_> {
         };
         // GDI+ starts a sixth of the size further in, and everything is laid out for that.
         let inset = if center { 0. } else { px / 6. };
+        let moved = self.moved.get();
+        if clip.is_none() {
+            let at = ((x + inset) * self.scale + moved.0, (cy - 2. * px) * self.scale + moved.1);
+            let color = crate::glass::neutral(color);
+            let Some((at, print)) = glyphs.print(data, px, font, color, center, (w - inset).max(0.), self.scale, at) else {
+                return false;
+            };
+            self.lay(&print, at);
+            return true;
+        }
         let Ok(layout) = glyphs.layout(data, px, font, center, (w - inset).max(0.)) else {
             return false;
         };
@@ -1103,7 +1267,6 @@ impl Canvas<'_> {
                 bottom: seen.bottom.min(c.bottom),
             };
         }
-        let moved = self.moved.get();
         let area = RECT {
             left: ((seen.left * self.scale + moved.0).floor() as i32).max(0),
             top: ((seen.top * self.scale + moved.1).floor() as i32).max(0),
@@ -1247,40 +1410,53 @@ impl Canvas<'_> {
     pub fn art(&self, cover: &Option<Cover>, x: f32, y: f32, size: f32) {
         // A picture is seen on anything.
         self.bed(x - 1., y - 1., size + 2., size + 2., 0.);
-        let r = size * 0.25;
-        if let Some(c) = cover {
-            unsafe {
-                let p = rounded(x, y, size, size, r);
-                GdipSetClipPath(self.g, p, CombineModeReplace);
-                let (a, b, s) = c.src;
-                GdipDrawImageRectRectI(
-                    self.g,
-                    c.image,
-                    x as _,
-                    y as _,
-                    size as _,
-                    size as _,
-                    a,
-                    b,
-                    s,
-                    s,
-                    UnitPixel,
-                    null_mut(),
-                    0,
-                    null_mut(),
-                );
-                GdipResetClip(self.g);
-                GdipDeletePath(p);
+        let Some(c) = cover else {
+            self.rect_raw(x, y, size, size, size * 0.25, 0xff55585c);
+            return self.icon("\u{e90b}", x + size / 2., y + size / 2., size * 0.54, 0xffeff9ff);
+        };
+        // Making a picture small takes long, and it is the same one every time.
+        let moved = self.moved.get();
+        let ((left, fx), (top, fy)) = (whole(x * self.scale + moved.0), whole(y * self.scale + moved.1));
+        let key = (size.to_bits(), self.scale.to_bits(), fx, fy);
+        if !c.prints.borrow().iter().any(|p| p.0 == key) {
+            let Some(own) = self.painter.surface(size + 2., size + 2., self.scale) else { return };
+            own.shift(fx as f32 / 64. / self.scale - x, fy as f32 / 64. / self.scale - y);
+            own.shrink(c, x, y, size);
+            let (w, _, px) = own.pixels();
+            let mut kept = c.prints.borrow_mut();
+            if kept.len() >= 6 {
+                kept.remove(0);
             }
-        } else {
-            self.rect_raw(x, y, size, size, r, 0xff55585c);
-            self.icon(
-                "\u{e90b}",
-                x + size / 2.,
-                y + size / 2.,
-                size * 0.54,
-                0xffeff9ff,
+            kept.push((key, Print::cut(px.as_chunks().0, w as usize, (0, 0))))
+        }
+        if let Some(p) = c.prints.borrow().iter().find(|p| p.0 == key) {
+            self.lay(&p.1, (left, top))
+        }
+    }
+    fn shrink(&self, c: &Cover, x: f32, y: f32, size: f32) {
+        let r = size * 0.25;
+        unsafe {
+            let p = rounded(x, y, size, size, r);
+            GdipSetClipPath(self.g, p, CombineModeReplace);
+            let (a, b, s) = c.src;
+            GdipDrawImageRectRectI(
+                self.g,
+                c.image,
+                x as _,
+                y as _,
+                size as _,
+                size as _,
+                a,
+                b,
+                s,
+                s,
+                UnitPixel,
+                null_mut(),
+                0,
+                null_mut(),
             );
+            GdipResetClip(self.g);
+            GdipDeletePath(p);
         }
     }
     pub fn shift(&self, x: f32, y: f32) {
@@ -1428,6 +1604,17 @@ impl Canvas<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn what_is_used_stays_and_the_rest_goes() {
+        let mut kept = Kept::default();
+        kept.put(usize::MAX, "title");
+        for i in 0..5 * KEPT {
+            assert_eq!(kept.get(&usize::MAX), Some("title"), "after {i}");
+            kept.put(i, "number");
+        }
+        assert!(kept.0.iter().map(HashMap::len).sum::<usize>() <= KEPT + 1);
+        assert_eq!((kept.get(&(5 * KEPT - 1)), kept.get(&0)), (Some("number"), None));
+    }
+    #[test]
     fn short_title_is_stationary() {
         for t in 0..100 {
             assert_eq!(title_offset(48., 79., t as f32), 0.);
@@ -1484,7 +1671,35 @@ mod tests {
                 assert!(line.iter().enumerate().all(|(i, p)| p[3] == 0 || !outside(i)));
 
                 // Neither of them came from the GDI+ fallback.
-                assert_eq!(painter.glyphs.as_ref().unwrap().drawn.get(), 2);
+                let drawn = || painter.glyphs.as_ref().unwrap().drawn.get();
+                assert_eq!(drawn(), 2);
+
+                // A kept word is put where and how it would be drawn, also over the edge of the surface.
+                for (x, cy, center) in [(10., 20., false), (10.25, 19.5, true), (-22., 20., false), (88., 3., false), (30., 41., true), (300., 20., false)] {
+                    let page = || {
+                        let c = painter.surface(120., 40., 1.5).unwrap();
+                        c.rect(0., 0., 120., 40., 4., 0x80ffffff);
+                        c.shift(2., 1.);
+                        c
+                    };
+                    let data: Vec<u16> = "Blue 37%".encode_utf16().collect();
+                    let c = page();
+                    assert!(c.direct(&data, x, cy, 60., 13., BOLD, INK, center, Some([-500., -500., 1500., 1500.])));
+                    let fresh = pixels(&c);
+                    let before = drawn();
+                    let kept: Vec<_> = (0..2)
+                        .map(|_| {
+                            let c = page();
+                            c.text("Blue 37%", x, cy, 60., 13., BOLD, INK, center);
+                            pixels(&c)
+                        })
+                        .collect();
+                    // Not even once where the same place in a pixel was there already.
+                    assert!(drawn() - before <= 1, "drawn once, then kept");
+                    assert!(kept[0] == kept[1]);
+                    let far = fresh.iter().zip(&kept[0]).flat_map(|(a, b)| (0..4).map(|k| a[k].abs_diff(b[k]))).max().unwrap();
+                    assert!(far <= 2, "{x} {cy}: {far}");
+                }
             }
             GdiplusShutdown(token);
         }
