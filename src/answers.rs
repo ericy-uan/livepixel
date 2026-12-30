@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
-use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, mpsc, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 11434;
@@ -64,12 +64,9 @@ pub struct Exchange {
 pub struct Chat {
     pub id: String,
     pub cancel: Cancel,
-    save: Option<mpsc::Sender<()>>,
     /// The conversation is what Start shows.
     pub open: bool,
     pub exchanges: Vec<Exchange>,
-    /// The last question is still being typed: it was asked because the typing paused.
-    pub provisional: bool,
     /// The number of the answer that is on its way.
     pub waiting: Option<u64>,
 }
@@ -86,44 +83,31 @@ impl Chat {
     /// A hidden Start window retains no message text. Explicitly submitted
     /// answers continue in the worker and can be opened from LivePixel.
     pub fn leave(&mut self) {
-        self.accept();
         *self = Self::default();
-    }
-    pub fn accept(&mut self) -> bool {
-        if let Some(tx) = self.save.take() {
-            let _ = tx.send(());
-        }
-        std::mem::take(&mut self.provisional)
     }
     pub fn generation(&mut self, model: String, messages: Vec<Value>) -> Generation {
         if self.id.is_empty() {
             self.id = history::new_id();
         }
-        let provisional = self.provisional.then(|| {
-            let (tx, rx) = mpsc::channel();
-            self.save = Some(tx);
-            rx
-        });
         let first = self.exchanges.len() == 1 || !self.exchanges.iter().rev().skip(1).any(|e| e.failed.is_none() && e.timing.tokens_per_second.is_some());
         Generation {
             id: self.id.clone(),
             first,
             model,
             messages,
-            provisional,
             cancel: self.cancel.clone(),
             since: Instant::now(),
         }
     }
     /// Ask, and return the number the answer will have with what the model should see.
-    pub fn ask(&mut self, question: &str, provisional: bool) -> (u64, Vec<Value>) {
+    pub fn ask(&mut self, question: &str) -> (u64, Vec<Value>) {
         self.exchanges.push(Exchange { question: question.into(), ..Default::default() });
         if self.exchanges.len() > 40 {
             self.exchanges.remove(0);
         }
         self.cancel = Cancel::default();
         let n = NEXT.fetch_add(1, SeqCst) + 1;
-        (self.open, self.provisional, self.waiting) = (true, provisional, Some(n));
+        (self.open, self.waiting) = (true, Some(n));
         let mut seen = vec![json!({"role": "system", "content": ROLE})];
         let from = self.exchanges.len().saturating_sub(REMEMBERED);
         for e in &self.exchanges[from..] {
@@ -137,15 +121,6 @@ impl Chat {
             }
         }
         (n, seen)
-    }
-    /// The text goes on, so what was asked too early never happened.
-    pub fn retract(&mut self) {
-        if std::mem::take(&mut self.provisional) {
-            self.save.take();
-            self.exchanges.pop();
-            self.open = false;
-            self.stop();
-        }
     }
     pub fn stop(&mut self) {
         if self.waiting.take().is_some() {
@@ -223,7 +198,6 @@ pub struct Generation {
     model: String,
     messages: Vec<Value>,
     cancel: Cancel,
-    provisional: Option<mpsc::Receiver<()>>,
     since: Instant,
 }
 impl Generation {
@@ -252,18 +226,10 @@ impl Generation {
             emit(Part::Failed("The model returned no answer.".into()));
             return;
         }
-        // A paused search may be the first letters of an app. Don't save it
-        // when typing continues. Enter or leaving the answered view accepts it.
-        if let Some(rx) = &self.provisional {
-            emit(Part::Done);
-            if rx.recv().is_err() || self.cancel.stopped() {
-                return;
-            }
-        }
         let saved = history::Store::local().and_then(|store| store.append(&self.id, &turn, self.first));
         if saved.is_err() {
             emit(Part::Failed("Answer received, but LivePixel could not save the conversation.".into()));
-        } else if self.provisional.is_none() {
+        } else {
             emit(Part::Done);
         }
     }
@@ -432,10 +398,10 @@ mod tests {
     #[test]
     fn follow_ups_carry_the_conversation() {
         let mut c = Chat::default();
-        let (n, seen) = c.ask("entropy", false);
+        let (n, seen) = c.ask("entropy");
         assert_eq!(seen.len(), 2);
         assert!(c.hear(n, Part::Text("Disorder".into())) && c.hear(n, Part::Done));
-        let (m, seen) = c.ask("in information theory?", false);
+        let (m, seen) = c.ask("in information theory?");
         let said: Vec<_> = seen.iter().map(|v| v["content"].as_str().unwrap()).collect();
         assert_eq!(said[1..], ["entropy", "Disorder", "in information theory?"]);
         assert!(!c.hear(n, Part::Text("late".into())), "an old answer is not mixed in");
@@ -443,38 +409,27 @@ mod tests {
         assert_eq!(c.exchanges.len(), 2);
     }
     #[test]
-    fn typing_on_takes_an_early_question_back() {
-        let mut c = Chat::default();
-        c.ask("mito", true);
-        c.retract();
-        assert!(c.exchanges.is_empty() && !c.open && c.waiting.is_none());
-        c.ask("mitochondria", false);
-        c.retract();
-        assert_eq!(c.exchanges.len(), 1);
-    }
-    #[test]
     fn a_new_start_is_empty_and_never_inherits_a_closed_conversation() {
         let mut c = Chat::default();
-        let (n, messages) = c.ask("Tell me something", true);
+        let (n, messages) = c.ask("Tell me something");
         let first = c.generation(RECOMMENDED.into(), messages);
         let id = c.id.clone();
         c.leave();
-        assert!(first.provisional.unwrap().recv().is_ok());
+        assert!(!first.cancel.stopped(), "submitted questions still finish after close");
         assert!(!c.hear(n, Part::Text("after close".into())));
         assert!(!c.open && c.exchanges.is_empty() && c.waiting.is_none() && c.id.is_empty());
-        let (_, messages) = c.ask("Next question", false);
+        let (_, messages) = c.ask("Next question");
         assert_eq!(messages.len(), 2);
         let second = c.generation(RECOMMENDED.into(), messages);
         assert_ne!(id, second.id);
         assert!(second.first);
     }
     #[test]
-    fn a_retracted_search_is_never_archived() {
+    fn stopping_a_generation_cancels_its_worker() {
         let mut c = Chat::default();
-        let (_, messages) = c.ask("note", true);
+        let (_, messages) = c.ask("note");
         let job = c.generation(RECOMMENDED.into(), messages);
-        c.retract();
-        assert!(job.provisional.unwrap().recv().is_err());
+        c.stop();
         assert!(job.cancel.stopped());
     }
     #[test]
@@ -503,7 +458,7 @@ mod tests {
     fn installed_model_answers_in_start() {
         let mut chat = Chat::default();
         for (question, expected) in [("What is 17 times 13? Give only the number.", "221"), ("Now add 9. Give only the number.", "230"), ("法国的首都是哪里？只写城市名。", "巴黎")] {
-            let (n, messages) = chat.ask(question, false);
+            let (n, messages) = chat.ask(question);
             let since = Instant::now();
             let mut first = None;
             answer(&chat.cancel.clone(), RECOMMENDED, messages, since, |part| {

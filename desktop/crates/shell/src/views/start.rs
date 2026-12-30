@@ -65,8 +65,8 @@ pub fn draw(ui: &mut Ui) {
     let mut a = ui.p.area().inset(PAD, PAD);
     let threaded = st.chat.open && st.chat.exchanges.len() > 1;
     let mut field = if threaded { a.cut_bottom(48.0) } else { a.cut_top(48.0) };
-    let hint = if st.chat.open && !st.chat.provisional { "Ask a follow-up" } else if st.cfg.bar.ask { "Search apps and settings, or ask anything" } else { "Search apps and Windows settings" };
-    if st.chat.open && !st.chat.provisional {
+    let hint = if st.chat.open { "Ask a follow-up" } else if st.cfg.bar.ask { "Search apps and settings, or ask anything" } else { "Search apps and Windows settings" };
+    if st.chat.open {
         ui.icon_button(field.cut_right(44.0).inset(0.0, 2.0), g::UP, "Send follow-up", Act::AskStart);
         field.cut_right(6.0);
     }
@@ -249,7 +249,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
         if can_ask(st) {
             let mut prompt = a.center(a.w, 68.0);
             ui.button(prompt.cut_top(36.0).center(176.0, 36.0), None, "Ask on this PC", Kind::Normal, Act::AskStart);
-            let hint = if worth_asking(st) { "Press Enter or pause for an answer" } else { "Press Enter for an answer" };
+            let hint = if worth_asking(st) { "Sends after 1.5 s   ·   Press Enter to ask now" } else { "Press Enter for an answer" };
             ui.center(hint, prompt, 12.0, 400, c.dim);
         } else {
             ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));

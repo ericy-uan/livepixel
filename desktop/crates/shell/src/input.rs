@@ -755,6 +755,7 @@ impl App {
         self.show_focus(None);
         match ime {
             win::Ime::Preedit(s, cursor) => {
+                if f == Field::Search { self.clear_countdown(); }
                 self.st.drafts.entry(f).or_default().set_preedit(&s, cursor);
                 self.dirty |= topic::EDIT;
             }
@@ -792,17 +793,51 @@ impl App {
         self.edited(f);
     }
     /// The text of a field is different now.
+    pub fn clear_countdown(&mut self) {
+        self.cancel(Tick::Ask);
+        self.st.countdown = Default::default();
+        self.dirty |= topic::EDIT;
+    }
+    fn may_count_down(&self) -> bool {
+        self.panel() == Some(&What::Start)
+            && self.shown.menu.is_none()
+            && self.st.field == Some(Field::Search)
+            && self.focus.is_none()
+            && !self.composing()
+            && self.st.chat.waiting.is_none()
+            && (self.st.chat.open || self.st.results.is_empty())
+            && crate::views::start::worth_asking(&self.st)
+    }
+    pub fn restart_countdown(&mut self) {
+        if self.may_count_down() {
+            self.st.countdown.restart(Instant::now(), self.motion.reduced);
+            self.later(Tick::Ask, 16);
+            self.dirty |= topic::EDIT;
+        } else {
+            self.clear_countdown();
+        }
+    }
+    pub fn advance_countdown(&mut self) {
+        if !self.may_count_down() {
+            return self.clear_countdown();
+        }
+        // A queued tick might belong to an earlier edit. Always re-check time.
+        let Some(left) = self.st.countdown.remaining(Instant::now()) else { return };
+        if left.is_zero() {
+            self.act(Act::AskStart, self.keyboard());
+        } else {
+            self.dirty |= topic::EDIT;
+            self.later(Tick::Ask, (left.as_millis() as u64).clamp(1, 16));
+        }
+    }
     pub fn edited(&mut self, f: Field) {
         match f {
-            Field::Search if self.st.chat.open && !self.st.chat.provisional => self.dirty |= topic::SEARCH,
             Field::Search => {
-                self.st.chat.retract();
-                (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
-                self.later(Tick::Files, 120);
-                self.cancel(Tick::Ask);
-                if self.st.results.is_empty() && crate::views::start::worth_asking(&self.st) {
-                    self.after(Tick::Ask, 800);
+                if !self.st.chat.open {
+                    (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                    self.later(Tick::Files, 120);
                 }
+                self.restart_countdown();
                 self.dirty |= topic::SEARCH;
             }
             Field::Town => self.later(Tick::Towns, 350),
@@ -826,21 +861,17 @@ impl App {
         }
         let menu = self.shown.menu.is_some();
         let start = self.panel() == Some(&What::Start);
+        if start && !matches!(k, VK_ESCAPE | VK_RETURN) && self.st.field == Some(Field::Search) {
+            self.restart_countdown();
+        }
         let chatting = start && self.st.chat.open;
         let searching = start && !chatting && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
             VK_ESCAPE if chatting && self.st.draft(Field::Search).is_empty() => return self.act(Act::SearchAgain, self.keyboard()),
             VK_RETURN if self.focus.is_none() && !menu && start => {
-                let q = self.st.draft(Field::Search).trim().to_string();
                 if self.st.cfg.bar.ask && (chatting || self.st.results.is_empty() && crate::views::start::can_ask(&self.st)) {
-                    // An early question that is already being answered only becomes a real one.
-                    if !self.st.chat.accept() && !q.is_empty() {
-                        self.ask(&q, false);
-                    }
-                    self.st.drafts.insert(Field::Search, TextBox::default());
-                    self.dirty |= topic::EDIT | topic::SEARCH;
-                    return;
+                    return self.act(Act::AskStart, self.keyboard());
                 }
                 return self.open_result(ctrl);
             }

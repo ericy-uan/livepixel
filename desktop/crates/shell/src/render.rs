@@ -127,10 +127,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Start
         }
         "chat" => {
-            let (n, _) = st.chat.ask("What is entropy?", false);
+            let (n, _) = st.chat.ask("What is entropy?");
             st.chat.hear(n, crate::ask::Part::Text("Entropy measures how many microscopic arrangements match what you see from outside. The more arrangements, the higher the entropy.\n\nIn an isolated system it never decreases, which is why heat flows from hot to cold.".into()));
             st.chat.hear(n, crate::ask::Part::Done);
-            let (n, _) = st.chat.ask("And in information theory?", false);
+            let (n, _) = st.chat.ask("And in information theory?");
             st.chat.hear(n, crate::ask::Part::Text("There it measures the average surprise of a message, in bits.".into()));
             st.chat.hear(n, crate::ask::Part::Done);
             st.field = Some(Field::Search);

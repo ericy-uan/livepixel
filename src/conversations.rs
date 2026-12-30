@@ -69,7 +69,7 @@ impl Bridge {
                     chat.id = saved.id;
                     chat.exchanges = saved.turns;
                 }
-                let (n, messages) = chat.ask(q, false);
+                let (n, messages) = chat.ask(q);
                 let job = chat.generation(prefs.ai_model, messages);
                 let thread = chat.id;
                 let run = n.to_string();

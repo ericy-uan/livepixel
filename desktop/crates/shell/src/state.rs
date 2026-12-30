@@ -431,6 +431,7 @@ pub struct State {
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
     pub chat: crate::ask::Chat,
+    pub countdown: crate::ask::Countdown,
 
     // The interface itself.
     pub tab: Tab,
@@ -521,6 +522,7 @@ impl State {
             recent: vec![],
             timer: None,
             chat: Default::default(),
+            countdown: Default::default(),
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,

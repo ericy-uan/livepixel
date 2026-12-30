@@ -305,7 +305,21 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
         let on = self.st.field == Some(f);
-        self.p.fill(r, (r.h / 2.0).min(14.0), if on { self.c.raised } else { self.c.well });
+        let radius = (r.h / 2.0).min(14.0);
+        self.p.fill(r, radius, if on { self.c.raised } else { self.c.well });
+        if on && f == Field::Search {
+            let progress = self.st.countdown.fill(std::time::Instant::now());
+            let track = r.inset(1.0, 1.0);
+            let width = track.w * progress;
+            if width >= 1.0 {
+                // Neutral glass under the glyph, selection, typed text and caret.
+                let fill = rect(track.x, track.y, width, track.h);
+                let rim = (radius - 1.0).min(width * 0.5);
+                let light = self.c.text;
+                self.p.fill_gradient(fill, rim, &[(0.0, light.alpha(0.075)), (0.87, light.alpha(0.13)), (1.0, light.alpha(0.23))], true);
+                self.p.stroke(fill, rim, 1.0, light.alpha(0.19));
+            }
+        }
         let mut a = r.inset(14.0, 0.0);
         if let Some(gl) = glyph {
             self.p.icon(gl, a.cut_left(18.0), 15.0, self.c.dim);

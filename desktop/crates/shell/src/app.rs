@@ -645,12 +645,7 @@ impl App {
                     jobs::files(&self.link, q);
                 }
             }
-            Tick::Ask => {
-                let q = self.st.draft(Field::Search).trim().to_string();
-                if self.panel() == Some(&What::Start) && !self.st.chat.open && self.st.results.is_empty() && crate::views::start::worth_asking(&self.st) {
-                    self.ask(&q, true);
-                }
-            }
+            Tick::Ask => self.advance_countdown(),
             Tick::Towns => {
                 let q = self.st.draft(Field::Town).trim().to_string();
                 if q.chars().count() >= 2 {
@@ -1172,6 +1167,9 @@ impl App {
             Msg::Answer(n, part) => {
                 if st.chat.hear(n, part) {
                     self.dirty |= topic::SEARCH;
+                    if st.chat.waiting.is_none() && !st.draft(Field::Search).is_empty() {
+                        self.restart_countdown();
+                    }
                 }
             }
             Msg::Github(v) => {
@@ -2217,15 +2215,15 @@ impl App {
         }));
     }
     pub fn leave_start(&mut self) {
-        self.cancel(Tick::Ask);
+        self.clear_countdown();
         self.st.chat.leave();
         self.st.drafts.insert(Field::Search, TextBox::default());
         (self.st.results, self.st.selected) = (vec![], 0);
     }
-    pub fn ask(&mut self, q: &str, provisional: bool) {
-        self.cancel(Tick::Ask);
+    pub fn ask(&mut self, q: &str) {
+        self.clear_countdown();
         self.st.chat.stop();
-        let (n, messages) = self.st.chat.ask(q, provisional);
+        let (n, messages) = self.st.chat.ask(q);
         let job = self.st.chat.generation(self.st.cfg.bar.ask_model.clone(), messages);
         crate::ask::start(&self.link, n, job);
         self.dirty |= topic::SEARCH | topic::VIEW;
