@@ -114,7 +114,7 @@ It suits a graphics card with 8 GB. Without it, LivePixel uses the first of `qwe
 
 The model only runs on this computer: LivePixel connects to it at `127.0.0.1` and refuses models that Ollama runs in the cloud. For news, weather and facts about particular things, such as a product with a model number, Start looks on the web, reads the pages it finds and links them under the answer. Ask *show me the source* to have the last answer checked. Only a few words of the question go to DuckDuckGo, Wikipedia, Google News or Open-Meteo. Questions that look private are never sent, and **Live search** in the settings turns all of this off.
 
-The model loads when Start opens and leaves the memory when it closes. Choose the model, or turn answers off, in **LivePixel Settings → Start menu**.
+The model loads when Start opens and leaves the memory when it closes. For `gemma4:e4b` on an NVIDIA card, LivePixel starts the program inside Ollama that runs the model itself, without the parts for pictures and sound, which takes about half the time. If that does not work, and for every other model, it asks Ollama as usual. Choose the model, or turn answers off, in **LivePixel Settings → Start menu**.
 
 ## Let Start do things for you
 
