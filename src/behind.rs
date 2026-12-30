@@ -105,6 +105,23 @@ mod tests {
         assert!((b.at(260., 160., 40.) - 0.5).abs() < 0.1);
     }
 }
+#[test]
+#[ignore = "Times looking at the screen"]
+fn cost_of_looking() {
+    let area = RECT { left: 1000, top: 0, right: 1400, bottom: 60 };
+    crate::cost::time("how light it is behind the small island", 40, || { around(area, None); });
+    let (mut own, mut all, mut most) = (0, 0, 0.);
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (before, start) = (crate::cost::cycles(), std::time::Instant::now());
+        around(area, None);
+        most = f64::max(most, start.elapsed().as_secs_f64() * 1e3);
+        let after = crate::cost::cycles();
+        own += after[0] - before[0];
+        all += after[1] - before[1];
+    }
+    println!("after a pause: {:.3} M cycles, {:.3} in all, up to {most:.1} ms", own as f64 / 1e7, all as f64 / 1e7);
+}
 /// A picture of a part of the screen, for looking at our own windows.
 #[cfg(test)]
 pub fn shoot(area: RECT, name: &str) {

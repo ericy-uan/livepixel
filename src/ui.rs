@@ -795,7 +795,11 @@ impl View {
     fn look_behind(&mut self, now: Instant, fresh: bool) -> bool {
         let was_open = self.goal.is_some_and(|g| g.0);
         let opening = self.opened && !was_open && fresh;
-        let due = self.looked.is_none_or(|t| now.duration_since(t) > Duration::from_millis(1200));
+        // Without a hand on the mouse or the keyboard hardly anything changes there but a film.
+        let due = self.looked.is_none_or(|t| {
+            let since = now.duration_since(t).as_secs_f32();
+            since > 1.2 && (since > 5. || livepixel_platform::util::idle_seconds() as f32 <= since)
+        });
         // Open it covers what it would have to look at, and on the way back it is still too large.
         if !(opening || (!self.opened && !fresh && due)) {
             return false;
