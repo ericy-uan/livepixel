@@ -4,6 +4,9 @@ mod agent;
 mod app;
 mod ask;
 mod clips;
+#[cfg(test)]
+#[path = "../../../../src/cost.rs"]
+mod cost;
 mod drop;
 mod guard;
 mod icons;

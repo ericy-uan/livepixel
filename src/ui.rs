@@ -1967,13 +1967,13 @@ fn cost_of_painting() {
         OleUninitialize();
     }
 }
-/// What the island costs while it is there: run as in `main`, but outside the screen.
-#[test]
-#[ignore = "Runs the island for half a minute"]
-fn cost_of_showing() {
+/// An island as in `main`, but outside the screen. What goes on in this computer stays out of it, but for the readings.
+#[cfg(test)]
+const FAR: i32 = -20_000;
+#[cfg(test)]
+fn outside(act: impl FnOnce(&Painter, &mut View, &mut Model)) {
     unsafe {
-        use crate::cost::cycles;
-        use windows::Win32::{Graphics::GdiPlus::*, System::Ole::*, UI::WindowsAndMessaging::*};
+        use windows::Win32::{Graphics::GdiPlus::*, System::Ole::*};
         std::env::set_var("LIVEPIXEL_TEST", "1");
         assert!(shell::register());
         OleInitialize(None).unwrap();
@@ -1983,17 +1983,80 @@ fn cost_of_showing() {
         assert!(crate::backing::start(), "live glass");
         {
             let paint = Painter::new();
-            const FAR: i32 = -20_000;
             let mut v = View::new(shell::window(FAR, FAR).unwrap(), shell::Screen { center: FAR, top: FAR, scale: 1.5 });
             let mut m = Model::new();
             m.prefs = livepixel::Prefs { close_delay: 0, ..Default::default() };
             crate::glass::apply(&m.prefs);
-            // What goes on in this computer stays out of it, but for the readings.
             let (_media, none) = std::sync::mpsc::channel();
             m.sys.updates = none;
             let (_one, none) = std::sync::mpsc::channel();
             let (_other, nothing) = std::sync::mpsc::channel();
             m.activity = [none, nothing];
+            println!();
+            act(&paint, &mut v, &mut m);
+            v.hide();
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(v.hwnd);
+        }
+        crate::backing::finish();
+        GdiplusShutdown(token);
+        OleUninitialize();
+    }
+}
+/// What each thing costs that happens again and again while nothing changes.
+#[test]
+#[ignore = "measures, for someone to read"]
+fn cost_of_a_step() {
+    outside(|paint, v, m| unsafe {
+        use crate::cost::time;
+        let away = POINT { x: FAR - 5000, y: FAR };
+        for _ in 0..40 {
+            m.poll(Instant::now(), false);
+            v.update(Instant::now(), away, m, paint);
+            v.shown = true;
+            std::thread::sleep(Duration::from_millis(20))
+        }
+        let n = 200;
+        time("where the pointer is", n, || { shell::cursor(); });
+        time("whether a game wants the pointer", n, || { crate::shortcuts::excluded("pointer"); });
+        time("whether the screen is frozen", n, || { livepixel::companion::frozen(); });
+        time("which window is in front", n, || { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(); });
+        let mut chinese = crate::pinyin::Chinese::default();
+        time("Chinese input", n, || { chinese.tick(&m.prefs, paint); });
+        let mut keys = crate::shortcuts::Bindings::sample(vec![]);
+        time("shortcuts", n, || { keys.update(); keys.watch(None) });
+        time("which screen", n, || { v.monitor(); });
+        time("poll", n, || m.poll(Instant::now(), false));
+        time("  the time as a text", n, || drop(crate::system::time()));
+        time("  bars of the music", n, || { m.wave.get(""); });
+        time("  the battery", n, || { power(); });
+        time("  processor and memory", n, || { m.stats.sample(); });
+        time("  all readings", 20, || { m.monitor.look(&m.prefs.stats); });
+        time("  the list of readings", n, || m.monitor.list(&m.prefs.stats));
+        m.stats = Default::default();
+        time("update, nothing new", n, || { v.update(Instant::now(), away, m, paint); });
+        time("  how light it is behind", 40, || { crate::behind::around(RECT { left: 1000, top: 0, right: 1400, bottom: 60 }, None); });
+        time("  where the glass is", n, || { v.back.follow(Instant::now(), 1.5); });
+        time("  what follows without painting", n, || { v.keep_going(Instant::now(), 0.02, m); });
+        for (name, glow) in [("update, something new", 0.), ("  the same with a glow", 0.78)] {
+            (v.glow, v.looked) = (glow, Some(Instant::now()));
+            time(name, 40, || { m.revision += 1; v.update(Instant::now(), away, m, paint); });
+            let c = paint.surface(v.w, v.h, 1.5).unwrap();
+            time("    a page to paint on", 40, || drop(paint.surface(v.w, v.h, 1.5)));
+            time("    what is on it", 40, || compact(&c, m, Instant::now()));
+            time("    its pixels", 40, || { c.lit(glow); });
+            let paper = Paper { frame: None, ..piece(c.lit(glow), [0., 0., v.w + 1., v.h + 1.], 1.5) };
+            time("    putting it on the screen", 40, || v.stage.as_ref().unwrap().paint(&paper).unwrap());
+        }
+        time("above everything", n, || v.raise());
+    });
+}
+/// What the island costs while it is there.
+#[test]
+#[ignore = "Runs the island for half a minute"]
+fn cost_of_showing() {
+    outside(|paint, v, m| unsafe {
+            use crate::cost::cycles;
+            use windows::Win32::UI::WindowsAndMessaging::*;
             let (out, inside) = (POINT { x: FAR - 5000, y: FAR }, POINT { x: FAR, y: FAR + 45 });
             let mut run = |name: &str, ms: u64, page: Option<usize>, song: &str, at: &dyn Fn(f32) -> POINT| {
                 m.track = Track { title: song.into(), artist: if song.is_empty() { "" } else { "Example artist" }.into(), playing: !song.is_empty(), position: 74., duration: 207., seek: true, ..Default::default() };
@@ -2012,7 +2075,7 @@ fn cost_of_showing() {
                         if !song.is_empty() {
                             m.levels = std::array::from_fn(|i| 0.5 + 0.5 * (t * 7. + i as f32).sin())
                         }
-                        v.update(now, at(t), &m, &paint);
+                        v.update(now, at(t), m, paint);
                         if let Some(p) = page {
                             v.page = p
                         }
@@ -2032,7 +2095,6 @@ fn cost_of_showing() {
                     }
                 }
             };
-            println!();
             let long = "A rather long title that does not fit into its place at all, remastered";
             run("small, clock", 80, None, "", &|_| out);
             run("small, short title", 30, None, "Blue hour", &|_| out);
@@ -2046,13 +2108,7 @@ fn cost_of_showing() {
             let seats: Vec<_> = (0..8).map(|i| band((i as f32 + 0.5) / 8.)).map(|(x, y, _, _)| POINT { x: FAR + ((x - WIDTH / 2.) * 1.5) as i32, y: FAR + (y * 1.5) as i32 }).collect();
             run("open, system, along the quick actions", 15, Some(SYSTEM), "", &|t| seats[(t * 10.) as usize % 8]);
             run("opening and closing every half second", 15, None, "Blue hour", &|t| if (t * 2.) as usize % 2 == 0 { inside } else { out });
-            v.hide();
-            let _ = DestroyWindow(v.hwnd);
-        }
-        crate::backing::finish();
-        GdiplusShutdown(token);
-        OleUninitialize();
-    }
+    });
 }
 /// 64 × 64, more teal than orange.
 #[cfg(test)]

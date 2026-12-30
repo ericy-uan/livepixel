@@ -560,3 +560,72 @@ impl Drop for Painter<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cost::time;
+    use windows::Win32::System::WinRT::*;
+
+    /// For reading, not for passing: what one of each thing costs to draw on a page of the bar's size.
+    #[test]
+    #[ignore = "measures, for someone to read"]
+    fn cost_of_drawing() {
+        println!();
+        let options = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { RoInitialize(RO_INIT_SINGLETHREADED).and_then(|_| CreateDispatcherQueueController(options)) }.unwrap();
+        let gfx = Gfx::new().unwrap();
+        let l = gfx.layer().unwrap();
+        let each = |name: &str, draw: &dyn Fn(&mut Painter, usize)| {
+            let mut n = 0;
+            time(name, 150, || {
+                n += 1;
+                l.paint(200.0, 40.0, 1.5, |p| draw(p, n)).unwrap()
+            });
+        };
+        let white = Color::WHITE;
+        let style = TextStyle { size: 13.0, weight: 600, align: Align::Left, color: white, wrap: false };
+        let a = rect(8.0, 4.0, 60.0, 17.0);
+        for _ in 0..2 {
+            each("nothing", &|_, _| {});
+            each("a brush", &|p, _| drop(p.brush(white)));
+            each("a box", &|p, _| p.fill(a, 4.0, white));
+            each("a text, the same", &|p, _| p.text("42 %", a, style));
+            each("a text, another each time", &|p, n| p.text(&format!("{} %", n % 100), a, style));
+            each("an icon", &|p, _| assert!(p.cool("cpu", a, 15.0, white)));
+            each("a ring", &|p, _| p.ring(30.0, 20.0, 11.0, 2.4, 0.6, white, white.alpha(0.3)));
+            let v: Vec<f32> = (0..60).map(|i| 0.3 + 0.2 * (i as f32 * 0.4).sin()).collect();
+            let c = [white; 60];
+            each("a line of 60", &|p, _| p.chart_marked(rect(80.0, 7.0, 52.0, 26.0), &v, 1.6, white, (0.58, white), (0.84, white), false));
+            each("an area of 60", &|p, _| p.area_timed(rect(80.0, 7.0, 52.0, 26.0), &v, &c));
+        }
+        // What could be kept.
+        let sh = &gfx.shared;
+        let f = sh.format(13.0, 600, Align::Left, false, false).unwrap();
+        let utf: Vec<u16> = "42 %".encode_utf16().collect();
+        let layout = unsafe {
+            let l = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h).unwrap();
+            l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: 4 }).unwrap();
+            l
+        };
+        each("a kept text", &|p, _| unsafe {
+            let b = p.brush(white).unwrap();
+            p.dc.DrawTextLayout(v2(a.x, a.y), &layout, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP)
+        });
+        each("a kept text, without colour letters", &|p, _| unsafe {
+            let b = p.brush(white).unwrap();
+            p.dc.DrawTextLayout(v2(a.x, a.y), &layout, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP)
+        });
+        each("a kept text, neither", &|p, _| unsafe {
+            let b = p.brush(white).unwrap();
+            p.dc.DrawTextLayout(v2(a.x, a.y), &layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE)
+        });
+        let small = gfx.offscreen(64, 32, 1.5, |p| p.text("42 %", rect(0.0, 0.0, 42.0, 21.0), style)).unwrap();
+        let b = Bitmap::new(64, 32, small);
+        each("a picture of it", &|p, _| {
+            let img = p.upload(&b).unwrap();
+            let to = D2D_RECT_F { left: 12.0 / 1.5, top: 6.0 / 1.5, right: 76.0 / 1.5, bottom: 38.0 / 1.5 };
+            unsafe { p.dc.DrawBitmap(&img, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
+        });
+    }
+}

@@ -738,3 +738,110 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.towns = vec![];
     st
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cost::{cycles, time};
+    use crate::overlay::{Overlay, Shown};
+    use crate::views::topic;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    /// The next reading, as a computer has them where not much goes on: the load and the network always differ,
+    /// the temperature now and then, memory rarely, and the disk not at all.
+    fn read(st: &mut State, i: usize) {
+        let wave = |step: f32| (i as f32 * step).sin() * 0.5 + 0.5;
+        let s = &mut st.stats;
+        (s.cpu, s.gpu) = (0.05 + 0.2 * wave(0.71), Some(0.03 + 0.1 * wave(0.43)));
+        (s.cpu_heat, s.gpu_heat) = (Some(58.0 + (i / 4 % 5) as f32), Some(47.0 + (i / 9 % 3) as f32));
+        (s.down, s.up) = (4e4 + 6e4 * wave(0.9) as f64, 1e4 + 8e3 * wave(1.3) as f64);
+        s.mem_used += if i % 10 == 0 { 40 << 20 } else { 0 };
+        let next = [s.cpu, s.gpu.unwrap_or(0.0), s.cpu_heat.unwrap_or(0.0) / 100.0, s.gpu_heat.unwrap_or(0.0) / 100.0];
+        for (line, v) in [&mut st.cpu, &mut st.gpu, &mut st.cpu_heat, &mut st.gpu_heat].into_iter().zip(next) {
+            line.push_back(v);
+            line.pop_front();
+        }
+        st.traffic.push_back((st.stats.down as f32, st.stats.up as f32));
+        st.traffic.pop_front();
+    }
+    /// Waits as the program does, which is when the compositor gets what was changed.
+    fn wait(ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        unsafe {
+            let timer = SetTimer(None, 0, ms as u32, None);
+            let mut m = MSG::default();
+            while Instant::now() < until && GetMessageW(&mut m, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            let _ = KillTimer(None, timer);
+        }
+    }
+    /// The bar as LivePixel has it, with its pictures loaded.
+    fn bar() -> State {
+        let mut st = demo(true, None, None);
+        crate::host::configure(&mut st.cfg);
+        (st.code, st.track) = (None, None);
+        st
+    }
+    fn pictures(st: &State) {
+        let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
+        for k in wanted {
+            let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
+            st.icons.borrow_mut().insert(k, i);
+        }
+    }
+
+    /// For reading, not for passing: what the bar costs, element by element, and all of it while the computer is
+    /// measured five times a second. Far off the screen, and it takes a quarter of a minute.
+    #[test]
+    #[ignore = "measures, for someone to read"]
+    fn cost_of_the_bar() {
+        println!();
+        let options = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { RoInitialize(RO_INIT_SINGLETHREADED).and_then(|_| CreateDispatcherQueueController(options)) }.unwrap();
+        crate::win::register().unwrap();
+        let gfx = Gfx::new().unwrap();
+        let mut st = bar();
+        let m = os::util::Monitor { id: 1, name: String::new(), x: -20000, y: -20000, w: 2560, h: 1600, scale: 1.5, primary: true };
+        let mut o = Overlay::new(&gfx, &st, &m).unwrap();
+        let (motion, shown) = (Default::default(), Shown::default());
+        for _ in 0..2 {
+            o.refresh(&st, motion, &shown, topic::ALL).unwrap();
+            pictures(&st);
+        }
+        wait(1500);
+
+        let (mut ctx, k) = (o.ctx, o.scale);
+        time("where everything goes", 200, || drop(layout::elements(&st, &gfx.shared, &mut ctx, None)));
+        for (i, r) in layout::elements(&st, &gfx.shared, &mut ctx, None) {
+            let (l, what) = (gfx.layer().unwrap(), What::Element(i));
+            let mut n = 0;
+            time(&format!("{i:?}, {:.0} x {:.0}", r.w, r.h), 60, || {
+                n += 1;
+                read(&mut st, n);
+                l.paint(r.w, r.h, k, |p| views::draw(&mut Ui::new(p, &st, ctx), &what)).unwrap()
+            });
+        }
+        let l = gfx.layer().unwrap();
+        time("nothing at all, 200 x 40", 60, || l.paint(200.0, 40.0, k, |_| {}).unwrap());
+
+        let mut n = 0;
+        for (name, dirty) in [("at rest", 0), ("a reading, five times a second", topic::STATS), ("the pictures of the apps, five times a second", topic::ICONS)] {
+            let (at, before, mut slowest) = (Instant::now(), cycles(), Duration::ZERO);
+            for _ in 0..20 {
+                if dirty != 0 {
+                    n += 1;
+                    read(&mut st, n);
+                    let now = Instant::now();
+                    o.refresh(&st, motion, &shown, dirty).unwrap();
+                    slowest = slowest.max(now.elapsed());
+                }
+                wait(200);
+            }
+            let (after, s) = (cycles(), at.elapsed().as_secs_f64());
+            let mega = |i: usize| (after[i] - before[i]) as f64 / 1e6 / s;
+            println!("{name:<46}{:>8.1} M cycles a second{:>8.1} in all, slowest {:.1} ms", mega(0), mega(1), slowest.as_secs_f64() * 1000.0);
+        }
+    }
+}
