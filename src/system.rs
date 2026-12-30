@@ -75,6 +75,13 @@ pub fn power() -> Power {
         }
     }
 }
+/// Such as Wed 30 Dec.
+pub fn day() -> String {
+    let t = unsafe { GetLocalTime() };
+    let week = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][t.wDayOfWeek as usize % 7];
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(t.wMonth as usize + 11) % 12];
+    format!("{week} {} {month}", t.wDay)
+}
 pub fn time() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}", t.wHour, t.wMinute)

@@ -45,7 +45,14 @@ const OPENAI: &str = "\u{e99a}";
 /// From one tab to the next.
 const TAB: f32 = 34.;
 /// What one AI at work takes in the compact view.
-const WORK: f32 = 76.;
+const WORK: f32 = 152.;
+/// And a timer.
+const COUNT: f32 = 140.;
+/// The compact view with music, and without.
+const SONG: f32 = 300.;
+const IDLE: f32 = 452.;
+/// Where the bars of the music are in it.
+const FEW: f32 = 272.;
 /// The middle of the open island, where the pages change: left, top, right, bottom.
 const MIDDLE: [f32; 4] = [48., 42., 408., 182.];
 /// Where every slider of the mixer starts.
@@ -438,17 +445,13 @@ impl Model {
     }
     pub fn compact_size(&self) -> (f32, f32) {
         match self.event {
-            Some((Alert::Note(_), _)) => (360., 82.),
-            Some((Alert::Meter(..), _)) => (224., 40.),
-            Some((Alert::Message(_), _)) => (306., 42.),
+            Some((Alert::Note(_), _)) => (720., 82.),
+            Some((Alert::Meter(..), _)) => (448., 40.),
+            Some((Alert::Message(_), _)) => (612., 42.),
             None => {
-                let base = if self.track.title.is_empty() {
-                    226.
-                } else {
-                    150.
-                };
+                let base = if self.track.title.is_empty() { IDLE } else { SONG };
                 let activity = WORK * self.at_work().count() as f32;
-                let timer = if self.countdown() { 70. } else { 0. };
+                let timer = if self.countdown() { COUNT } else { 0. };
                 (base + activity + timer, 36.)
             }
         }
@@ -580,7 +583,7 @@ impl View {
             page: 0,
             offset: 0,
             hover: Hit::None,
-            w: 150.,
+            w: SONG,
             h: 36.,
             opened: false,
             shown: false,
@@ -771,7 +774,7 @@ impl View {
             RECT { left: self.screen.center - half, top: self.screen.top, right: self.screen.center + half, bottom: self.screen.top + (h * k) as i32 }
         };
         let light = if opening {
-            crate::behind::around(block(self.goal.map_or((226., 36.), |g| g.2)), Some(block((self.w, self.h))))
+            crate::behind::around(block(self.goal.map_or((IDLE, 36.), |g| g.2)), Some(block((self.w, self.h))))
         } else {
             crate::behind::around(block((self.w, self.h)), None)
         };
@@ -834,7 +837,7 @@ impl View {
                 if self.opened && self.page == MUSIC {
                     c.bed(330., 63., 61., 30., 0.22)
                 } else if !self.opened && m.event.is_none() {
-                    c.bed(122., 11., 20., 14., 0.22)
+                    c.bed(FEW, 11., 20., 14., 0.22)
                 }
             }
             if self.opened {
@@ -892,7 +895,7 @@ impl View {
             let bars = |x: f32, middle: f32, tall: f32, step: f32, wide: f32, n, calm| Bars { x: x * scale, middle: middle * scale, tall: tall * scale, step: step * scale, wide: wide * scale, n, tones: m.tones(calm) };
             let want = match (self.opened, self.page, music) {
                 (true, MUSIC, true) => Some(bars(330., 78., 50., 4.7, 2.8, 13, INK)),
-                (false, _, true) if m.event.is_none() => Some(bars(122., 18., 21., 4., 2.5, 5, ACCENT)),
+                (false, _, true) if m.event.is_none() => Some(bars(FEW, 18., 21., 4., 2.5, 5, ACCENT)),
                 _ => None,
             };
             let _ = s.wave(want);
@@ -1343,7 +1346,7 @@ fn mark(c: &Canvas, page: usize, icon: &str, x: f32, y: f32, px: f32, color: u32
 fn compact(c: &Canvas, m: &Model, now: Instant) {
     if m.event.is_none() && m.countdown() {
         // At the far end, after the Codex count.
-        let x = m.compact_size().0 - 70.;
+        let x = m.compact_size().0 - COUNT;
         c.line(x, 10., x, 26., 0x5522374c, 1.);
         c.icon("\u{e917}", x + 13., 18., 12., INK);
         c.text(
@@ -1356,55 +1359,59 @@ fn compact(c: &Canvas, m: &Model, now: Instant) {
             if m.timer.watch.start.is_some() { INK } else { DIM },
             false,
         );
+        c.bar(x + 70., 18., COUNT - 88., m.timer.left(now) as f32 / m.timer.seconds.max(1) as f32, ACCENT, false);
     }
     if m.event.is_none() {
         for (n, (page, tokens)) in m.at_work().enumerate() {
-            let x = if m.track.title.is_empty() { 224. } else { 148. } + WORK * n as f32;
+            let x = if m.track.title.is_empty() { IDLE } else { SONG } - 2. + WORK * n as f32;
             c.rect(x, 8., 1., 20., 0.5, FAINT);
             mark(c, page, OPENAI, x + 16., 18., 14., MINT);
             let tokens = if tokens > 0 { count(tokens) } else { "Active".into() };
-            c.text(&tokens, x + 27., 18., WORK - 28., 11., BOLD, INK, false);
+            c.text(TABS[page].1, x + 27., 18., 50., 12., BOLD, INK, false);
+            c.right(&tokens, x + WORK - 12., 18., 62., 12., BOLD, DIM);
         }
     }
     match &m.event {
         Some((Alert::Note(n), _)) => {
-            c.text(&n.app, 17., 17., 327., 11., BOLD, ACCENT, false);
-            c.text(&n.title, 17., 39., 327., 14., BOLD, INK, false);
-            c.text(&n.body, 17., 61., 327., 12., REG, DIM, false)
+            c.text(&n.app, 17., 17., 686., 11., BOLD, ACCENT, false);
+            c.text(&n.title, 17., 39., 686., 14., BOLD, INK, false);
+            c.text(&n.body, 17., 61., 686., 12., REG, DIM, false)
         }
         Some((Alert::Meter(icon, label, v), _)) => {
             c.icon(icon, 24., 20., 16., INK);
-            c.bar(45., 20., 111., *v as f32 / 100., ACCENT, false);
-            c.text(label, 162., 20., 55., 12., BOLD, INK, true)
+            c.bar(45., 20., 332., *v as f32 / 100., ACCENT, false);
+            c.text(label, 385., 20., 55., 12., BOLD, INK, true)
         }
-        Some((Alert::Message(label), _)) => c.text(label, 8., 21., 290., 14., BOLD, INK, true),
+        Some((Alert::Message(label), _)) => c.text(label, 8., 21., 596., 14., BOLD, INK, true),
         None if !m.track.title.is_empty() => {
             c.art(&m.cover, 7., 6., 24.);
             let elapsed = now.duration_since(m.track_time).as_secs_f32();
-            c.marquee(
-                &m.track.title,
-                36.,
-                18.,
-                if m.prefs.bars { 79. } else { 103. },
-                elapsed,
-                12.,
-            );
+            let wide = if m.prefs.bars { 229. } else { 253. };
+            // The artist too, where both fit.
+            let both = format!("{}  ·  {}", m.track.title, m.track.artist);
+            let fits = !m.track.artist.is_empty() && c.measure(&both, 12., BOLD) < wide - 6.;
+            c.marquee(if fits { &both } else { &m.track.title }, 36., 18., wide, elapsed, 12.);
             let few = crate::wave::few(&m.levels);
             for i in 0..if m.prefs.bars && !crate::glass::live() { 5 } else { 0 } {
                 let height = 2.6 + 18.4 * few[i];
-                c.rect_raw(122. + i as f32 * 4., 18. - height / 2., 2.5, height, 1.25, blend(m.tones(ACCENT), i as f32 / 4.))
+                c.rect_raw(FEW + i as f32 * 4., 18. - height / 2., 2.5, height, 1.25, blend(m.tones(ACCENT), i as f32 / 4.))
             }
         }
         _ => {
-            c.text(&time(), 7., 18., 51., 14., BOLD, INK, true);
-            for x in [61., 131.] {
+            c.text(&time(), 10., 18., 60., 14., BOLD, INK, true);
+            c.text(&day(), 84., 18., 92., 12.5, BOLD, DIM, true);
+            for x in [77., 183., 311.] {
                 c.line(x, 11., x, 25., 0x5522374c, 1.);
                 c.line(x + 1., 11., x + 1., 25., 0xc8ffffff, 1.);
             }
-            c.icon("cpu", 76., 18., 14., DIM);
-            c.text(&format!("{}%", m.stats.cpu), 86., 18., 42., 12.5, BOLD, INK, false);
-            c.icon("server", 146., 18., 14., DIM);
-            c.text(&m.stats.memory(m.percent), 156., 18., 64., 12.5, BOLD, INK, false);
+            for (x, right, icon, name, value) in [
+                (200., 300., "cpu", "CPU", format!("{}%", m.stats.cpu)),
+                (328., 438., "server", "RAM", m.stats.memory(m.percent)),
+            ] {
+                c.icon(icon, x, 18., 14., DIM);
+                c.text(name, x + 11., 18., 36., 12., BOLD, DIM, false);
+                c.right(&value, right, 18., 60., 12.5, BOLD, INK);
+            }
         }
     }
 }

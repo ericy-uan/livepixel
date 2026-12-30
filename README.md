@@ -32,7 +32,7 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 
 ## Getting around
 
-- Hover over a pill to expand that screen. It starts closing 200 ms after the pointer leaves. At 100% scale the compact music pill measures 150 × 36. The single-row time, CPU and RAM display uses 226 × 36. Codex and Claude add 76 pixels each while they work. The expanded 360 × 180 panel and its action band occupy 456 × 228.
+- Hover over a pill to expand that screen. It starts closing 200 ms after the pointer leaves. At 100% scale the compact music pill measures 300 × 36. The single-row display of time, date, CPU and RAM uses 452 × 36. Codex and Claude add 152 pixels each while they work, a timer 140. The expanded 360 × 180 panel and its action band occupy 456 × 228.
 - Middle-click the dynamic island to pin it open, and again to release it.
 - Scroll over it for master volume. On the timer page, scrolling changes the timer by one minute. Right-click it or use the tray icon for settings and **Quit LivePixel**. Hiding the dynamic island leaves global shortcuts and the radial menu enabled.
 - Hold **Mouse Forward (XButton2)** and aim. Release to fire the highlighted action. Release in the centre, press Escape or right-click beside the wheel to cancel. While LivePixel runs, this replaces the normal Forward action. Outside the ring, the nearest direction remains selected. Aim at the displayed wheel when near a screen edge.
