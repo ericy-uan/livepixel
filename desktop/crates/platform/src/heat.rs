@@ -1,8 +1,8 @@
 //! How warm the processor and the graphics card are. No driver and no administrator rights are needed.
 use crate::gpu::{each, main_card, open, Query, RETRY};
 use std::ffi::c_void;
-use std::time::Instant;
-use windows::core::w;
+use std::time::{Duration, Instant};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::System::Performance::PDH_FMT_DOUBLE;
 
@@ -11,33 +11,71 @@ fn sane(v: f64) -> Option<f32> {
     (v > 1.0 && v < 125.0).then_some(v as f32)
 }
 
+/// How long one zone speaks for all of them.
+const CHOICE: Duration = Duration::from_secs(5);
+
 /// The warmest thermal zone Windows knows, which on a computer with one is the processor's.
+///
+/// For each zone Windows goes and asks the firmware, which costs the computer far more than this thread sees, and often
+/// several of them share one sensor. So most of the time only the zone that counts is asked.
 #[derive(Default)]
 pub struct Cpu {
-    query: Option<Query>,
+    all: Option<Query>,
     failed: Option<Instant>,
+    one: Option<(String, Query)>,
+    chosen: Option<Instant>,
     buf: Vec<u64>,
     name: String,
 }
 impl Cpu {
     pub fn sample(&mut self) -> Option<f32> {
-        if self.query.is_none() {
+        if self.all.is_none() {
             if self.failed.is_some_and(|at| at.elapsed() < RETRY) {
                 return None;
             }
-            self.query = open(w!(r"\Thermal Zone Information(*)\High Precision Temperature"));
-            self.failed = self.query.is_none().then(Instant::now);
+            self.all = open(w!(r"\Thermal Zone Information(*)\High Precision Temperature"));
+            self.failed = self.all.is_none().then(Instant::now);
         }
-        let q = self.query.as_ref()?;
-        let mut warmest: Option<f32> = None;
-        // Tenths of a Kelvin.
-        each(q.query, q.counter, PDH_FMT_DOUBLE, &mut self.buf, &mut self.name, |_, v| {
-            if let Some(t) = sane(unsafe { v.Anonymous.doubleValue } / 10.0 - 273.15) {
-                warmest = Some(warmest.map_or(t, |w| w.max(t)));
+        if self.chosen.is_some_and(|at| at.elapsed() < CHOICE) {
+            if let Some((_, q)) = &self.one {
+                // Without an answer it has gone, and all of them are asked.
+                if let Some(z) = zones(q, &mut self.buf, &mut self.name).first() {
+                    return Some(z.1);
+                }
             }
-        });
-        warmest
+        }
+        self.choose()
     }
+    /// Look at all of them for the one to ask from now on.
+    fn choose(&mut self) -> Option<f32> {
+        let all = zones(self.all.as_ref()?, &mut self.buf, &mut self.name);
+        let warmest = all.iter().map(|z| z.1).reduce(f32::max)?;
+        self.chosen = Some(Instant::now());
+        let first = |name: &str| all.iter().find(|z| z.0 == name && z.1 > warmest - 0.5).map(|z| z.1);
+        if let Some(t) = self.one.as_ref().and_then(|o| first(&o.0)) {
+            return Some(t);
+        }
+        // Of those that say the same, the one that says it fastest.
+        let timed = all.iter().filter(|z| first(&z.0).is_some()).filter_map(|z| {
+            let q = open(PCWSTR(HSTRING::from(format!(r"\Thermal Zone Information({})\High Precision Temperature", z.0)).as_ptr()))?;
+            let asked = Instant::now();
+            let there = !zones(&q, &mut self.buf, &mut self.name).is_empty();
+            there.then(|| (asked.elapsed(), (z.0.clone(), q)))
+        });
+        self.one = timed.min_by_key(|t| t.0).map(|t| t.1);
+        Some(warmest)
+    }
+}
+/// The zones a query asks for, with their temperatures.
+fn zones(q: &Query, buf: &mut Vec<u64>, name: &mut String) -> Vec<(String, f32)> {
+    let mut all = vec![];
+    each(q.query, q.counter, PDH_FMT_DOUBLE, buf, name, |name, v| {
+        // Tenths of a Kelvin.
+        if let Some(t) = sane(unsafe { v.Anonymous.doubleValue } / 10.0 - 273.15) {
+            all.push((name.to_string(), t));
+        }
+    });
+    all
 }
 
 #[repr(C)]
@@ -144,7 +182,9 @@ mod tests {
             let took = t.elapsed();
             let g = gpu.sample();
             println!("{:>5} ms: processor {c:?} ({took:?}), graphics card {g:?} ({:?})", start.elapsed().as_millis(), t.elapsed() - took);
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(200));
         }
+        let (mut buf, mut name) = Default::default();
+        println!("asked {:?} out of {:?}", cpu.one.as_ref().map(|o| &o.0), cpu.all.as_ref().map(|q| zones(q, &mut buf, &mut name)));
     }
 }
