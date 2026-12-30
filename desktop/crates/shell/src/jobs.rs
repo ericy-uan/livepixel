@@ -225,7 +225,7 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
             }
             let mut now = s.sample(ask.disks, ask.disk_activity);
             if ask.gpu {
-                now.gpu = gpu.get_or_insert_with(os::gpu::Sampler::default).sample();
+                now.gpu = gpu.get_or_insert_with(os::gpu::Sampler::default).sample(ask.top == Some(os::stats::By::Gpu));
                 now.gpu_heat = gpu_heat.get_or_insert_with(os::heat::Gpu::default).sample();
             } else {
                 gpu = None;

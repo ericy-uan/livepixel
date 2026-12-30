@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::LUID;
 use windows::Win32::System::Performance::*;
 
 /// Readings a passing failure is covered for: two seconds at five a second.
@@ -40,8 +41,91 @@ pub(crate) fn open(path: PCWSTR) -> Option<Query> {
     Some(q)
 }
 
+/// `D3DKMT_QUERYSTATISTICS`: what Windows' graphics kernel counts, which Task Manager shows as well.
+#[repr(C)]
+struct Statistics {
+    kind: i32,
+    card: LUID,
+    process: *mut std::ffi::c_void,
+    result: [u64; 97],
+    /// Which engine, for that kind.
+    which: [u32; 2],
+}
+const _: () = assert!(size_of::<Statistics>() == 0x328);
+const CARD: i32 = 0;
+const ENGINE: i32 = 5;
+#[link(name = "gdi32")]
+extern "system" {
+    fn D3DKMTQueryStatistics(p: *mut Statistics) -> i32;
+}
+fn ask(card: LUID, kind: i32, which: u32) -> Option<[u64; 97]> {
+    let mut s = Statistics { kind, card, process: std::ptr::null_mut(), result: [0; 97], which: [which, 0] };
+    (unsafe { D3DKMTQueryStatistics(&mut s) } == 0).then_some(s.result)
+}
+
+/// One engine of a graphics card: it draws, copies, plays films and so on.
+struct Engine {
+    card: LUID,
+    index: u32,
+    /// How long it has been at work in all, in tenths of a microsecond, and when it said so.
+    ran: u64,
+    at: Instant,
+    load: f32,
+}
+impl Engine {
+    fn new(card: LUID, index: u32) -> Option<Self> {
+        Some(Self { card, index, ran: ask(card, ENGINE, index)?[0], at: Instant::now(), load: 0.0 })
+    }
+    /// The driver looks up more than is wanted here whenever it is asked. So only the first engine, which draws, and
+    /// those at work are asked every time. The others are when they may have woken up.
+    fn due(&self, now: Instant) -> bool {
+        let wait = match (self.index, self.ran) {
+            (0, _) => 0,
+            _ if self.load > 0.001 => 0,
+            (_, 0) => 20,
+            _ => 2,
+        };
+        now.duration_since(self.at) >= Duration::from_secs(wait)
+    }
+    /// The share of the time since it was last asked that it was at work.
+    fn look(&mut self) -> Option<()> {
+        let (ran, now) = (ask(self.card, ENGINE, self.index)?[0], Instant::now());
+        let passed = now.duration_since(self.at).as_secs_f64() * 1e7;
+        self.load = (ran.saturating_sub(self.ran) as f64 / passed.max(1.0)).min(1.0) as f32;
+        (self.ran, self.at) = (ran, now);
+        Some(())
+    }
+}
+/// The load straight from where Windows' own counters take it. They name every program on every engine each time.
+#[derive(Default)]
+struct Engines {
+    all: Vec<Engine>,
+    looked: Option<Instant>,
+}
+impl Engines {
+    /// 0-1, the busiest one. `None` at first, and without a card that tells.
+    fn sample(&mut self) -> Option<f32> {
+        if self.all.is_empty() {
+            if self.looked.is_none_or(|at| at.elapsed() >= RETRY) {
+                self.looked = Some(Instant::now());
+                // The second number is how many engines a card has.
+                let of = |l: LUID| ask(l, CARD, 0).map_or(0, |r| (r[0] >> 32) as u32).min(200);
+                self.all = cards().iter().flat_map(|c| (0..of(c.0)).filter_map(|i| Engine::new(c.0, i))).collect();
+            }
+            return None;
+        }
+        let now = Instant::now();
+        if self.all.iter_mut().filter(|e| e.due(now)).any(|e| e.look().is_none()) {
+            // A card was taken away, or its driver started anew.
+            self.all.clear();
+            return None;
+        }
+        self.all.iter().map(|e| e.load).reduce(f32::max)
+    }
+}
 #[derive(Default)]
 pub struct Sampler {
+    engines: Engines,
     query: Option<Query>,
     /// When the counters were last found missing.
     failed: Option<Instant>,
@@ -59,8 +143,24 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// 0-1, the busiest engine as in Task Manager. `None` until there are two readings, or without counters.
-    pub fn sample(&mut self) -> Option<f32> {
+    /// 0-1, the busiest engine as in Task Manager. `None` until there are two readings.
+    /// With `programs`, what each of them takes is counted for `take_loads`, which costs far more.
+    pub fn sample(&mut self, programs: bool) -> Option<f32> {
+        let mut reading = self.engines.sample();
+        let blind = self.engines.all.is_empty();
+        if programs || blind {
+            let counted = self.count();
+            if blind {
+                reading = counted
+            }
+        } else if self.query.is_some() {
+            self.query = None;
+            self.each.clear();
+            self.readings = 0;
+        }
+        self.settle(reading)
+    }
+    fn count(&mut self) -> Option<f32> {
         let Some((query, counter)) = self.query.as_ref().map(|q| (q.query, q.counter)) else {
             if self.failed.is_none_or(|at| at.elapsed() >= RETRY) {
                 self.query = open(w!(r"\GPU Engine(*)\Utilization Percentage"));
@@ -68,8 +168,7 @@ impl Sampler {
             }
             return None;
         };
-        let reading = self.read(query, counter);
-        self.settle(reading)
+        self.read(query, counter)
     }
 
     /// 0-1 per process, on average since this was last asked.
@@ -224,7 +323,7 @@ pub fn free() -> Option<u64> {
 fn card() -> Option<(String, u64)> {
     largest().map(|(l, size)| (format!("luid_0x{:08x}_0x{:08x}", l.HighPart, l.LowPart), size))
 }
-pub(crate) fn main_card() -> Option<windows::Win32::Foundation::LUID> {
+pub(crate) fn main_card() -> Option<LUID> {
     largest().map(|c| c.0)
 }
 static MODEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -236,30 +335,34 @@ pub fn model() -> Option<&'static str> {
 pub fn find() {
     largest();
 }
-fn largest() -> Option<(windows::Win32::Foundation::LUID, u64)> {
+/// The one with the most memory of its own.
+fn largest() -> Option<(LUID, u64)> {
+    let mut best: Option<(LUID, u64, String)> = None;
+    for (luid, size, name) in cards().into_iter().filter(|c| c.1 > 0) {
+        if best.as_ref().is_none_or(|b| size > b.1) {
+            best = Some((luid, size, name))
+        }
+    }
+    let (luid, size, name) = best?;
+    let _ = MODEL.set(crate::stats::plain_name(&name));
+    Some((luid, size))
+}
+/// All graphics cards, their own memory in bytes and what they are called.
+fn cards() -> Vec<(LUID, u64, String)> {
     use windows::Win32::Graphics::Dxgi::*;
+    let mut out = vec![];
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut best: Option<(windows::Win32::Foundation::LUID, u64)> = None;
-        let mut name = String::new();
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(i) else { break };
             let Ok(d) = adapter.GetDesc1() else { continue };
-            let size = d.DedicatedVideoMemory as u64;
-            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || size == 0 {
-                continue;
-            }
-            if best.as_ref().is_none_or(|b| size > b.1) {
-                best = Some((d.AdapterLuid, size));
+            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
                 let len = d.Description.iter().position(|c| *c == 0).unwrap_or(d.Description.len());
-                name = crate::stats::plain_name(&String::from_utf16_lossy(&d.Description[..len]));
+                out.push((d.AdapterLuid, d.DedicatedVideoMemory as u64, String::from_utf16_lossy(&d.Description[..len])))
             }
         }
-        if best.is_some() {
-            let _ = MODEL.set(name);
-        }
-        best
     }
+    out
 }
 /// The adapter and engine of `pid_1_luid_0x0_0xC5F8_phys_0_eng_3_engtype_3D`, without the process.
 fn engine(instance: &str) -> Option<&str> {
@@ -312,6 +415,27 @@ mod tests {
             add(&mut sums, name, *value);
         }
         busiest(&sums)
+    }
+
+    /// The two ways to the same number, side by side.
+    #[test]
+    #[ignore = "Watches the graphics cards of this computer for ten seconds"]
+    fn both_ways_agree() {
+        let (mut kernel, mut counters) = (Engines::default(), Sampler::default());
+        kernel.sample();
+        counters.count();
+        println!("\n{} engines", kernel.all.len());
+        let mut apart = 0f32;
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(800));
+            let (a, b) = (kernel.sample(), counters.count());
+            let asked = kernel.all.iter().filter(|e| e.at.elapsed().as_millis() < 100).count();
+            println!("kernel {:>6.2} %, {asked:>2} asked   counters {:>6.2} %", a.unwrap_or(-0.01) * 100.0, b.unwrap_or(-0.01) * 100.0);
+            if let (Some(a), Some(b)) = (a, b) {
+                apart = apart.max((a - b).abs());
+            }
+        }
+        assert!(apart < 0.06, "{apart}");
     }
 
     #[test]

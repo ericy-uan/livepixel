@@ -86,7 +86,7 @@ impl Monitor {
                         // The first one covers the whole time since Windows started.
                         (last.turn > 0).then_some(processor.cpu as f32 / 100.)
                     }).flatten(),
-                    gpu: steady(last.gpu, has("gpu").then(|| cards.sample()).flatten()),
+                    gpu: steady(last.gpu, has("gpu").then(|| cards.sample(false)).flatten()),
                     cpu_heat: steady(last.cpu_heat, has("cpu").then(|| cpu_heat.sample()).flatten()),
                     gpu_heat: steady(last.gpu_heat, has("gpu").then(|| gpu_heat.sample()).flatten()),
                     vram: (open && has("vram")).then(|| memory.sample()).flatten(),
@@ -228,8 +228,10 @@ mod tests {
         use crate::cost::time;
         time("name of the graphics card", 3, gpu::find);
         let mut cards = gpu::Sampler::default();
-        cards.sample();
-        time("graphics load", 20, || { cards.sample(); });
+        cards.sample(false);
+        time("graphics load", 20, || { cards.sample(false); });
+        cards.sample(true);
+        time("graphics load of each program", 20, || { cards.sample(true); });
         let mut memory = gpu::Memory::default();
         memory.sample();
         time("graphics memory", 20, || { memory.sample(); });
