@@ -13,15 +13,15 @@ use windows::Win32::{
 };
 pub const DOWN: u32 = WM_APP + 11;
 pub const UP: u32 = WM_APP + 12;
-/// Right click beside the open radial menu.
+/// A left or right click beside the open radial menu.
 pub const CANCEL: u32 = WM_APP + 13;
 use livepixel::actions::{chord, key, parse, Entries, DEFAULT};
 thread_local! {
     static FILTER:std::cell::RefCell<Entries>=const{std::cell::RefCell::new(vec![])};
     static LAST_APP:std::cell::RefCell<(isize,String)>=const{std::cell::RefCell::new((0,String::new()))};
     static CAUGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
-    /// The right button went down beside the menu. Its release is ours too, or the app below would open its own menu.
-    static RIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    /// The left and right button that went down beside the menu. Their release is ours too, or the app below would get half a click.
+    static TAKEN:std::cell::Cell<[bool;2]>=const{std::cell::Cell::new([false;2])};
 }
 pub fn excluded(key: &str) -> bool {
     unsafe {
@@ -49,23 +49,37 @@ fn beside(r: RECT, p: POINT) -> bool {
     let (x, y) = ((r.left + r.right) as f32 / 2., (r.top + r.bottom) as f32 / 2.);
     (p.x as f32 - x).hypot(p.y as f32 - y) > radius
 }
+/// Which of the two buttons that close the menu this is, and whether it went down.
+fn closing(message: u32) -> Option<(usize, bool)> {
+    match message {
+        WM_LBUTTONDOWN => Some((0, true)),
+        WM_LBUTTONUP => Some((0, false)),
+        WM_RBUTTONDOWN => Some((1, true)),
+        WM_RBUTTONUP => Some((1, false)),
+        _ => None,
+    }
+}
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && wp.0 as u32 == WM_RBUTTONDOWN {
-        RIGHT.set(false);
+    let button = closing(wp.0 as u32).filter(|_| code == HC_ACTION as i32);
+    if let Some((i, down)) = button {
+        let mut taken = TAKEN.get();
+        let ours = std::mem::take(&mut taken[i]);
+        TAKEN.set(taken);
+        if !down {
+            return if ours { LRESULT(1) } else { CallNextHookEx(None, code, wp, lp) };
+        }
         let wheel = HWND(WHEEL.load(Ordering::Relaxed) as _);
         let mut r = RECT::default();
         if !wheel.is_invalid()
             && GetWindowRect(wheel, &mut r).is_ok()
             && beside(r, (*(lp.0 as *const MSLLHOOKSTRUCT)).pt)
         {
-            RIGHT.set(true);
+            taken[i] = true;
+            TAKEN.set(taken);
             let owner = HWND(WINDOW.load(Ordering::Relaxed) as _);
             let _ = PostMessageW(Some(owner), CANCEL, WPARAM(0), LPARAM(0));
             return LRESULT(1);
         }
-    }
-    if code == HC_ACTION as i32 && wp.0 as u32 == WM_RBUTTONUP && RIGHT.replace(false) {
-        return LRESULT(1);
     }
     if code == HC_ACTION as i32 && matches!(wp.0 as u32, WM_XBUTTONDOWN | WM_XBUTTONUP) {
         let event = &*(lp.0 as *const MSLLHOOKSTRUCT);
@@ -231,7 +245,7 @@ impl Bindings {
         unsafe {
             if wheel.is_some() {
                 self.listen()
-            } else if !self.side && !RIGHT.get() {
+            } else if !self.side && TAKEN.get() == [false; 2] {
                 if let Some(h) = self.hook.take() {
                     let _ = UnhookWindowsHookEx(h);
                 }
@@ -361,5 +375,34 @@ mod tests {
         assert_eq!(chord("Ctrl+Shift+F12").unwrap().1, VK_F12);
         assert!(chord("Alt+Typo").is_none());
         assert!(chord("Ctrl").is_none())
+    }
+
+    #[test]
+    fn both_buttons_close_the_menu_and_no_half_click_gets_through() {
+        unsafe {
+            let wheel = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WS_POPUP, 100, 100, 200, 200, None, None, None, None).unwrap();
+            let click = |message: u32, x: i32| {
+                let at = MSLLHOOKSTRUCT { pt: POINT { x, y: 200 }, ..Default::default() };
+                mouse(HC_ACTION as i32, WPARAM(message as usize), LPARAM(&at as *const _ as isize)).0 == 1
+            };
+            for (down, up) in [(WM_LBUTTONDOWN, WM_LBUTTONUP), (WM_RBUTTONDOWN, WM_RBUTTONUP)] {
+                // Closed: every click belongs to the app below.
+                WHEEL.store(0, Ordering::Relaxed);
+                assert!(!click(down, 400) && !click(up, 400));
+                WHEEL.store(wheel.0 as isize, Ordering::Relaxed);
+                // On the menu itself nothing is taken away.
+                assert!(!click(down, 200) && !click(up, 200));
+                assert!(click(down, 400));
+                // The menu is gone before the button comes up.
+                WHEEL.store(0, Ordering::Relaxed);
+                assert!(click(up, 400) && !click(up, 400));
+            }
+            // Pressed together, each button keeps its own release.
+            WHEEL.store(wheel.0 as isize, Ordering::Relaxed);
+            assert!(click(WM_LBUTTONDOWN, 400) && click(WM_RBUTTONDOWN, 400));
+            WHEEL.store(0, Ordering::Relaxed);
+            assert!(click(WM_LBUTTONUP, 400) && click(WM_RBUTTONUP, 400));
+            DestroyWindow(wheel).unwrap();
+        }
     }
 }
