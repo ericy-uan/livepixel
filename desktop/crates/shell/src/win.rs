@@ -7,8 +7,6 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::*;
-use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -248,21 +246,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_CLIPBOARDUPDATE => push(Ev::Clipboard),
             WM_SETTINGCHANGE => push(Ev::Settings(w.0 as u32)),
             WM_DISPLAYCHANGE | WM_DPICHANGED => push(Ev::Display),
-            WM_POWERBROADCAST => match w.0 as u32 {
-                PBT_APMRESUMEAUTOMATIC => push(Ev::Resumed),
-                PBT_POWERSETTINGCHANGE => {
-                    let s = &*(l.0 as *const POWERBROADCAST_SETTING);
-                    if s.PowerSetting == windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE {
-                        push(Ev::Visible(s.Data[0] != 0));
-                    }
+            WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+                if let Some(seen) = livepixel_platform::sight::told(m, w, l) {
+                    push(Ev::Visible(seen));
                 }
-                _ => push(Ev::Power),
-            },
-            WM_WTSSESSION_CHANGE => match w.0 as u32 {
-                WTS_SESSION_LOCK => push(Ev::Visible(false)),
-                WTS_SESSION_UNLOCK => push(Ev::Visible(true)),
-                _ => {}
-            },
+                match (m, w.0 as u32) {
+                    (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => push(Ev::Resumed),
+                    (WM_WTSSESSION_CHANGE, _) | (_, PBT_POWERSETTINGCHANGE) => {}
+                    _ => push(Ev::Power),
+                }
+            }
             WM_QUERYENDSESSION => {
                 push(Ev::Ending);
                 return LRESULT(1);
@@ -315,8 +308,7 @@ pub fn host() -> Result<isize> {
         let hi = GetModuleHandleW(None)?;
         let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, HOST, &home(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None)?;
         let _ = RegisterShellHookWindow(h);
-        let _ = RegisterPowerSettingNotification(h.into(), &windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
-        let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
+        livepixel_platform::sight::tell(h);
         // Another instance may run without our rights, or with more.
         let _ = ChangeWindowMessageFilterEx(h, call_message(), MSGFLT_ALLOW, None);
         livepixel_platform::clipboard::watch(id(h));

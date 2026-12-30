@@ -189,6 +189,8 @@ unsafe fn refresh(views: &mut Vec<View>) -> Result<()> {
     }
     Ok(())
 }
+/// Milliseconds between two looks around while nobody can see the screen.
+const AWAY: u32 = 1000;
 unsafe fn run() -> Result<()> {
     if !shell::register() {
         return Ok(());
@@ -198,6 +200,7 @@ unsafe fn run() -> Result<()> {
     // Without a compositor the glass is painted, so this may fail.
     backing::start();
     let tray = shell::Tray::new(owner);
+    livepixel_platform::sight::tell(owner);
     let paint = draw::Painter::new();
     let mut views = vec![];
     refresh(&mut views)?;
@@ -321,6 +324,12 @@ unsafe fn run() -> Result<()> {
                 }
                 shell::REVEAL => {
                     m.hidden = false;
+                    continue;
+                }
+                shell::SEEN => {
+                    m.away = wp.0 == 0;
+                    SetTimer(Some(owner), 1, 15, None);
+                    next = 15;
                     continue;
                 }
                 shell::TRAY => {
@@ -491,6 +500,15 @@ unsafe fn run() -> Result<()> {
         // Behind the frozen screen everything stays as it is, neither moving nor coming to the front.
         if livepixel::companion::frozen() {
             prev = cursor;
+            continue;
+        }
+        // Nothing is shown to nobody. What is due meanwhile, such as the end of the timer, still happens.
+        if m.away {
+            prev = cursor;
+            if next != AWAY {
+                SetTimer(Some(owner), 1, AWAY, None);
+                next = AWAY
+            }
             continue;
         }
         let foreground = GetForegroundWindow();

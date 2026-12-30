@@ -128,6 +128,8 @@ pub struct Model {
     aged: (usize, usize),
     pub revision: u64,
     pub hidden: bool,
+    /// The computer is locked, or its display is off.
+    pub away: bool,
     pub reload: bool,
     pub percent: bool,
     pub request: Option<(String, String)>,
@@ -169,6 +171,7 @@ impl Model {
             aged: (0, 0),
             revision: 1,
             hidden: false,
+            away: false,
             request: None,
             clock: crate::shared::Shared::default(),
             prefs: livepixel::Prefs::load(),
@@ -200,7 +203,7 @@ impl Model {
     pub fn poll(&mut self, now: Instant, mixing: bool) {
         let levels = self
             .wave
-            .get(if self.track.playing && self.prefs.bars && !self.hidden {
+            .get(if self.track.playing && self.prefs.bars && !self.hidden && !self.away {
                 &self.track.source
             } else {
                 ""
@@ -295,7 +298,7 @@ impl Model {
         }
         if now.duration_since(self.sampled) >= Duration::from_secs(1) {
             self.sampled = now;
-            self.monitor.list(&self.prefs.stats);
+            self.monitor.list(if self.away { &[] } else { &self.prefs.stats });
             if mixing {
                 let rows = mixer::rows().unwrap_or_default();
                 if rows != self.rows {

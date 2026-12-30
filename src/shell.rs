@@ -23,6 +23,8 @@ pub const TIMER: u32 = WM_APP + 9;
 pub const REVEAL: u32 = WM_APP + 8;
 /// Open the file shelf or the mixer where the pointer is. Its first value is the page.
 pub const PAGE: u32 = WM_APP + 10;
+/// The desktop can be seen, or cannot any more.
+pub const SEEN: u32 = WM_APP + 14;
 thread_local! {static PENDING:RefCell<Vec<(HWND,u32,WPARAM,LPARAM)>>=const{RefCell::new(Vec::new())};}
 pub fn pending() -> Vec<(HWND, u32, WPARAM, LPARAM)> {
     PENDING.with(|v| v.take())
@@ -33,9 +35,16 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_ERASEBKGND => LRESULT(1),
         WM_DROPFILES | WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_LBUTTONDOWN
         | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_SETTINGCHANGE | TIMER | WM_MOUSEWHEEL | WM_CAPTURECHANGED | TRAY | REVEAL | PAGE
-        | RELOAD => {
+        | RELOAD | SEEN => {
             PENDING.with(|v| v.borrow_mut().push((hwnd, msg, wp, lp)));
             LRESULT(0)
+        }
+        WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+            if let Some(seen) = livepixel_platform::sight::told(msg, wp, lp) {
+                // Such a message may arrive without the loop waking up. This one wakes it.
+                let _ = PostMessageW(Some(hwnd), SEEN, WPARAM(seen as usize), LPARAM(0));
+            }
+            LRESULT(1)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
