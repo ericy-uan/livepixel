@@ -140,6 +140,7 @@ Send a message: open the app, after "look", click the person, type the message, 
 Run a command: open_app Terminal, type_text the command, press Enter, after "look".
 Buy something: open_url the shop, after "look", click the exact product, after "look", click the buy button once.
 Fill in a form: click a field first, then type_text into it, then click the next field.
+Sign in: open_url the site, after "look", click the field for the name, type_text the name, type_password, press Enter.
 Use only a password that the user wrote. If it is missing, stop and say so.
 
 Examples:
