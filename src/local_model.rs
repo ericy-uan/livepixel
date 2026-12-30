@@ -210,6 +210,57 @@ fn new_runner_bytes(before: &[u32]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Run alone with --ignored --nocapture on an idle machine. Start and send
+    /// almost together to expose the cold path, then send with the same lease.
+    /// Never save a conversation or use the desktop agent.
+    #[test]
+    #[ignore = "starts the installed Gemma model and measures two local answers"]
+    fn profile_start_to_first_word() {
+        use super::super::{answer, Chat, Timing, RECOMMENDED};
+        use std::time::Instant;
+        let before = runners();
+        assert!(!resident(RECOMMENDED) && before.is_empty(), "close other model sessions first");
+        let start = Instant::now();
+        let window = StartSession::open(String::new());
+        let probe = std::thread::spawn(move || {
+            while start.elapsed() < Duration::from_secs(60) {
+                if new_runner_bytes(&before).is_some_and(|n| n > 0) {
+                    return Some(start.elapsed().as_millis());
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            None
+        });
+        for phase in ["cold", "warm"] {
+            let since = if phase == "cold" { start } else { Instant::now() };
+            let (_, messages) = Chat::default().ask("What is the capital of France? Give just its name.");
+            let mut ready = None;
+            let mut text = String::new();
+            let mut stats = Timing::default();
+            let mut updates = Vec::new();
+            answer(&Cancel::default(), "", messages, false, since, |p| match p {
+                Part::Model(m) => assert_eq!(m, RECOMMENDED),
+                Part::Text(t) => text.push_str(&t),
+                Part::Measured(t) => stats = t,
+                Part::Loading(100) => ready = Some(since.elapsed().as_millis()),
+                Part::Loading(n) => updates.push(n),
+                _ => {}
+            }).unwrap();
+            println!("{phase} ready_ms={ready:?} first_ms={:?} complete_ms={} progress={updates:?} tokens={:?}",
+                     stats.first_ms, since.elapsed().as_millis(), stats.tokens);
+            assert!(text.contains("Paris") && stats.first_ms.is_some() && stats.tokens.is_some());
+            assert!(updates.windows(2).all(|p| p[0] <= p[1]));
+            if phase == "warm" { assert!(updates.is_empty()); }
+        }
+        println!("first observed model process I/O at {:?} ms", probe.join().unwrap());
+        drop(window);
+        let closed = Instant::now();
+        while !runners().is_empty() || resident(RECOMMENDED) {
+            assert!(closed.elapsed() < Duration::from_secs(15), "model remained after close");
+            std::thread::sleep(CHECK);
+        }
+        println!("released in {} ms", closed.elapsed().as_millis());
+    }
     #[test]
     fn only_confirmed_readiness_can_report_100() {
         for (read, size, expected) in [(0, 0, 0), (50, 100, 45), (100, 100, 90), (150, 100, 96), (u64::MAX, 3, 96)] {
