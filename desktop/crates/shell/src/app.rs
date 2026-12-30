@@ -2224,7 +2224,7 @@ impl App {
         self.clear_countdown();
         self.st.chat.stop();
         let (n, messages) = self.st.chat.ask(q);
-        let job = self.st.chat.generation(self.st.cfg.bar.ask_model.clone(), messages);
+        let job = self.st.chat.generation(self.st.cfg.bar.ask_model.clone(), messages, self.st.cfg.bar.ask_web);
         crate::ask::start(&self.link, n, job);
         self.dirty |= topic::SEARCH | topic::VIEW;
     }

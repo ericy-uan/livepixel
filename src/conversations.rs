@@ -37,6 +37,13 @@ impl Bridge {
     }
 
     pub fn handle(&mut self, h: HWND, req: &Value) -> Result<Value, String> {
+        if req["action"] == "source" {
+            let url = req["url"].as_str().unwrap_or_default();
+            if !crate::answers::context::safe_link(url) || !livepixel_platform::util::open(url) {
+                return Err("Could not open this source.".into());
+            }
+            return Ok(Value::Null);
+        }
         if req["action"] == "models" {
             let tx = self.tx.clone();
             let window = h.0 as isize;
@@ -90,7 +97,7 @@ impl Bridge {
                     chat.exchanges = saved.turns;
                 }
                 let (n, messages) = chat.ask(q);
-                let job = chat.generation(prefs.ai_model, messages);
+                let job = chat.generation(prefs.ai_model, messages, prefs.ai_web);
                 let thread = chat.id;
                 let run = n.to_string();
                 let response = json!({"thread":thread,"run":run});
@@ -102,6 +109,7 @@ impl Bridge {
                         let mut message = json!({"event":"answer","thread":thread,"run":token});
                         match part {
                             Part::Model(name) => message["model"] = json!(name),
+                            Part::References(r) => message["references"] = json!(r),
                             Part::Text(s) => message["text"] = json!(s),
                             Part::Measured(m) => message["timing"] = json!(m),
                             Part::Done => message["done"] = json!(true),

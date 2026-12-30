@@ -158,7 +158,10 @@ fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
         ui.button(controls.cut_right(108.0), Some(g::ADD), "New chat", Kind::Normal, Act::ChatNew);
     }
     let model = st.chat.exchanges.last().map(|e| &e.model).filter(|m| !m.is_empty()).unwrap_or(&st.cfg.bar.ask_model);
-    let label = if model.is_empty() { "On this PC".to_owned() } else { format!("{model}   ·   On this PC") };
+    let ready = st.cfg.bar.ask_web && crate::ask::context::needs_web(st.draft(Field::Search));
+    let label = if ready { "Will check live sources".to_string() }
+        else if model.is_empty() { "On this PC".to_owned() }
+        else { format!("{model}   ·   On this PC") };
     ui.center(&label, controls.inset(6.0, 0.0), 12.0, 500, c.dim);
     let height = (0..st.chat.exchanges.len()).map(|i| exchange(ui, i, a.w, threaded).height + GAP).sum::<f32>();
     ui.out.body = Some((a, height.max(a.h)));
@@ -184,9 +187,12 @@ fn exchange(ui: &Ui, i: usize, w: f32, threaded: bool) -> ExchangeLayout {
     }
     let limit = w - 4.0;
     let qw = if threaded { (ui.p.measure(&e.question, 14.0, 400) + 2.0 * INSET + 2.0).max(46.0).min(w * 0.76) } else { limit };
-    let aw = if threaded { (ui.p.measure(&said, 14.0, 400) + 2.0 * INSET + 2.0).max(284.0).min(w * 0.84) } else { limit };
+    let refs = &e.references;
+    let min_width = if refs.sources.len() > 1 { 440.0 } else { 290.0 };
+    let aw = if threaded { (ui.p.measure(&said, 14.0, 400) + 2.0 * INSET + 2.0).max(min_width).min(w * 0.84) } else { limit };
     let qh = ui.p.height(&e.question, 14.0, 400, qw - 2.0 * INSET).ceil() + 22.0;
-    let ah = ui.p.height(&said, 14.0, 400, aw - 2.0 * INSET).ceil() + 49.0;
+    let links = if refs.sources.is_empty() && refs.note.is_empty() { 0.0 } else { 32.0 };
+    let ah = ui.p.height(&said, 14.0, 400, aw - 2.0 * INSET).ceil() + 49.0 + links;
     let question = rect(w - qw - 2.0, 2.0, qw, qh);
     let reply = rect(2.0, qh + if threaded { 10.0 } else { -5.0 }, aw, ah);
     ExchangeLayout { said, question, reply, height: reply.bottom() + 2.0, waiting }
@@ -219,6 +225,31 @@ fn talk(ui: &mut Ui) {
         ui.para(&e.question, q.inset(INSET, 11.0), 14.0, if threaded { c.text } else { c.dim });
         let bad = e.failed.is_some() && e.answer.is_empty();
         ui.para(&item.said, r.inset(INSET, 11.0), 14.0, if bad { c.warn } else { c.text });
+        let refs = &e.references;
+        let mut sources = rect(r.x + INSET, r.bottom() - 60.0, r.w - 2.0 * INSET, 24.0);
+        if !refs.note.is_empty() {
+            ui.p.icon(g::GLOBE, sources.cut_left(20.0), 12.0, c.dim);
+            ui.text(&refs.note, sources, 11.5, 500, c.dim);
+        } else if !refs.sources.is_empty() {
+            let count = refs.sources.len().min(3);
+            let max = (sources.w + 6.0) / count as f32 - 6.0;
+            for source in refs.sources.iter().take(count) {
+                if !crate::ask::context::safe_link(&source.url) { continue }
+                let name = if source.label == "Wikipedia" { &source.title } else { &source.label };
+                let width = (ui.p.measure(name, 11.0, 500) + 34.0).min(max);
+                let chip = sources.cut_left(width);
+                sources.cut_left(6.0);
+                ui.p.fill(chip, 12.0, c.well);
+                ui.p.stroke(chip, 12.0, 0.8, c.line);
+                let mut label = chip.inset(8.0, 0.0);
+                ui.p.icon(g::GLOBE, label.cut_left(13.0), 10.5, c.dim);
+                label.cut_left(4.0);
+                ui.text(name, label, 11.0, 500, c.text);
+                let title = format!("{} · {}", source.label, source.title);
+                let target = ui.spot(chip, &title, 12.0, Act::Url(source.url.clone()));
+                target.tip = Some(title);
+            }
+        }
         if !crate::ask::shown(&e.answer).is_empty() {
             let line = rect(r.x + INSET, r.bottom() - 30.0, r.w - 61.0, 22.0);
             ui.text(&e.timing.label(item.waiting), line, 11.5, 400, c.dim);
@@ -273,7 +304,9 @@ fn results(ui: &mut Ui, mut a: Rect) {
     if st.results.is_empty() {
         if can_ask(st) {
             let mut prompt = a.center(a.w, 68.0);
-            ui.button(prompt.cut_top(36.0).center(176.0, 36.0), None, "Ask on this PC", Kind::Normal, Act::AskStart);
+            let lookup = st.cfg.bar.ask_web && crate::ask::context::needs_web(st.draft(Field::Search));
+            let (icon, label) = if lookup { (Some(g::GLOBE), "Ask with live sources") } else { (None, "Ask on this PC") };
+            ui.button(prompt.cut_top(36.0).center(198.0, 36.0), icon, label, Kind::Normal, Act::AskStart);
             let hint = if worth_asking(st) { "Sends after 1.5 s   ·   Press Enter to ask now" } else { "Press Enter for an answer" };
             ui.center(hint, prompt, 12.0, 400, c.dim);
         } else {

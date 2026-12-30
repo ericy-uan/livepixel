@@ -69,3 +69,8 @@ body.chatMode[data-backdrop="solid"]{background:#232323}
 @media(prefers-reduced-motion:no-preference){.chatMode.motion .chatExchange:last-child{animation:appear .22s cubic-bezier(.24,.82,.34,1.12)}@keyframes appear{from{opacity:0;transform:translateY(8px)}}}
 
 .chatMode button#yes{color:white}.chatMode .onDevice{font-variant-numeric:tabular-nums}
+
+.chatSources:not(:empty){display:flex;gap:5px;flex-wrap:wrap;margin:8px 0 3px;color:var(--soft);font-size:12px}
+#chatPage .sourceLink{border-radius:14px;max-width:min(225px,100%);font-size:11.5px;font-weight:500;min-height:25px;padding:3px 9px;gap:6px}
+.sourceLink span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sourceLink i{font-size:12px;flex-shrink:0}

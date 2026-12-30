@@ -95,6 +95,7 @@ fn apply(c:&mut Config,p:&Prefs){
     b.blocked=if p.block_shortcuts{blocked(&p.blocked_keys,&own_shortcuts())}else{vec![]};
     b.ask=p.ask_ai;
     b.ask_model=p.ai_model.clone();
+    b.ask_web=p.ai_web;
     b.order=if b.compact {vec![Pill, Apps, Status]} else {
         p.elements.iter().filter_map(|s|match s.as_str(){
             "disk"=>Some(Disk),"cpu"=>Some(Cpu),"gpu"=>Some(Gpu),"memory"=>Some(Memory),"network"=>Some(Network),

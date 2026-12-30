@@ -36,7 +36,18 @@ fn status(code: u32) -> HRESULT {
 }
 
 /// Not more than about `limit` bytes. `so_far` hears how many there are.
-pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+pub fn fetch(url: &str, limit: usize, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    read_url(url, limit, false, so_far)
+}
+
+/// Short, credential-free document requests for the optional Start lookup.
+/// Redirects are disallowed so a source cannot forward a query to another host.
+pub fn lookup(url: &str, limit: usize) -> Result<String> {
+    let bytes = read_url(url, limit, true, |_| {})?;
+    String::from_utf8(bytes).map_err(|_| E_INVALIDARG.into())
+}
+
+fn read_url(url: &str, limit: usize, lookup: bool, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
     unsafe {
         let wide: Vec<u16> = url.encode_utf16().collect();
         // A length of 0 tells WinHTTP to look for a terminating NUL, which wide does not have.
@@ -53,12 +64,24 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         // SAFETY: the host pointer lies inside wide, which outlives this block.
         let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
-        let agent = HSTRING::from(concat!("LivePixel/", env!("CARGO_PKG_VERSION")));
+        let agent = if lookup {
+            HSTRING::from(concat!("LivePixel/", env!("CARGO_PKG_VERSION"), " (https://github.com/ericy-uan/livepixel)"))
+        } else {
+            HSTRING::from(concat!("LivePixel/", env!("CARGO_PKG_VERSION")))
+        };
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
+        if lookup {
+            WinHttpSetTimeouts(s.0, 2000, 2000, 2000, 3200)?;
+        } else {
+            WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
+        }
         // No compression: with it, reading fails on some machines, and the documents are small.
         let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
         let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        if lookup {
+            let flags = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+            WinHttpSetOption(Some(r.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&flags.to_ne_bytes()))?;
+        }
         WinHttpSendRequest(r.0, None, None, 0, 0, 0)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
         let (mut code, mut n) = (0u32, 4u32);
@@ -73,6 +96,9 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
             WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n)?;
             if n == 0 || out.len() > limit {
                 break;
+            }
+            if lookup && out.len() + n as usize > limit {
+                return Err(E_INVALIDARG.into());
             }
             out.extend_from_slice(&b[..n as usize]);
             so_far(out.len());

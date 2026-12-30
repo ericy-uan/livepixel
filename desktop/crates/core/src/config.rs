@@ -205,6 +205,8 @@ pub struct Bar {
     pub ask: bool,
     #[serde(skip)]
     pub ask_model: String,
+    #[serde(skip)]
+    pub ask_web: bool,
     pub edge: Edge,
     pub order: Vec<Element>,
     pub all_screens: bool,
@@ -374,6 +376,7 @@ impl Default for Bar {
             blocked: vec![],
             ask: false,
             ask_model: String::new(),
+            ask_web: false,
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,

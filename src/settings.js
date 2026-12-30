@@ -207,7 +207,8 @@ function start(){
     return header('Start menu','')+
     group(pref('searchFirst','Search-first layout')+pref('winKey','Open with either Windows key','Win+Q and Win+S open it too.'))+
     '<h2>Answers</h2>'+group(pref('askAi','Answer when nothing matches','Start asks after 1.5 seconds. Press Enter to send now. Closing Start clears the view and keeps replies in Conversations.')+
-    '<div id="modelPicker" style="display:contents">'+modelPicker()+'</div>')+
+    '<div id="modelPicker" style="display:contents">'+modelPicker()+'</div>'+
+    pref('aiWeb','Live search','Send short topics to Wikipedia or Google News. World headlines use BBC News. Weather uses Open-Meteo. Start shows a globe before a search. Type “web:” to look up a topic. Date and time always come from Windows.'))+
     '<h2>Favourite apps</h2>'+pins('favourites')+'<p class="muted">By default Start uses the first six pins.</p>';
 }
 function capture(){

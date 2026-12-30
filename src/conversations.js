@@ -63,7 +63,7 @@ const conversations=(()=>{
     function turnNode(t,i){
         const entry=document.createElement('article');
         entry.className='chatExchange';
-        entry.innerHTML='<div class="chatUser"></div><div class="chatReply"><div class="answerText"></div>'+
+        entry.innerHTML='<div class="chatUser"></div><div class="chatReply"><div class="answerText"></div><div class="chatSources"></div>'+
             '<div class="chatStats"><span></span><button class="copyChat" aria-label="Copy answer" title="Copy answer" data-copy="'+i+'">'+ic('copy')+'</button></div></div>';
         entry.querySelector('.chatUser').textContent=t.question;
         updateTurn(entry,t);
@@ -73,6 +73,22 @@ const conversations=(()=>{
         entry.querySelector('.answerText').textContent=t.answer||t.failed||(t.pending?'Thinking…':'Stopped.');
         entry.querySelector('.chatStats span').textContent=t.answer?(t.model?t.model+'   ·   ':'')+timing(t.timing,t.pending):'';
         entry.querySelector('.copyChat').hidden=!t.answer;
+        const sources=entry.querySelector('.chatSources');
+        if(sources.references!==t.references){
+            const refs=sources.references=t.references;
+            sources.replaceChildren();
+            if(refs?.note)sources.textContent=refs.note;
+            for(const source of (refs?.sources||[]).slice(0,3)){
+                const b=document.createElement('button');
+                b.className='sourceLink';
+                b.title=source.label+' · '+source.title;
+                b.setAttribute('aria-label',b.title);
+                b.dataset.source=source.url;
+                b.innerHTML=ic('e774')+'<span></span>';
+                b.querySelector('span').textContent=source.label==='Wikipedia'?source.title:source.label;
+                sources.append(b);
+            }
+        }
     }
     function timeline(){
         if(!active())return;
@@ -155,6 +171,7 @@ const conversations=(()=>{
         const turn=state.turns.at(-1);
         if(m.text)turn.answer+=m.text;
         if(m.model)turn.model=m.model;
+        if(m.references)turn.references=m.references;
         if(m.timing)turn.timing=m.timing;
         if(active()){
             const log=$('conversationLog');
@@ -168,6 +185,7 @@ const conversations=(()=>{
         const b=e.target.closest('button');
         if(!b)return;
         if(b.dataset.thread)return open(b.dataset.thread);
+        if(b.dataset.source)return call('source',{url:b.dataset.source});
         if(b.dataset.copy!==undefined){
             const text=state.turns[Number(b.dataset.copy)]?.answer;
             if(!text)return;

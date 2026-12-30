@@ -79,7 +79,9 @@ pub struct Prefs {
     pub blocked_keys: Vec<String>,
     /// Answer in Start when nothing matches, with a model that runs on this computer.
     pub ask_ai: bool,
-    /// Its name in Ollama. Empty: the first one installed.
+    /// Enable public topic lookup independently of local inference.
+    pub ai_web: bool,
+    /// Model tag in Ollama. Empty prefers Qwen, then the first available model.
     pub ai_model: String,
     pub custom_pins: bool,
     pub custom_favourites: bool,
@@ -157,6 +159,7 @@ impl Default for Prefs {
             block_shortcuts: false,
             blocked_keys: BLOCKABLE.iter().filter(|k| !KEPT.contains(k)).map(|k| k.to_string()).collect(),
             ask_ai: true,
+            ai_web: false,
             ai_model: String::new(),
             custom_pins: false,
             custom_favourites: false,

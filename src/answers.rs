@@ -1,5 +1,7 @@
-//! Answers in Start from a model that runs on this computer, through Ollama. Only the loopback
-//! address is ever used, and models that Ollama would hand on to a server are refused.
+//! Inference runs through Ollama on loopback. Cloud-backed models are refused.
+//! Optional information lookups use fixed public providers in a separate module.
+#[path = "answer_context.rs"]
+pub mod context;
 #[path = "conversation_store.rs"]
 pub mod history;
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,7 @@ const PORT: u16 = 11434;
 const RECOMMENDED: &str = "qwen3.5:4b";
 const ROLE: &str = "You answer inside a small Start menu on Windows. If the text is a word or term, define it. If it is a question, answer it. \
 Begin with the answer itself. Use plain text without Markdown and at most 120 words unless asked for more. Answer in the language of the question. \
-You have no internet access. Say so when something recent matters, and say when you are not sure. \
+Use the supplied clock and evidence. Give direct answers without filler or unsolicited caveats. \
 For arithmetic, use the previous numeric result for follow-up calculations. Double-check basic sums.";
 /// How much of the conversation the model gets to see again.
 const REMEMBERED: usize = 8;
@@ -59,6 +61,7 @@ pub struct Exchange {
     pub failed: Option<String>,
     pub timing: Timing,
     pub model: String,
+    pub references: context::References,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Chat {
@@ -72,6 +75,7 @@ pub struct Chat {
 }
 pub enum Part {
     Model(String),
+    References(context::References),
     Text(String),
     Measured(Timing),
     Done,
@@ -86,7 +90,7 @@ impl Chat {
     pub fn leave(&mut self) {
         *self = Self::default();
     }
-    pub fn generation(&mut self, model: String, messages: Vec<Value>) -> Generation {
+    pub fn generation(&mut self, model: String, messages: Vec<Value>, online: bool) -> Generation {
         if self.id.is_empty() {
             self.id = history::new_id();
         }
@@ -94,6 +98,7 @@ impl Chat {
         Generation {
             id: self.id.clone(),
             first,
+            online,
             model,
             messages,
             cancel: self.cancel.clone(),
@@ -136,6 +141,7 @@ impl Chat {
         let Some(e) = self.exchanges.last_mut() else { return false };
         match part {
             Part::Model(name) => e.model = name,
+            Part::References(r) => e.references = r,
             Part::Text(t) => e.answer.push_str(&t),
             Part::Measured(m) => e.timing = m,
             Part::Done => {
@@ -197,6 +203,7 @@ impl Cancel {
 pub struct Generation {
     id: String,
     first: bool,
+    online: bool,
     model: String,
     messages: Vec<Value>,
     cancel: Cancel,
@@ -209,9 +216,10 @@ impl Generation {
             model: self.model.clone(),
             ..Default::default()
         };
-        let reply = answer(&self.cancel, &self.model, self.messages, self.since, |part| {
+        let reply = answer(&self.cancel, &self.model, self.messages, self.online, self.since, |part| {
             match &part {
                 Part::Model(name) => turn.model = name.clone(),
+                Part::References(r) => turn.references = r.clone(),
                 Part::Text(t) => turn.answer.push_str(t),
                 Part::Measured(t) => turn.timing = *t,
                 _ => {}
@@ -362,7 +370,7 @@ fn metadata(path: &str, body: Option<&Value>) -> Said<Value> {
     let r = request(wake()?, path, body)?;
     serde_json::from_reader(r.take(4 << 20)).map_err(|_| "Could not read the local model details from Ollama.".into())
 }
-fn answer(cancel: &Cancel, wanted: &str, messages: Vec<Value>, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
+fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let model = choose(&metadata("/api/tags", None)?, wanted)?;
     // Check the resolved model too. A local-looking alias can refer to a cloud model.
     check_model(&model)?;
@@ -370,6 +378,8 @@ fn answer(cancel: &Cancel, wanted: &str, messages: Vec<Value>, since: Instant, m
     if cancel.stopped() {
         return Ok(());
     }
+    context::prepare(&mut messages, online, cancel, |refs| emit(Part::References(refs)));
+    if cancel.stopped() { return Ok(()); }
     let ask = chat_request(&model, messages);
     let mut timing = Timing::default();
     let stream = wake()?;
@@ -434,7 +444,7 @@ mod tests {
     fn a_new_start_is_empty_and_never_inherits_a_closed_conversation() {
         let mut c = Chat::default();
         let (n, messages) = c.ask("Tell me something");
-        let first = c.generation(RECOMMENDED.into(), messages);
+        let first = c.generation(RECOMMENDED.into(), messages, false);
         let id = c.id.clone();
         c.leave();
         assert!(!first.cancel.stopped(), "submitted questions still finish after close");
@@ -442,7 +452,7 @@ mod tests {
         assert!(!c.open && c.exchanges.is_empty() && c.waiting.is_none() && c.id.is_empty());
         let (_, messages) = c.ask("Next question");
         assert_eq!(messages.len(), 2);
-        let second = c.generation(RECOMMENDED.into(), messages);
+        let second = c.generation(RECOMMENDED.into(), messages, false);
         assert_ne!(id, second.id);
         assert!(second.first);
     }
@@ -450,7 +460,7 @@ mod tests {
     fn stopping_a_generation_cancels_its_worker() {
         let mut c = Chat::default();
         let (_, messages) = c.ask("note");
-        let job = c.generation(RECOMMENDED.into(), messages);
+        let job = c.generation(RECOMMENDED.into(), messages, false);
         c.stop();
         assert!(job.cancel.stopped());
     }
@@ -492,7 +502,7 @@ mod tests {
             let (n, messages) = chat.ask(question);
             let since = Instant::now();
             let mut first = None;
-            answer(&chat.cancel.clone(), RECOMMENDED, messages, since, |part| {
+            answer(&chat.cancel.clone(), RECOMMENDED, messages, false, since, |part| {
                 if matches!(part, Part::Text(_)) {
                     first.get_or_insert_with(|| since.elapsed());
                 }
@@ -505,6 +515,31 @@ mod tests {
             eprintln!("{}", turn.timing.label(false));
             eprintln!("First text {first:?}, total {:?}, answer {got}", since.elapsed());
             assert!(got.contains(expected), "expected {expected}, got {got}");
+        }
+    }
+    #[test]
+    #[ignore = "needs local models and public information providers"]
+    fn real_clock_and_live_grounding() {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let weekday = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"][now.wDayOfWeek as usize];
+        for (q, expected, web) in [
+            ("What day of the week is it today? Give the weekday.", weekday, false),
+            ("Who hosted the 2024 Summer Olympics?", "paris", true),
+            ("Who won Euro 2024?", "spain", true),
+            ("Which moon of Saturn has lakes?", "titan", true),
+            ("What is the weather in London now?", "london", true),
+            ("Give me today's world headlines.", "", true),
+        ] {
+            let mut chat = Chat::default();
+            let (n, messages) = chat.ask(q);
+            answer(&chat.cancel.clone(), RECOMMENDED, messages, true, Instant::now(), |part| {
+                assert!(chat.hear(n, part));
+            }).unwrap();
+            let result = &chat.exchanges[0];
+            eprintln!("{q} | {} | {} links | {}", result.timing.label(false), result.references.sources.len(), result.answer.chars().take(160).collect::<String>());
+            assert_eq!(!result.references.sources.is_empty(), web);
+            assert!(result.timing.first_ms.is_some() && result.timing.tokens_per_second.is_some());
+            assert!(result.answer.to_lowercase().contains(expected));
         }
     }
     #[test]
