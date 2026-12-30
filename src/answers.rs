@@ -594,11 +594,40 @@ fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool,
         return Ok(());
     }
     let lease = local_model::Lease::acquire(&model, &tags)?;
-    lease.wait(cancel, &mut emit)?;
-    if cancel.stopped() { return Ok(()); }
-    context::prepare(&mut messages, online, cancel, |refs| emit(Part::References(refs)));
+    // Loading is already running. Start network I/O immediately if a public
+    // lookup is needed, while keeping all UI callbacks on this worker.
+    let earlier = messages.iter().rev().skip(1).find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str());
+    let question = messages.last().and_then(|m| m["content"].as_str()).unwrap_or_default();
+    if online && context::needs_web(question, earlier) {
+        prepare_while_loading(
+            |tx| context::prepare(&mut messages, true, cancel, |refs| { let _ = tx.send(Part::References(refs)); }),
+            |progress| lease.wait(cancel, progress),
+            &mut emit,
+        )?;
+    } else {
+        lease.wait(cancel, &mut emit)?;
+        if cancel.stopped() { return Ok(()); }
+        context::prepare(&mut messages, online, cancel, |refs| emit(Part::References(refs)));
+    }
     if cancel.stopped() { return Ok(()); }
     converse(cancel, chat_request(&model, messages), since, emit)
+}
+fn prepare_while_loading(
+    prepare: impl FnOnce(std::sync::mpsc::Sender<Part>) + Send,
+    wait: impl FnOnce(&mut dyn FnMut(Part)) -> Said<()>,
+    emit: &mut impl FnMut(Part),
+) -> Said<()> {
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || prepare(tx));
+        wait(&mut |part| {
+            rx.try_iter().for_each(&mut *emit);
+            emit(part);
+        })?;
+        rx.into_iter().for_each(emit);
+        Ok(())
+    })
 }
 /// One request to a model that is ready, up to its last word.
 fn converse(cancel: &Cancel, mut ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
@@ -657,6 +686,28 @@ fn converse(cancel: &Cancel, mut ask: Value, since: Instant, mut emit: impl FnMu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retrieval_starts_before_loading_finishes_and_delivers_both_results() {
+        let (started, signal) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let mut updates = Vec::new();
+        prepare_while_loading(move |tx| {
+            tx.send(Part::Text("lookup".into())).unwrap();
+            started.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+            tx.send(Part::Text("ready".into())).unwrap();
+        }, |notify| {
+            signal.recv_timeout(Duration::from_secs(3)).unwrap();
+            notify(Part::Loading(45));
+            release.send(()).unwrap();
+            Ok(())
+        }, &mut |event| match event {
+            Part::Text(s) => updates.push(s),
+            Part::Loading(p) => updates.push(p.to_string()),
+            _ => unreachable!(),
+        }).unwrap();
+        assert_eq!(updates, ["lookup", "45", "ready"]);
+    }
     #[test]
     fn follow_ups_carry_the_conversation() {
         let mut c = Chat::default();
