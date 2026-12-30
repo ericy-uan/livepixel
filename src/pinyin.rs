@@ -1,10 +1,10 @@
 //! Local composition. English typing goes straight to Windows. Nothing typed is logged or learned.
-use crate::{draw::*, editor, glass::Shape, shell, shortcuts};
-use inputx_pinyin::{PinyinEngine, Session};
+use crate::{draw::*, editor, glass::Shape, ime::{Dictionary, Mix}, memory::Memory, shell, shortcuts, typing::{Tools, Typing}};
 use livepixel::Prefs;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    thread::JoinHandle,
 };
 use windows::{
     core::w,
@@ -35,6 +35,12 @@ enum Key {
     Raw,
     Cancel,
     Page(bool),
+    /// To the next choice or the one before.
+    Step(bool),
+    /// Between syllables.
+    Mark,
+    /// The first or the last character of the marked word only.
+    Edge(bool),
 }
 fn letter(v: u16, left: bool, right: bool) -> Key {
     let ch = v as u8 as char;
@@ -108,17 +114,23 @@ unsafe fn route(k: VIRTUAL_KEY) -> bool {
         return false;
     } else if COMPOSING.get() && (VK_1.0..=VK_9.0).contains(&k.0) {
         Key::Select((k.0 - VK_1.0) as usize)
+    } else if COMPOSING.get() && k == VK_OEM_7 {
+        Key::Mark
+    } else if COMPOSING.get() && (k == VK_OEM_4 || k == VK_OEM_6) {
+        Key::Edge(k == VK_OEM_4)
     } else if let Some(c) = punctuation(k).filter(|_| PUNCT.get()) {
         Key::Punctuation(c)
     } else if COMPOSING.get() {
         match k {
-            VK_SPACE => Key::Select(0),
+            VK_SPACE => Key::Select(usize::MAX),
             VK_ESCAPE => Key::Cancel,
             VK_RETURN => Key::Raw,
             VK_BACK => Key::Back,
-            VK_NEXT | VK_OEM_PLUS => Key::Page(true),
-            VK_PRIOR | VK_OEM_MINUS => Key::Page(false),
-            VK_TAB | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
+            VK_NEXT | VK_OEM_PLUS | VK_DOWN => Key::Page(true),
+            VK_PRIOR | VK_OEM_MINUS | VK_UP => Key::Page(false),
+            VK_RIGHT | VK_TAB => Key::Step(true),
+            VK_LEFT => Key::Step(false),
+            VK_HOME | VK_END | VK_DELETE => {
                 COMPOSING.set(false);
                 PENDING.with_borrow_mut(|q| {
                     q.push_back((HWND::default(), HWND::default(), Key::Cancel))
@@ -133,7 +145,8 @@ unsafe fn route(k: VIRTUAL_KEY) -> bool {
     let Some(g) = context() else { return false };
     match key {
         Key::Letter(_) => COMPOSING.set(true),
-        Key::Raw | Key::Cancel | Key::Select(_) | Key::Punctuation(_) => COMPOSING.set(false),
+        // A selection may leave letters over. `tick` says when the composition is finished.
+        Key::Raw | Key::Cancel | Key::Punctuation(_) => COMPOSING.set(false),
         _ => {}
     }
     PENDING.with_borrow_mut(|q| q.push_back((g.hwndActive, g.hwndFocus, key)));
@@ -153,63 +166,6 @@ unsafe extern "system" fn keys(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     CallNextHookEx(None, n, wp, lp)
 }
-fn lookup(engine: &PinyinEngine, letters: &str) -> Vec<String> {
-    let mut s = Session::new(engine);
-    for c in letters.chars() {
-        s.input_char(c)
-    }
-    s.candidates().iter().take(81).cloned().collect()
-}
-fn suggestions(engine: &PinyinEngine, p: &Prefs, letters: &str) -> Vec<String> {
-    if letters.is_empty() {
-        return vec![];
-    }
-    let mut out = vec![];
-    for exact in [true, false] {
-        for (input, word) in &p.preferred {
-            if (if exact {
-                input == letters
-            } else {
-                p.match_prefix && input.starts_with(letters)
-            }) && !out.contains(word)
-            {
-                out.push(word.clone())
-            }
-        }
-    }
-    let mut words = lookup(engine, letters);
-    // Join dictionary words when a whole sentence has no direct entry.
-    if words.is_empty() && letters.len() > 1 && letters.len() <= 48 {
-        let mut best = vec![None; letters.len() + 1];
-        best[0] = Some((0usize, String::new()));
-        for end in 1..=letters.len() {
-            for start in (end.saturating_sub(18))..end {
-                let Some((cost, prefix)) = best[start].clone() else {
-                    continue;
-                };
-                if best[end].as_ref().is_some_and(|(c, _)| *c <= cost + 1) {
-                    continue;
-                }
-                let mut options = vec![];
-                engine
-                    .dict()
-                    .lookup_into(&letters[start..end], &mut options);
-                if let Some(first) = options.first() {
-                    best[end] = Some((cost + 1, prefix + first))
-                }
-            }
-        }
-        if let Some((_, text)) = best.pop().flatten() {
-            words.push(text)
-        }
-    }
-    for item in words {
-        if !out.contains(&item) {
-            out.push(item)
-        }
-    }
-    out
-}
 fn send(text: &str) -> bool {
     let inputs: Vec<_> = text
         .encode_utf16()
@@ -227,10 +183,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 pub struct Chinese {
     hook: Option<HHOOK>,
     hwnd: HWND,
-    engine: Option<PinyinEngine>,
-    text: String,
-    choices: Vec<String>,
-    page: usize,
+    dict: Option<Dictionary>,
+    /// The dictionary is put in order while the first letters are still on their way.
+    coming: Option<JoinHandle<Dictionary>>,
+    memory: Memory,
+    mix: Mix,
+    typing: Typing,
     focus: Option<(HWND, HWND)>,
     shape: Shape,
     back: crate::backing::Backing,
@@ -241,6 +199,7 @@ pub struct Chinese {
 impl Chinese {
     pub unsafe fn configure(&mut self, owner: HWND, prefs: &Prefs) -> bool {
         self.cancel();
+        self.typing.size = 9;
         PUNCT.set(prefs.chinese_punctuation);
         OWNER.set(owner);
         if !prefs.pinyin {
@@ -262,11 +221,16 @@ impl Chinese {
         }
         self.hook.is_some()
     }
+    /// The dictionary, at the latest now.
+    fn load(&mut self) {
+        if self.dict.is_none() {
+            let ready = self.coming.take().and_then(|t| t.join().ok());
+            self.dict = Some(ready.unwrap_or_else(Dictionary::new))
+        }
+    }
     pub fn cancel(&mut self) {
         COMPOSING.set(false);
-        self.text.clear();
-        self.choices.clear();
-        self.page = 0;
+        self.typing.clear();
         self.focus = None;
         self.anchor = None;
         self.back.hide();
@@ -330,10 +294,10 @@ impl Chinese {
         };
         let (r, scale) = editor::monitor(anchor);
         let batch = self
-            .choices
+            .typing
+            .shown()
             .iter()
-            .skip(self.page * 9)
-            .take(9)
+            .map(|c| c.text.clone())
             .collect::<Vec<_>>();
         let widths = batch
             .iter()
@@ -346,12 +310,12 @@ impl Chinese {
             return;
         };
         c.pill(width, 74.);
-        c.text(&self.text, 22., 20., width - 104., 14., BOLD, INK, false);
+        c.text(&(self.typing.done() + &self.typing.spelling()), 22., 20., width - 104., 14., BOLD, INK, false);
         c.text(
             &format!(
                 "{}/{}",
-                self.page + 1,
-                self.choices.len().div_ceil(9).max(1)
+                self.typing.page() + 1,
+                self.typing.pages()
             ),
             width - 78.,
             20.,
@@ -377,7 +341,7 @@ impl Chinese {
         }
         for (i, word) in batch.iter().enumerate() {
             let len = widths[i] * step.clamp(0.45, 1.35);
-            if i == 0 {
+            if i + self.typing.page() * 9 == self.typing.at {
                 c.lens(x, 34., len, 30., 15.)
             }
             c.text(&(i + 1).to_string(), x + 3., 48., 15., 11., REG, DIM, true);
@@ -412,6 +376,9 @@ impl Chinese {
         while let Some((window, focus, key)) = PENDING.with_borrow_mut(|q| q.pop_front()) {
             if let Key::Toggle(on) = key {
                 self.cancel();
+                if on && self.dict.is_none() && self.coming.is_none() {
+                    self.coming = Some(std::thread::spawn(Dictionary::new))
+                }
                 result = Some(if on {
                     "简体中文   ·   Pinyin"
                 } else {
@@ -429,61 +396,51 @@ impl Chinese {
                 continue;
             };
             self.focus = Some((window, focus));
-            let mut output = String::new();
-            let mut refresh = false;
+            self.load();
+            let dict = self.dict.as_ref().unwrap();
+            let tools = Tools { dict, memory: &self.memory, mix: &self.mix, preferred: &prefs.preferred, ahead: prefs.match_prefix };
+            let typing = &mut self.typing;
+            let mut output = None;
             match key {
-                Key::Letter(ch) => {
-                    if self.text.len() < 48 {
-                        self.text.push(ch);
-                        refresh = true
-                    }
-                }
-                Key::Back => {
-                    self.text.pop();
-                    refresh = true
-                }
+                Key::Letter(ch) => typing.letter(ch, &tools),
+                Key::Mark => typing.mark(&tools),
+                Key::Back => typing.back(&tools),
+                Key::Page(forward) => typing.turn(forward),
+                Key::Step(forward) => typing.step(forward),
                 Key::Select(i) => {
-                    if let Some(item) = self.choices.get(self.page * 9 + i) {
-                        output.clone_from(item)
-                    } else if self.choices.is_empty() && i == 0 {
-                        output.clone_from(&self.text)
+                    let i = if i == usize::MAX { Some(typing.at) } else { typing.place(i) };
+                    if typing.choices.is_empty() {
+                        output = Some(typing.raw())
+                    } else if let Some((text, _)) = i.and_then(|i| typing.choose(i, &tools)) {
+                        output = Some(text)
                     }
                 }
-                Key::Raw => output.clone_from(&self.text),
-                Key::Literal(ch) => {
-                    if !self.text.is_empty() {
-                        output.clone_from(&self.text)
-                    }
-                    output.push(ch)
+                Key::Edge(first) => {
+                    let word = typing.choices.get(typing.at).map(|c| c.text.clone()).unwrap_or_default();
+                    let c = if first { word.chars().next() } else { word.chars().last() };
+                    output = c.map(|c| format!("{}{c}", typing.done()))
                 }
+                Key::Raw => output = Some(typing.raw()),
+                Key::Literal(ch) => output = Some(format!("{}{ch}", typing.raw())),
                 Key::Punctuation(ch) => {
-                    output.clone_from(self.choices.get(self.page * 9).unwrap_or(&self.text));
-                    output.push(ch)
-                }
-                Key::Page(fwd) => {
-                    if fwd {
-                        self.page = (self.page + 1).min(self.choices.len().saturating_sub(1) / 9)
-                    } else {
-                        self.page = self.page.saturating_sub(1)
-                    }
+                    let word = typing.choices.get(typing.at).map(|c| c.text.clone());
+                    output = Some(match word {
+                        Some(word) => format!("{}{word}{ch}", typing.done()),
+                        None => format!("{}{ch}", typing.raw()),
+                    })
                 }
                 _ => {}
             }
-            if !output.is_empty() {
+            if let Some(output) = output.filter(|o| !o.is_empty()) {
                 self.cancel();
                 if GetForegroundWindow() == window && !send(&output) {
                     result = Some("Windows blocked input")
                 }
                 continue;
             }
-            if self.text.is_empty() {
+            if self.typing.is_empty() {
                 self.cancel();
                 continue;
-            }
-            if refresh {
-                let engine = self.engine.get_or_insert_with(PinyinEngine::new);
-                self.choices = suggestions(engine, prefs, &self.text);
-                self.page = 0;
             }
             COMPOSING.set(true);
             self.show(&g, brush)
@@ -508,18 +465,6 @@ mod tests {
     use super::*;
     #[test]
     fn chinese_and_shifts() {
-        let engine = PinyinEngine::new();
-        let mut p = Prefs::default();
-        p.preferred.push(("yxq".into(), "优先区".into()));
-        for seq in ["y", "yx", "yxq"] {
-            assert_eq!(suggestions(&engine, &p, seq)[0], "优先区")
-        }
-        p.preferred.push(("yx".into(), "优先".into()));
-        assert_eq!(suggestions(&engine, &p, "yx")[0], "优先");
-        assert_eq!(suggestions(&engine, &p, "zhongguo")[0], "中国");
-        assert!(suggestions(&engine, &p, "nihao")
-            .iter()
-            .any(|s| s == "你好"));
         for (a, b, c) in [(true, false, 'a'), (false, true, 'a'), (true, true, 'A')] {
             assert_eq!(letter(65, a, b), Key::Literal(c))
         }

@@ -57,6 +57,25 @@ The network panel lists the apps with the most traffic: the speed of each right 
 
 The storage panel lists the apps that read and write the most right now. Windows gives the exact list to administrators only, so these figures are an estimate: what the drives really moved is exact, and it is shared out among the apps that asked for it. Reading from memory does not count.
 
+## Chinese input
+
+Caps Lock switches between English and Simplified Chinese. Everything works offline.
+
+- Type whole sentences. LivePixel splits the letters into syllables and joins the likeliest words: `jintiantianqizhenhao` becomes 今天天气真好.
+- First letters are enough, alone or mixed: `nh`, `zhongg`, `zgrmjfj`. A syllable at the end may be unfinished, and slips such as `zhogn` are understood.
+- Pick a word for the first syllables and the rest stays. Backspace turns a picked word back into letters.
+- `'` separates syllables: `xi'an` is 西安, not 先.
+
+| Key | While typing Pinyin |
+| --- | --- |
+| Space | Take the marked word |
+| 1 – 9 | Take a word of this page |
+| ← → or Tab | Move the mark |
+| ↑ ↓, − =, Page Up, Page Down | Turn the page |
+| [ ] | Take only the first or the last character of the marked word |
+| Enter | Keep the letters |
+| Esc | Cancel |
+
 ## OpenCapture
 
 Keep OpenCapture running and use your existing shortcuts. If they stop responding, **LivePixel Settings → OpenCapture → Restart OpenCapture** closes it and starts it again. OpenCapture manages review and the clipboard. LivePixel watches the top level of `%USERPROFILE%\iCloudDrive\OpenCapture\Captures` and `Videos`. It adds newly appearing media files once their size stabilises. Existing files and private pending recordings are skipped. Files copied manually into those folders can appear too. Set the environment variable `OPENCAPTURE_HOME` before launch if the installation moves. The scissors action opens Captures with the newest files first.
