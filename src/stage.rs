@@ -257,15 +257,21 @@ impl Stage {
         moving
     }
     /// Take away what has faded. True while something still has to.
+    ///
+    /// Even to ask what is on something sends the compositor a change, so it is asked only if there is something to take away.
     pub fn tidy(&mut self, now: Instant) -> bool {
         let over = |gone: &Option<Instant>| gone.is_some_and(|t| now > t + Duration::from_millis(20));
-        if let Ok(kids) = self.inks.Children() {
-            self.pages.retain(|p| !over(&p.gone) || kids.Remove(&p.holder).is_err());
+        if self.pages.iter().any(|p| over(&p.gone)) {
+            if let Ok(kids) = self.inks.Children() {
+                self.pages.retain(|p| !over(&p.gone) || kids.Remove(&p.holder).is_err());
+            }
         }
-        if let Ok(kids) = self.lights.Children() {
-            self.sheets.retain(|s| !over(&s.gone) || kids.Remove(&s.layer.visual).is_err());
+        if self.sheets.iter().any(|s| over(&s.gone)) {
+            if let Ok(kids) = self.lights.Children() {
+                self.sheets.retain(|s| !over(&s.gone) || kids.Remove(&s.layer.visual).is_err());
+            }
         }
-        for p in &mut self.pages {
+        for p in self.pages.iter_mut().filter(|p| p.bodies.iter().any(|b| over(&b.gone))) {
             if let Ok(kids) = p.port.Children() {
                 p.bodies.retain(|b| !over(&b.gone) || kids.Remove(&b.ink.visual).is_err());
             }

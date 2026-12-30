@@ -105,6 +105,7 @@ fn watch(tx: &mpsc::Sender<Option<Notification>>, stop: &AtomicBool) -> Result<(
                     {
                         break;
                     }
+                    crate::shell::news()
                 }
             }
         }

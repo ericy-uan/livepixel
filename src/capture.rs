@@ -161,6 +161,7 @@ pub fn watch() -> Receiver<String> {
                             prefs.import_videos
                         } {
                             let _ = tx.send(path.to_string_lossy().into_owned());
+                            crate::shell::news()
                         }
                         return false;
                     }

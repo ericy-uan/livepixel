@@ -528,6 +528,7 @@ fn feed(kind: Kind, mut sum: impl FnMut(&mut Books, &mut Feed, &mut u64) + Send 
                     if tx.send(now.clone()).is_err() {
                         break;
                     }
+                    crate::shell::news()
                 }
             }
             thread::sleep(STEP);

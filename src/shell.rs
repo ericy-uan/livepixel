@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     mem::size_of,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +26,25 @@ pub const REVEAL: u32 = WM_APP + 8;
 pub const PAGE: u32 = WM_APP + 10;
 /// The desktop can be seen, or cannot any more.
 pub const SEEN: u32 = WM_APP + 14;
+/// One of our threads has something new, see `news`.
+pub const NEWS: u32 = WM_APP + 15;
+/// The window the loop hears it at, and whether it has been told and did not look yet.
+static LOOP: AtomicIsize = AtomicIsize::new(0);
+static TOLD: AtomicBool = AtomicBool::new(false);
+/// Any thread may say that there is something new for the island. The loop looks at once then, not at its next beat.
+pub fn news() {
+    let h = LOOP.load(Ordering::Acquire);
+    if h != 0 && !TOLD.swap(true, Ordering::AcqRel) {
+        let sent = unsafe { PostMessageW(Some(HWND(h as _)), NEWS, WPARAM(0), LPARAM(0)) };
+        if sent.is_err() {
+            TOLD.store(false, Ordering::Release)
+        }
+    }
+}
+/// Where the loop hears it.
+pub fn hear(owner: HWND) {
+    LOOP.store(owner.0 as isize, Ordering::Release)
+}
 thread_local! {static PENDING:RefCell<Vec<(HWND,u32,WPARAM,LPARAM)>>=const{RefCell::new(Vec::new())};}
 pub fn pending() -> Vec<(HWND, u32, WPARAM, LPARAM)> {
     PENDING.with(|v| v.take())
@@ -45,6 +65,11 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = PostMessageW(Some(hwnd), SEEN, WPARAM(seen as usize), LPARAM(0));
             }
             LRESULT(1)
+        }
+        // Here and not in the loop, because a menu has a loop of its own. What comes from now on is told anew.
+        NEWS => {
+            TOLD.store(false, Ordering::Release);
+            LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -348,4 +373,30 @@ impl Drop for Tray {
 fn opens_newest_first() {
     open_newest(Path::new(&std::env::var("LIVEPIXEL_FOLDER").unwrap()));
     thread::sleep(Duration::from_secs(5));
+}
+#[test]
+fn news_is_told_once_until_it_is_heard() {
+    unsafe {
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+        let heard = || {
+            let (mut m, mut n) = (MSG::default(), 0);
+            while PeekMessageW(&mut m, Some(h), NEWS, NEWS, PM_REMOVE).as_bool() {
+                callback(m.hwnd, m.message, m.wParam, m.lParam);
+                n += 1
+            }
+            n
+        };
+        hear(h);
+        for _ in 0..3 {
+            thread::spawn(news).join().unwrap()
+        }
+        assert_eq!(heard(), 1);
+        assert_eq!(heard(), 0);
+        news();
+        assert_eq!(heard(), 1, "and then again");
+        hear(HWND::default());
+        news();
+        assert_eq!(heard(), 0, "nobody listens");
+        let _ = DestroyWindow(h);
+    }
 }

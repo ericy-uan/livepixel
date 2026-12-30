@@ -382,6 +382,10 @@ impl Model {
     fn countdown(&self) -> bool {
         self.timer.active()
     }
+    /// Nothing on it goes away or counts down by itself.
+    pub fn calm(&self) -> bool {
+        self.event.is_none() && self.timer.watch.start.is_none()
+    }
     pub fn toggle_ram(&mut self) {
         self.percent = !self.percent;
         if std::fs::write(Self::prefs(), if self.percent { "percent" } else { "gb" }).is_err() {
@@ -672,6 +676,10 @@ impl View {
     }
     pub fn expanded(&self) -> bool {
         self.w > WIDTH - 11. && self.h > HEIGHT - 10.
+    }
+    /// Its title has to be moved along, or without a compositor all of it painted again.
+    pub fn rolls(&self) -> bool {
+        self.title.is_some() || !crate::glass::live()
     }
     pub fn hit(&self, p: POINT, m: &Model) -> Hit {
         let (x, y) = self.local(p);

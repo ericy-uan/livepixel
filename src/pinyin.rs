@@ -398,6 +398,10 @@ impl Chinese {
         out.truncate(9);
         out
     }
+    /// The box is open. A click elsewhere closes it, which only the beat can see.
+    pub fn writing(&self) -> bool {
+        self.focus.is_some()
+    }
     pub fn cancel(&mut self) {
         COMPOSING.set(false);
         AHEAD.set(false);

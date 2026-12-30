@@ -1,3 +1,4 @@
+use crate::shell::news;
 use livepixel_platform::{
     audio::Output,
     media::{Players, Watch},
@@ -291,6 +292,7 @@ fn sound(queue: Receiver<Option<Command>>, own: Sender<Option<Command>>, out: Se
                     if out.send(Update::Audio(a)).is_err() {
                         return;
                     }
+                    news()
                 }
                 // Open it again, once.
                 Some(Err(_)) => {
@@ -354,6 +356,7 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
                     if out.send(Update::Media(track.clone())).is_err() {
                         return;
                     }
+                    news();
                     old = track
                 }
             }
@@ -384,6 +387,7 @@ fn light(out: Sender<Update>) {
             if out.send(Update::Bright(v)).is_err() {
                 return;
             }
+            news()
         }
         sleep(Duration::from_millis(850))
     }

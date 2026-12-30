@@ -36,7 +36,7 @@ mod ui;
 mod usage;
 mod wave;
 mod wheel;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use system::Command;
 use ui::*;
 use windows::{
@@ -191,6 +191,30 @@ unsafe fn refresh(views: &mut Vec<View>) -> Result<()> {
 }
 /// Milliseconds between two looks around while nobody can see the screen.
 const AWAY: u32 = 1000;
+/// The same while nothing moves, counts down or waits for the mouse. The small form shows new readings five times
+/// a second, so it must not be more than 200. What the threads have to say, and the pointer on the island, do not wait for it.
+const CALM: u32 = 160;
+/// Whether the screen is frozen to choose what to capture.
+///
+/// To go through all windows for that one took longer than the rest of a quiet beat. It comes to the front when it
+/// opens. So look when another window did, before one of ours does, and now and then.
+#[derive(Default)]
+struct Frozen {
+    on: bool,
+    front: isize,
+    looked: Option<Instant>,
+}
+impl Frozen {
+    fn look(&mut self, front: HWND, sure: bool, look: impl FnOnce() -> bool) -> bool {
+        let front = front.0 as isize;
+        if self.on || sure || front != self.front || self.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            self.on = look();
+            self.front = front;
+            self.looked = Some(Instant::now())
+        }
+        self.on
+    }
+}
 unsafe fn run() -> Result<()> {
     if !shell::register() {
         return Ok(());
@@ -201,6 +225,7 @@ unsafe fn run() -> Result<()> {
     backing::start();
     let tray = shell::Tray::new(owner);
     livepixel_platform::sight::tell(owner);
+    shell::hear(owner);
     let paint = draw::Painter::new();
     let mut views = vec![];
     refresh(&mut views)?;
@@ -226,6 +251,7 @@ unsafe fn run() -> Result<()> {
     let mut last_top = Instant::now();
     let mut prev = POINT::default();
     let mut fg = GetForegroundWindow();
+    let mut frozen = Frozen::default();
     let mut layout = false;
     SetTimer(Some(owner), 1, 16, None);
     'pump: while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -272,7 +298,9 @@ unsafe fn run() -> Result<()> {
         for v in &mut views {
             v.ignore(game.is_some_and(|g| g == v.monitor()));
         }
-        for (hwnd, id, wp, lp) in shell::pending() {
+        let pending = shell::pending();
+        let called = !pending.is_empty();
+        for (hwnd, id, wp, lp) in pending {
             match id {
                 WM_CLOSE => break 'pump,
                 WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -481,14 +509,8 @@ unsafe fn run() -> Result<()> {
             refresh(&mut views)?;
             layout = false;
         }
-        if msg.message != WM_TIMER
-            && msg.message != WM_MOUSEMOVE
-            && msg.message != WM_LBUTTONUP
-            && msg.message != WM_LBUTTONDOWN
-            && msg.message != WM_RBUTTONUP
-            && msg.message != WM_MOUSEWHEEL
-            && msg.message != WM_MBUTTONUP
-        {
+        // What concerns none of ours can wait for the next beat.
+        if !called && !matches!(msg.message, WM_TIMER | WM_MOUSEMOVE | shell::NEWS) {
             continue;
         }
         let now = Instant::now();
@@ -498,7 +520,9 @@ unsafe fn run() -> Result<()> {
                 && views.iter().all(|v| v.press.is_none()),
         );
         // Behind the frozen screen everything stays as it is, neither moving nor coming to the front.
-        if livepixel::companion::frozen() {
+        let foreground = GetForegroundWindow();
+        let overdue = last_top.elapsed().as_secs() > 3;
+        if frozen.look(foreground, overdue || (!m.hidden && views.iter().any(|v| !v.shown)), livepixel::companion::frozen) {
             prev = cursor;
             continue;
         }
@@ -511,8 +535,7 @@ unsafe fn run() -> Result<()> {
             }
             continue;
         }
-        let foreground = GetForegroundWindow();
-        let retop = foreground != fg || last_top.elapsed().as_secs() > 3;
+        let retop = foreground != fg || overdue;
         if retop {
             last_top = now;
             fg = foreground
@@ -564,10 +587,12 @@ unsafe fn run() -> Result<()> {
             20
         } else if m.track.playing && m.prefs.bars {
             30
-        } else if !m.track.title.is_empty() {
+        } else if !m.track.title.is_empty() && views.iter().any(View::rolls) {
             50
-        } else {
+        } else if !m.calm() || chinese.writing() {
             80
+        } else {
+            CALM
         };
         if next != ms {
             SetTimer(Some(owner), 1, ms, None);
@@ -606,5 +631,27 @@ fn main() {
             GdiplusShutdown(token);
         }
         OleUninitialize();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_frozen_screen_is_looked_for_when_it_may_have_come() {
+        let (one, other) = (HWND(1 as _), HWND(2 as _));
+        let looks = std::cell::Cell::new(0);
+        let there = |on: bool| {
+            looks.set(looks.get() + 1);
+            on
+        };
+        let mut f = Frozen::default();
+        assert!(!f.look(one, false, || there(false)) && looks.get() == 1, "at first");
+        assert!(!f.look(one, false, || there(true)) && looks.get() == 1, "nothing has happened since");
+        assert!(f.look(other, false, || there(true)) && looks.get() == 2, "another window came to the front");
+        assert!(f.look(other, false, || there(true)) && looks.get() == 3, "until it is over");
+        assert!(!f.look(other, false, || there(false)) && looks.get() == 4);
+        assert!(f.look(other, true, || there(true)) && looks.get() == 5, "before one of ours comes to the front");
+        f = Frozen { on: false, looked: Instant::now().checked_sub(Duration::from_secs(1)), ..f };
+        assert!(f.look(other, false, || there(true)) && looks.get() == 6, "now and then");
     }
 }
