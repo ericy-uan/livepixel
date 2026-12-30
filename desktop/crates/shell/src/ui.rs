@@ -306,6 +306,10 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
         let on = self.st.field == Some(f);
         let radius = (r.h / 2.0).min(14.0);
+        if f == Field::Search && self.c.dark {
+            self.p.fill(r, radius, Color::BLACK.alpha(0.32));
+            self.p.stroke(r, radius, 1.0, self.c.rim);
+        }
         self.p.fill(r, radius, if on { self.c.raised } else { self.c.well });
         if on && f == Field::Search {
             let progress = self.st.countdown.fill(std::time::Instant::now());

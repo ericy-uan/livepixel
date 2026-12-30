@@ -60,9 +60,29 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     (640.0, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
 }
 
+/// Preserve the desktop hue, but protect text even over a white document or
+/// black wallpaper at the lowest glass opacity. Only the expanded Start page
+/// gets this treatment. The island and taskbar keep their own opacity.
+fn readable(ui: &mut Ui) {
+    use livepixel_core::color::Color;
+    let ink = if ui.c.dark { Color::WHITE } else { Color::BLACK };
+    ui.c.dim = ink.alpha(0.88);
+    ui.c.faint = ink.alpha(0.76);
+    if ui.c.dark {
+        ui.c.raised = Color::WHITE.alpha(0.11);
+    }
+}
 pub fn draw(ui: &mut Ui) {
+    readable(ui);
     let (st, c) = (ui.st, ui.c);
-    let mut a = ui.p.area().inset(PAD, PAD);
+    let area = ui.p.area();
+    let minimum = if c.dark { 0.57 } else { 0.52 };
+    let extra = ((minimum - c.tint.0.a) / (1.0 - c.tint.0.a)).clamp(0.0, 1.0);
+    if extra > 0.0 {
+        let shade = if c.dark { livepixel_core::color::Color::BLACK } else { livepixel_core::color::Color::WHITE };
+        ui.p.fill(area, super::radius(&What::Start, area.h), shade.alpha(extra));
+    }
+    let mut a = area.inset(PAD, PAD);
     let threaded = st.chat.open && st.chat.exchanges.len() > 1;
     let mut field = if threaded { a.cut_bottom(48.0) } else { a.cut_top(48.0) };
     let hint = if st.chat.open { "Ask a follow-up" } else if st.cfg.bar.ask { "Search apps and settings, or ask anything" } else { "Search apps and Windows settings" };
@@ -137,7 +157,8 @@ fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
     } else {
         ui.button(controls.cut_right(108.0), Some(g::ADD), "New chat", Kind::Normal, Act::ChatNew);
     }
-    let label = if st.cfg.bar.ask_model.is_empty() { "On this PC".to_owned() } else { format!("{}   ·   On this PC", st.cfg.bar.ask_model) };
+    let model = st.chat.exchanges.last().map(|e| &e.model).filter(|m| !m.is_empty()).unwrap_or(&st.cfg.bar.ask_model);
+    let label = if model.is_empty() { "On this PC".to_owned() } else { format!("{model}   ·   On this PC") };
     ui.center(&label, controls.inset(6.0, 0.0), 12.0, 500, c.dim);
     let height = (0..st.chat.exchanges.len()).map(|i| exchange(ui, i, a.w, threaded).height + GAP).sum::<f32>();
     ui.out.body = Some((a, height.max(a.h)));
@@ -173,6 +194,9 @@ fn exchange(ui: &Ui, i: usize, w: f32, threaded: bool) -> ExchangeLayout {
 fn bubble(ui: &Ui, r: Rect, mine: bool) {
     let c = ui.c;
     let body = if mine { c.track.mix(c.raised, 0.6) } else { c.card };
+    if c.dark {
+        ui.p.fill(r, 18.0, livepixel_core::color::Color::BLACK.alpha(if mine { 0.20 } else { 0.26 }));
+    }
     ui.p.fill_gradient(r, 18.0, &[(0.0, body.mix(c.rim, 0.12)), (0.62, body), (1.0, body.mix(c.rim, 0.04))], false);
     ui.p.stroke(r, 18.0, 0.75, c.line.mix(c.rim, 0.35));
 }
@@ -204,6 +228,7 @@ fn talk(ui: &mut Ui) {
 }
 
 pub fn body(ui: &mut Ui) {
+    readable(ui);
     if ui.st.chat.open {
         return talk(ui);
     }
