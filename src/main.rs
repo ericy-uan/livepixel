@@ -526,6 +526,8 @@ unsafe fn run() -> Result<()> {
             prev = cursor;
             continue;
         }
+        // Faded away or not, its glass goes, also when nobody sees it.
+        let leaving = wheel.leaving();
         // Nothing is shown to nobody. What is due meanwhile, such as the end of the timer, still happens.
         if m.away {
             prev = cursor;
@@ -540,7 +542,7 @@ unsafe fn run() -> Result<()> {
             last_top = now;
             fg = foreground
         }
-        let mut fast = wheel.active || wheel.leaving();
+        let mut fast = wheel.active || leaving;
         for v in &mut views {
             if m.hidden {
                 if v.shown {
