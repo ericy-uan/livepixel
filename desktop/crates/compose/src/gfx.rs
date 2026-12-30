@@ -1,4 +1,5 @@
 //! Devices shared by the whole process, and surfaces to paint on.
+use crate::kept::Kept;
 use crate::painter::{Painter, Shared};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -23,8 +24,16 @@ pub struct Gfx {
     d3d: RefCell<ID3D11Device>,
     surfaces: CompositionGraphicsDevice,
     pub shared: Rc<Shared>,
+    pub(crate) kept: Kept,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
+}
+
+/// A picture to paint on.
+pub(crate) fn target(dc: &ID2D1DeviceContext, w: u32, h: u32) -> Result<ID2D1Bitmap1> {
+    let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+    let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
+    unsafe { dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props) }
 }
 
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
@@ -53,7 +62,7 @@ impl Gfx {
             let d3d = d3d_device()?;
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
+            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, kept: Default::default(), generation: Cell::new(1) }))
         }
     }
     /// Only what is needed to measure text.
@@ -83,8 +92,17 @@ impl Gfx {
             made.is_ok()
         }
     }
+    pub(crate) fn context(&self) -> Result<ID2D1DeviceContext> {
+        unsafe { self.device.borrow().CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+    }
+    /// What `draw` would paint, as a number: the same number, the same picture. Nothing is painted.
+    pub fn looks(&self, w: f32, h: f32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Option<u64> {
+        let dc = self.kept.idle(self).ok()?;
+        Some(Painter::looks(&dc, self, scale, (w, h), draw))
+    }
     /// Give back memory kept for speed; called when nothing is open.
     pub fn trim(&self) {
+        self.kept.trim();
         unsafe {
             self.device.borrow().ClearResources(0);
             if let Ok(d) = self.d3d.borrow().cast::<IDXGIDevice3>() {
@@ -100,18 +118,18 @@ impl Gfx {
             surface: RefCell::new(None),
             size: Cell::new((0, 0)),
             painted: Cell::new(0),
+            looks: Cell::new(None),
         })
     }
     /// Paint into memory instead of on screen. Pixels are premultiplied BGRA.
     pub fn offscreen(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<Vec<u8>> {
         unsafe {
-            let dc = self.device.borrow().CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let dc = self.context()?;
+            let target = target(&dc, w, h)?;
             let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
-            let mut props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
-            let size = D2D_SIZE_U { width: w, height: h };
-            let target = dc.CreateBitmap(size, None, 0, &props)?;
-            props.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-            let read = dc.CreateBitmap(size, None, 0, &props)?;
+            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
+            let read = dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)?;
+            self.kept.page();
             dc.SetTarget(&target);
             dc.BeginDraw();
             dc.Clear(None);
@@ -138,12 +156,27 @@ pub struct Layer {
     surface: RefCell<Option<CompositionDrawingSurface>>,
     size: Cell<(i32, i32)>,
     painted: Cell<u64>,
+    /// What is on it, as a number.
+    looks: Cell<Option<u64>>,
 }
 
 impl Layer {
+    /// Like `paint`, but not when it would only bring what is there already. For that `draw` tells first what it
+    /// would paint, so it runs twice.
+    pub fn renew(&self, w: f32, h: f32, scale: f32, mut draw: impl FnMut(&mut Painter)) -> Result<()> {
+        let looks = self.gfx.looks(w, h, scale, &mut draw);
+        if looks.is_some() && looks == self.looks.get() && !self.stale() {
+            return Ok(());
+        }
+        self.paint(w, h, scale, draw)?;
+        self.looks.set(looks);
+        Ok(())
+    }
     /// Paint `w`×`h` DIPs at `scale`. The surface is reused while the size stays the same.
     pub fn paint(&self, w: f32, h: f32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<()> {
         let px = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
+        self.looks.set(None);
+        self.gfx.kept.page();
         unsafe {
             let mut slot = self.surface.borrow_mut();
             if slot.is_none() {
@@ -161,7 +194,10 @@ impl Layer {
                 interop.Resize(windows::Win32::Foundation::SIZE { cx: px.0, cy: px.1 })?;
                 self.size.set(px);
             }
-            self.visual.SetSize(Vector2 { X: px.0 as f32, Y: px.1 as f32 })?;
+            let size = Vector2 { X: px.0 as f32, Y: px.1 as f32 };
+            if self.visual.Size()? != size {
+                self.visual.SetSize(size)?;
+            }
             let mut at = POINT::default();
             let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut at)?;
             dc.SetDpi(96.0, 96.0);

@@ -279,13 +279,15 @@ fn line(p: &Painter, a: (f32, f32), b: (f32, f32), width: f32, col: Color) {
 }
 /// An arrow down or up, with the stroke of the other icons.
 pub fn arrow(p: &Painter, r: Rect, size: f32, down: bool, col: Color) {
-    let (x, way) = (r.cx(), if down { 1.0 } else { -1.0 });
-    let tip = (x, r.cy() + way * size / 2.0);
-    let width = (size * 1.16 / 13.0).max(1.3);
-    line(p, (x, r.cy() - way * size / 2.0), tip, width, col);
-    for side in [-0.32, 0.32] {
-        line(p, (x + side * size, tip.1 - way * 0.32 * size), tip, width, col);
-    }
+    p.keep(("arrow", size.to_bits(), down, livepixel_compose::shade(col)), r.center(size + 4.0, size + 4.0), |p| {
+        let (x, way) = (r.cx(), if down { 1.0 } else { -1.0 });
+        let tip = (x, r.cy() + way * size / 2.0);
+        let width = (size * 1.16 / 13.0).max(1.3);
+        line(p, (x, r.cy() - way * size / 2.0), tip, width, col);
+        for side in [-0.32, 0.32] {
+            line(p, (x + side * size, tip.1 - way * 0.32 * size), tip, width, col);
+        }
+    });
 }
 fn gauge(f: &mut Flow, v: f32, glyph: char, col: Color, track: Color) {
     let c = f.c;
@@ -357,15 +359,17 @@ pub fn overlay(ui: &Ui, a: Rect, load: &[f32], heat: Option<&[f32]>, width: f32)
     let (low, high) = ((AMBER_AT, c.warn), (RED_AT, c.bad));
     let thin = 1.0 / ui.p.scale;
     let scaled = |v: &[f32], marks| v.iter().map(|v| level(*v, marks)).collect::<Vec<_>>();
-    if let Some(heat) = heat {
-        let cols: Vec<_> = heat.iter().map(|t| if *t < HEAT.0 - 0.005 { c.text.alpha(0.2) } else { mark_color(&c, *t, HEAT, c.text).alpha(0.5) }).collect();
-        ui.p.area_timed(a, &scaled(heat, HEAT), &cols);
-    }
-    for (at, col) in [low, high] {
-        let y = ((a.bottom() - at * a.h) * ui.p.scale).round() / ui.p.scale;
-        ui.p.fill(rect(a.x, y, a.w, thin), 0.0, col);
-    }
-    ui.p.chart_marked(a, &scaled(load, BUSY), width, c.accent, low, high, false);
+    ui.p.graph(a, width, |g| {
+        if let Some(heat) = heat {
+            let cols: Vec<_> = heat.iter().map(|t| if *t < HEAT.0 - 0.005 { c.text.alpha(0.2) } else { mark_color(&c, *t, HEAT, c.text).alpha(0.5) }).collect();
+            g.area_timed(a, &scaled(heat, HEAT), &cols);
+        }
+        for (at, col) in [low, high] {
+            let y = ((a.bottom() - at * a.h) * ui.p.scale).round() / ui.p.scale;
+            g.fill(rect(a.x, y, a.w, thin), col);
+        }
+        g.chart_marked(a, &scaled(load, BUSY), width, c.accent, low, high, false);
+    });
 }
 pub fn warmth(t: f32) -> String {
     format!("{:.0} °C", t)

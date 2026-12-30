@@ -29,7 +29,7 @@ use windows::Win32::System::WinRT::*;
 
 thread_local!(static WIDE: std::cell::Cell<f32> = const { std::cell::Cell::new(1920.0) });
 
-/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [width=1707] [wall=picture.jpg] [accent=#rrggbb]`
+/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [width=1707] [wall=picture.jpg] [accent=#rrggbb] [times=2]`
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -86,8 +86,8 @@ pub fn run(args: &[String]) -> Result<()> {
             std::process::exit(2);
         };
         let out = args.get(1).cloned().unwrap_or("out.png".into());
-        // The first pass finds out which pictures are needed.
-        for _ in 0..2 {
+        // The first pass finds out which pictures are needed. After some more everything small comes from a kept picture.
+        for _ in 0..val("times").and_then(|n| n.parse().ok()).unwrap_or(2) {
             gfx.shared.cut();
             let (w, h, px) = paint(&gfx, &st, &list, scale)?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
@@ -742,7 +742,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cost::{cycles, time};
+    use crate::cost::{cycles, own, time};
     use crate::overlay::{Overlay, Shown};
     use crate::views::topic;
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -810,6 +810,16 @@ mod tests {
             o.refresh(&st, motion, &shown, topic::ALL).unwrap();
             pictures(&st);
         }
+        // As after some minutes: whatever comes again and again has been seen before.
+        let mut n = 0;
+        let mut readings = |st: &mut State, o: &mut Overlay, many: usize| {
+            for _ in 0..many {
+                n += 1;
+                read(st, n);
+                o.refresh(st, motion, &shown, topic::STATS).unwrap();
+            }
+        };
+        readings(&mut st, &mut o, 400);
         wait(1500);
 
         let (mut ctx, k) = (o.ctx, o.scale);
@@ -817,31 +827,37 @@ mod tests {
         for (i, r) in layout::elements(&st, &gfx.shared, &mut ctx, None) {
             let (l, what) = (gfx.layer().unwrap(), What::Element(i));
             let mut n = 0;
-            time(&format!("{i:?}, {:.0} x {:.0}", r.w, r.h), 60, || {
+            let mut one = || {
                 n += 1;
                 read(&mut st, n);
                 l.paint(r.w, r.h, k, |p| views::draw(&mut Ui::new(p, &st, ctx), &what)).unwrap()
-            });
+            };
+            (0..100).for_each(|_| one());
+            time(&format!("{i:?}, {:.0} x {:.0}", r.w, r.h), 60, one);
         }
         let l = gfx.layer().unwrap();
         time("nothing at all, 200 x 40", 60, || l.paint(200.0, 40.0, k, |_| {}).unwrap());
 
+        time("a reading, all at once", 100, || readings(&mut st, &mut o, 1));
+        time("a refresh with nothing new", 100, || o.refresh(&st, motion, &shown, 0).unwrap());
         let mut n = 0;
-        for (name, dirty) in [("at rest", 0), ("a reading, five times a second", topic::STATS), ("the pictures of the apps, five times a second", topic::ICONS)] {
+        for (name, dirty) in [("at rest", 0), ("nothing new, five times a second", 1 << 30), ("a reading, five times a second", topic::STATS), ("the pictures of the apps, five times a second", topic::ICONS)] {
             let (at, before, mut slowest) = (Instant::now(), cycles(), Duration::ZERO);
+            let mut paint = 0;
             for _ in 0..20 {
                 if dirty != 0 {
                     n += 1;
                     read(&mut st, n);
-                    let now = Instant::now();
+                    let (now, was) = (Instant::now(), own());
                     o.refresh(&st, motion, &shown, dirty).unwrap();
+                    paint += own() - was;
                     slowest = slowest.max(now.elapsed());
                 }
                 wait(200);
             }
             let (after, s) = (cycles(), at.elapsed().as_secs_f64());
             let mega = |i: usize| (after[i] - before[i]) as f64 / 1e6 / s;
-            println!("{name:<46}{:>8.1} M cycles a second{:>8.1} in all, slowest {:.1} ms", mega(0), mega(1), slowest.as_secs_f64() * 1000.0);
+            println!("{name:<46}{:>8.1} M cycles a second{:>8.1} in all, {:.1} without handing it to Windows, slowest {:.1} ms", mega(0), mega(1), paint as f64 / 1e6 / s, slowest.as_secs_f64() * 1000.0);
         }
     }
 }

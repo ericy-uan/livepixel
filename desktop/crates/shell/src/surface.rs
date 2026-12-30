@@ -116,7 +116,7 @@ impl Body {
             }
             let l = &self.strips[&i];
             let out = &mut self.out;
-            l.paint(self.area.w, h, k, |p| {
+            l.renew(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
                     views::body(&mut ui, w);
@@ -220,6 +220,8 @@ struct Live {
     sprite: Sprite,
     pic: Option<(ContainerVisual, Layer)>,
     dot: Option<Frame>,
+    /// Where the picture was sent; nothing after it was carried somewhere else.
+    at: std::cell::Cell<Option<(f32, f32)>>,
 }
 
 /// What can happen to a picture.
@@ -315,7 +317,7 @@ impl Page {
             }
         }
         let mut out = Out::default();
-        self.chrome.paint(at.w, at.h, k, |p| {
+        self.chrome.renew(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
             views::draw(&mut ui, w);
             out = ui.out;
@@ -461,7 +463,7 @@ impl Page {
             let r = px(s.r, k);
             let was = old.remove(&s.key);
             let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None });
+            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None, at: Default::default() });
             let q = r.h / 2.0;
             match &s.draw {
                 Drawn::Dot(col) => {
@@ -507,7 +509,7 @@ impl Page {
                             cx.lens.attach(&holder.cast()?, 92.0 * k, GROWTH)?;
                         }
                     }
-                    if self.held.as_deref() != Some(&s.key) {
+                    if self.held.as_deref() != Some(&s.key) && live.at.replace(Some((r.x, r.y))) != Some((r.x, r.y)) {
                         glide(holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
                     }
                     if fresh && !first {
@@ -537,7 +539,9 @@ impl Page {
     }
     /// Put a held sprite under the pointer.
     pub fn carry(&self, key: &str, x: f32, k: f32) -> Result<()> {
-        if let Some((l, s)) = self.sprites.get(key).and_then(|l| Some((l.pic.as_ref()?, &l.sprite))) {
+        if let Some((l, live)) = self.sprites.get(key).and_then(|l| Some((l.pic.as_ref()?, l))) {
+            let s = &live.sprite;
+            live.at.set(None);
             glide(&l.0, ((x - s.r.w / 2.0) * k).round(), (s.r.y * k).round(), None)?;
         }
         Ok(())
