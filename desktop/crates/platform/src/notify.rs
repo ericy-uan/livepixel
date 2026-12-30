@@ -67,6 +67,15 @@ impl Watch {
     }
 }
 
+/// Number and time (in 100 ns since 1601) of the one that came last, out of the list that Windows itself keeps.
+/// `Some(None)` when there is none, `None` when the list cannot be read.
+pub fn newest() -> Option<Option<(u32, i64)>> {
+    // By their order and not by the time: that one is written behind the words, and all of them would be read for it.
+    let row = Db::open(&database()?)?.rows(c"SELECT Id, ArrivalTime FROM Notification WHERE Type = 'toast' ORDER BY [Order] DESC LIMIT 1", 0)?.pop();
+    let Some(row) = row else { return Some(None) };
+    Some(Some((row.first()?.parse().ok()?, row.get(1)?.parse().ok()?)))
+}
+
 /// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
 /// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
 /// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those

@@ -14,7 +14,7 @@ use windows::{
         Management::{
             UserNotificationListener as Listener, UserNotificationListenerAccessStatus as Access,
         },
-        NotificationKinds,
+        NotificationKinds, UserNotification,
     },
 };
 
@@ -35,14 +35,38 @@ impl Drop for ListenerTask {
         self.stop.store(true, Ordering::Relaxed)
     }
 }
+/// The time of the newest notification, and that one if it came after `last`.
+///
+/// Windows unpacks its whole list for whoever asks for it, 50 ms of work with 70 notifications in it. So its file
+/// says which one is new, and only that one is asked for.
+fn newest(listener: &Listener, last: Option<i64>) -> Result<(i64, Option<UserNotification>)> {
+    let was = last.unwrap_or(0);
+    match livepixel_platform::notify::newest() {
+        // What was there at the first look is no news.
+        Some(Some((_, time))) if last.is_none() => Ok((time, None)),
+        // Written down, but not known to the listener yet: there will be another look.
+        Some(Some((id, time))) if time > was => Ok(listener.GetNotification(id).map_or((was, None), |n| (time, Some(n)))),
+        Some(_) => Ok((was, None)),
+        None => {
+            let (mut stamp, mut newest) = (was, None);
+            for item in &listener.GetNotificationsAsync(NotificationKinds::Toast)?.join()? {
+                let time = item.CreationTime()?.UniversalTime;
+                if time > stamp {
+                    stamp = time;
+                    newest = Some(item)
+                }
+            }
+            Ok((stamp, newest))
+        }
+    }
+}
 fn watch(tx: &mpsc::Sender<Option<Notification>>, stop: &AtomicBool) -> Result<()> {
     unsafe {
         RoInitialize(RO_INIT_MULTITHREADED)?;
     }
     let listener = Listener::Current()?;
     let mut last = None;
-    // Windows unpacks its whole list for every look, 50 ms of work with 70 notifications in it. So look
-    // only when something was written.
+    // Look only when something was written.
     let mut watch = livepixel_platform::notify::Watch::default();
     while !stop.load(Ordering::Relaxed) {
         if !watch.due() {
@@ -52,21 +76,10 @@ fn watch(tx: &mpsc::Sender<Option<Notification>>, stop: &AtomicBool) -> Result<(
         if listener.GetAccessStatus()? != Access::Allowed {
             break;
         }
-        let items = listener
-            .GetNotificationsAsync(NotificationKinds::Toast)?
-            .join()?;
-        let mut newest = None;
-        let mut stamp = last.unwrap_or(0);
-        for item in &items {
-            let time = item.CreationTime()?.UniversalTime;
-            if time > stamp {
-                stamp = time;
-                newest = Some(item)
-            }
-        }
+        let (stamp, item) = newest(&listener, last)?;
         // First read establishes a watermark. Never replay earlier messages.
         if last.is_some() {
-            if let Some(item) = newest {
+            if let Some(item) = item {
                 let app = item
                     .AppInfo()
                     .and_then(|a| a.DisplayInfo())
@@ -183,6 +196,13 @@ mod tests {
         crate::cost::time("notifications: and the time of each", 5, || {
             (&all()).into_iter().for_each(|n| drop(n.CreationTime()));
         });
+        crate::cost::time("notifications: which one is the newest", 30, || { livepixel_platform::notify::newest(); });
+        crate::cost::time("notifications: nothing newer", 30, || { newest(&listener, Some(i64::MAX)).unwrap(); });
+        crate::cost::time("notifications: a new one", 30, || { newest(&listener, Some(1)).unwrap(); });
+        // Both ways must agree on which one that is.
+        let of = |n: UserNotification| (n.Id().unwrap(), n.CreationTime().unwrap().UniversalTime);
+        let listed = (&all()).into_iter().map(of).max_by_key(|n| n.1);
+        println!("the newest: listed {listed:?}, written {:?}, asked for {:?}", livepixel_platform::notify::newest(), newest(&listener, Some(1)).unwrap().1.map(of));
     }
     #[test]
     fn notification_uses_os_sender() {
