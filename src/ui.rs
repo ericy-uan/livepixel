@@ -569,9 +569,12 @@ pub struct View {
     /// How much glow the ink needs on what is behind, and when that was looked at.
     glow: f32,
     looked: Option<Instant>,
-    /// A title too long for its place, and how far it was moved when last painted.
+    /// A title too long for its place, how far it was moved, and when.
     title: Option<(f32, f32)>,
     rolled: f32,
+    last_roll: Instant,
+    /// The bars of the music are on their way.
+    dances: bool,
     /// How far the song was when it was painted.
     second: u64,
     /// The bubble of the quick actions could not be made, so it is painted.
@@ -637,6 +640,8 @@ impl View {
             looked: None,
             title: None,
             rolled: 0.,
+            last_roll: now,
+            dances: false,
             second: 0,
             still: false,
             slots: vec![],
@@ -838,10 +843,15 @@ impl View {
         let fresh = anew || self.goal != Some(goal);
         let lit = self.look_behind(now, fresh);
         let scale = self.screen.scale;
-        // The bars move by themselves, so only a long title needs the page painted again.
+        // The bars move by themselves, and so does a long title: along with them, or some 20 times a second.
         let elapsed = now.duration_since(m.track_time).as_secs_f32();
         let rolled = |t: Option<(f32, f32)>| t.map_or(0., |(full, wide)| (crate::draw::title_offset(full, wide, elapsed) * scale).round());
-        let rolls = active && now.duration_since(self.last_draw).as_millis() >= 48 && rolled(self.title) != self.rolled;
+        let due = active && (self.dances || now.duration_since(self.last_roll).as_millis() >= 48) && rolled(self.title) != self.rolled;
+        if due {
+            (self.rolled, self.last_roll) = (rolled(self.title), now)
+        }
+        // Without a layer for it the page has to be painted again.
+        let rolls = due && !self.stage.as_ref().is_some_and(|s| s.roll(self.rolled));
         // The page and what is around it change for different reasons, and most often only the page does.
         let ([_, was_on], [_, on]) = (self.hover.parts(), hover.parts());
         let news = self.stamp != m.revision;
@@ -896,6 +906,7 @@ impl View {
                     c.bed(FEW, 11., 20., 14., 0.22)
                 }
             }
+            c.apart.set(self.stage.is_some());
             if self.opened {
                 c.shift(MIDDLE[0], 0.);
                 self.middle(&c, m, now)
@@ -904,6 +915,7 @@ impl View {
             }
             self.title = c.rolls.get();
             self.rolled = rolled(self.title);
+            let roll = c.roll.take();
             self.second = m.track.now() as u64;
             let ink = c.lit(self.glow);
             drop(c);
@@ -930,7 +942,8 @@ impl View {
                 } else {
                     s.paint(&paper)
                 };
-                if done.is_err() {
+                let glow = self.glow;
+                if done.and_then(|_| s.title(roll, (glow.to_bits(), look), self.rolled, |r| paint.strip(r, scale, glow))).is_err() {
                     self.lost()
                 }
             }
@@ -974,6 +987,7 @@ impl View {
             }
             dancing = if self.opened { s.levels(&m.levels, dt) } else { s.levels(&crate::wave::few(&m.levels), dt) }
         }
+        self.dances = dancing;
         let moving = self.back.follow(now, scale);
         let fading = self.stage.as_mut().is_some_and(|s| s.tidy(now));
         moving || fading || dancing

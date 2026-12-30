@@ -1,8 +1,9 @@
 use crate::draw::Cover;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     sync::Arc,
+    time::Instant,
 };
 use windows::{
     core::{Interface, Result, GUID, PCWSTR, PWSTR},
@@ -91,10 +92,17 @@ fn program_name(path: &str) -> Option<String> {
     Some(chars.next()?.to_uppercase().to_string() + chars.as_str())
 }
 thread_local! {static ICONS: RefCell<HashMap<String, &'static Option<Cover>>> = RefCell::default();}
-/// The Claude app's own picture, as the taskbar shows it. Empty when it is not installed.
+/// The Claude app's own picture, as the taskbar shows it. Empty when it is not installed, which is looked up again
+/// now and then.
 pub fn claude() -> &'static Option<Cover> {
+    thread_local!(static FOUND: Cell<Option<(Instant, &'static Option<Cover>)>> = const { Cell::new(None) });
+    if let Some((_, found)) = FOUND.get().filter(|f| f.0.elapsed().as_secs() < 60) {
+        return found;
+    }
     let app = std::env::var("LOCALAPPDATA").map(|d| d + r"\AnthropicClaude\claude.exe").unwrap_or_default();
-    icon(Some(&app).filter(|a| std::path::Path::new(a).is_file()).map(|a| a.as_str()))
+    let found = icon(Some(&app).filter(|a| std::path::Path::new(a).is_file()).map(|a| a.as_str()));
+    FOUND.set(Some((Instant::now(), found)));
+    found
 }
 /// The mark of Codex. It comes with LivePixel.
 pub fn codex() -> &'static Option<Cover> {

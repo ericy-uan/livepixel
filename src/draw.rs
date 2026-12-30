@@ -618,7 +618,9 @@ impl Painter {
                 bits: bits.cast(),
                 scale,
                 moved: Cell::new((0., 0.)),
-            rolls: Cell::new(None),
+                rolls: Cell::new(None),
+                apart: Cell::new(false),
+                roll: Default::default(),
                 beds: Default::default(),
                 size,
                 dib,
@@ -653,6 +655,48 @@ impl Drop for Painter {
         }
     }
 }
+/// A title too long for its place, which was left off the page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Roll {
+    text: Vec<u16>,
+    /// Where it begins, and its middle, in pixels of the page.
+    at: (f32, f32),
+    px: f32,
+    /// How wide it is, and how much of that is seen.
+    full: f32,
+    width: f32,
+}
+/// All of such a title, and the place on the page it is seen through.
+pub struct Strip {
+    pub ink: (u32, u32, Vec<u8>),
+    /// Left, top, width and height in whole pixels.
+    pub place: [f32; 4],
+    /// So much of the picture lies left of the place before the title has moved.
+    pub lead: f32,
+    /// Towards both ends of the place it fades over so many pixels. Without a glow it just ends there.
+    pub soft: f32,
+}
+/// Wider pictures than this are not made.
+const WIDEST: f32 = 8000.;
+impl Painter {
+    pub fn strip(&self, r: &Roll, scale: f32, glow: f32) -> Option<Strip> {
+        // Letters lean out a little, and the glow reaches further than they do.
+        let (lean, reach) = ((r.px * 0.75 * scale).ceil() + 1., if glow > 0. { (12. * scale).ceil() } else { 0. });
+        // The glow does not stop short at the ends. There is as much room left beside a title.
+        let soft = if glow > 0. { (5. * scale).round() } else { 0. };
+        let (left, right) = (r.at.0.floor(), (r.at.0 + r.width * scale).ceil());
+        let (top, bottom) = ((r.at.1 - r.px * scale).floor() - reach, (r.at.1 + r.px * scale).ceil() + reach);
+        let from = left - lean - reach;
+        let (w, h) = ((r.full * scale).ceil() + 2. * (lean + reach), bottom - top);
+        let c = self.surface(w / scale, h / scale, scale)?;
+        // It is painted once, so there is no use in keeping its letters as well.
+        let all = Some([0., 0., w / scale, h / scale]);
+        if !c.direct(&r.text, (r.at.0 - from) / scale, (r.at.1 - top) / scale, r.full, r.px, BOLD, INK, false, all) {
+            return None;
+        }
+        Some(Strip { ink: c.lit(glow), place: [left - soft, top, right - left + 2. * soft, h], lead: left - soft - from, soft })
+    }
+}
 pub struct Canvas<'a> {
     bits: *mut u8,
     scale: f32,
@@ -660,6 +704,9 @@ pub struct Canvas<'a> {
     moved: Cell<(f32, f32)>,
     /// The width of a title that is too long for its place, and that of the place.
     pub rolls: Cell<Option<(f32, f32)>>,
+    /// Leave such a title off the page: whoever paints it puts it on a layer of its own.
+    pub apart: Cell<bool>,
+    pub roll: std::cell::RefCell<Option<Roll>>,
     /// Places that glow in their own way: x, y, width, height in pixels, and how much ink counts there.
     beds: std::cell::RefCell<Vec<([f32; 4], f32)>>,
     size: SIZE,
@@ -1476,6 +1523,11 @@ impl Canvas<'_> {
             // The same margin on both sides.
             let full = (wide + px / 3.).ceil();
             self.rolls.set((full > width).then_some((full, width)));
+            if full > width && self.apart.get() && full * self.scale < WIDEST {
+                let (dx, dy) = self.moved.get();
+                *self.roll.borrow_mut() = Some(Roll { text: data, at: (x * self.scale + dx, cy * self.scale + dy), px, full, width });
+                return;
+            }
             let left = x - title_offset(full, width, elapsed);
             let clip = Some([x, cy - px, width, px * 2.]);
             if self.direct(&data, left, cy, full, px, BOLD, INK, false, clip) {
@@ -1673,6 +1725,53 @@ mod tests {
                 // Neither of them came from the GDI+ fallback.
                 let drawn = || painter.glyphs.as_ref().unwrap().drawn.get();
                 assert_eq!(drawn(), 2);
+
+                // On a layer of its own it looks the same wherever it has moved to, by whole pixels.
+                for scale in [1., 1.25, 1.5, 1.75, 2.] {
+                    let page = |apart| {
+                        let c = painter.surface(140., 40., scale).unwrap();
+                        c.shift(3.3, 1.);
+                        c.apart.set(apart);
+                        c
+                    };
+                    let title = "A long title that cannot fit in here";
+                    let c = page(true);
+                    c.marquee(title, 40., 20., 60., 0., 14.);
+                    assert!(pixels(&c).iter().all(|p| p[3] == 0), "nothing of it is on the page");
+                    let roll = c.roll.take().unwrap();
+                    let (full, wide) = c.rolls.get().unwrap();
+                    let strip = painter.strip(&roll, scale, 0.).unwrap();
+                    let (w, h, ink) = (strip.ink.0 as i32, strip.ink.1 as i32, &strip.ink.2);
+                    let [left, top, width, height] = strip.place.map(|v| v as i32);
+                    assert_eq!(h, height);
+                    for by in [0, 1, 7, 40] {
+                        // It stands still for a while and then goes 27 a second.
+                        let elapsed = (32. + by as f32 / scale) / 27.;
+                        assert!((title_offset(full, wide, elapsed) * scale - by as f32).abs() < 0.01);
+                        let c = page(false);
+                        c.marquee(title, 40., 20., 60., elapsed, 14.);
+                        for (i, p) in pixels(&c).iter().enumerate() {
+                            let (x, y) = (i as i32 % c.size.cx, i as i32 / c.size.cx);
+                            let (sx, sy) = (x - left + strip.lead as i32 + by, y - top);
+                            let inside = (left..left + width).contains(&x) && (0..h).contains(&sy) && (0..w).contains(&sx);
+                            let q = if inside { &ink[((sy * w + sx) * 4) as usize..][..4] } else { &[0; 4] };
+                            // The very edge of the place may lie within a pixel.
+                            if x > left && x < left + width - 1 || !inside {
+                                assert!((0..4).all(|k| p[k].abs_diff(q[k]) <= 2), "{scale} {by}: {x} {y} {p:?} {q:?}")
+                            }
+                        }
+                    }
+                    // With a glow there is more to see on all sides, and the letters stay where they are.
+                    let lit = painter.strip(&roll, scale, 0.8).unwrap();
+                    assert!(lit.place[0] < strip.place[0] && lit.place[1] < strip.place[1] && lit.place[2] > strip.place[2]);
+                    assert!(lit.soft > 0. && strip.soft == 0. && lit.lead >= 0.);
+                    let first = |s: &Strip| {
+                        let w = s.ink.0 as usize;
+                        let ink: Vec<_> = s.ink.2.chunks_exact(4).enumerate().filter(|(_, p)| p[3] > 250).map(|(i, _)| i % w).collect();
+                        *ink.iter().min().unwrap() as f32 - s.lead + s.place[0]
+                    };
+                    assert_eq!(first(&lit), first(&strip));
+                }
 
                 // A kept word is put where and how it would be drawn, also over the edge of the surface.
                 for (x, cy, center) in [(10., 20., false), (10.25, 19.5, true), (-22., 20., false), (88., 3., false), (30., 41., true), (300., 20., false)] {

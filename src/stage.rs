@@ -4,6 +4,7 @@
 use crate::{
     backing::{gfx, picture, repaint, Backing},
     bubble::Bubble,
+    draw::{Roll, Strip},
 };
 use livepixel_compose::{
     glass::{fade, go, scale},
@@ -32,6 +33,33 @@ struct Body {
     ink: Layer,
     gone: Option<Instant>,
     wave: Option<(Bars, Wave)>,
+    title: Option<Title>,
+}
+/// A long title that is moved along behind its place on the page.
+struct Title {
+    roll: Roll,
+    look: (u32, u64),
+    place: SpriteVisual,
+    ink: Layer,
+    /// How the place ends, if not all at once.
+    _ends: Option<Layer>,
+    lead: f32,
+}
+impl Title {
+    /// So many whole pixels to the left of where it began.
+    fn at(&self, by: f32) -> Result<()> {
+        self.ink.brush().SetOffset(Vector2 { X: -self.lead - by, Y: 0. })
+    }
+}
+/// White that fades towards the left and the right end.
+fn fading(w: u32, h: u32, soft: f32) -> Pixels {
+    let row: Vec<u8> = (0..w)
+        .flat_map(|x| {
+            let t = ((x.min(w - 1 - x) as f32 + 0.5) / soft).min(1.);
+            [(255. * t * t * (3. - 2. * t)).round() as u8; 4]
+        })
+        .collect();
+    (w, h, row.repeat(h as usize))
 }
 struct Page {
     frame: Option<Layer>,
@@ -157,7 +185,7 @@ impl Stage {
                 scale(&holder, Some(e.from), 1., e.spring, Duration::ZERO)?;
             }
         }
-        let body = Body { ink, gone: None, wave: None };
+        let body = Body { ink, gone: None, wave: None, title: None };
         self.pages.push(Page { frame, bubble: None, size: (w as f32, h as f32), holder, port, at: paper.at, bodies: vec![body], gone: None });
         self.tidy(now);
         Ok(())
@@ -178,7 +206,7 @@ impl Stage {
         let ink = picture(&gfx, &paper.body)?;
         p.port.Children()?.InsertAtTop(&ink.visual)?;
         go(&ink.visual, h!("Offset.X"), Some(far), 0., spring, Duration::ZERO)?;
-        p.bodies.push(Body { ink, gone: None, wave: None });
+        p.bodies.push(Body { ink, gone: None, wave: None, title: None });
         Ok(())
     }
     /// The same page with something else on it.
@@ -205,6 +233,52 @@ impl Stage {
             p.bubble = Some(b)
         }
         p.bubble.as_mut().map_or(Ok(()), |b| b.choose(want, scale, motion, Instant::now()))
+    }
+    /// Put a long title on the page, or take it off. It is painted once for each `look`, by `make`, and then only
+    /// moved: `by` whole pixels.
+    pub fn title(&mut self, want: Option<Roll>, look: (u32, u64), by: f32, make: impl FnOnce(&Roll) -> Option<Strip>) -> Result<()> {
+        let Some(p) = self.pages.last_mut() else { return Ok(()) };
+        let at = p.at;
+        let Some(p) = p.bodies.last_mut() else { return Ok(()) };
+        if let (Some(t), Some(roll)) = (&p.title, &want) {
+            if t.roll == *roll && t.look == look {
+                return t.at(by);
+            }
+        }
+        if p.title.is_none() && want.is_none() {
+            return Ok(());
+        }
+        // On the page itself, so that it slides and fades with it.
+        let kids = p.ink.visual.Children()?;
+        if let Some(old) = p.title.take() {
+            kids.Remove(&old.place)?;
+        }
+        let Some(roll) = want else { return Ok(()) };
+        let gfx = gfx().ok_or_else(Error::empty)?;
+        let strip = make(&roll).ok_or_else(Error::empty)?;
+        let [x, y, w, h] = strip.place;
+        let place = gfx.compositor.CreateSpriteVisual()?;
+        place.SetSize(Vector2 { X: w, Y: h })?;
+        place.SetOffset(Vector3 { X: x - at.0, Y: y - at.1, Z: 0. })?;
+        let ink = picture(&gfx, &strip.ink)?;
+        let ends = (strip.soft > 0.).then(|| picture(&gfx, &fading(w as u32, h as u32, strip.soft))).transpose()?;
+        if let Some(e) = &ends {
+            let both = gfx.compositor.CreateMaskBrush()?;
+            both.SetSource(ink.brush())?;
+            both.SetMask(e.brush())?;
+            place.SetBrush(&both)?
+        } else {
+            place.SetBrush(ink.brush())?
+        }
+        let title = Title { roll, look, place, ink, _ends: ends, lead: strip.lead };
+        title.at(by)?;
+        kids.InsertAtTop(&title.place)?;
+        p.title = Some(title);
+        Ok(())
+    }
+    /// Move the title along. False when there is none on the page.
+    pub fn roll(&self, by: f32) -> bool {
+        self.pages.last().and_then(|p| p.bodies.last()?.title.as_ref()).is_some_and(|t| t.at(by).is_ok())
     }
     /// Put the bars of the music on the page, or take them off it.
     pub fn wave(&mut self, want: Option<Bars>) -> Result<()> {
@@ -283,6 +357,15 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_ends_of_a_title_fade_and_the_rest_is_whole() {
+        let (w, h, px) = fading(40, 3, 8.);
+        assert_eq!((w, h, px.len()), (40, 3, 40 * 3 * 4));
+        let row: Vec<u8> = px.chunks_exact(4).take(40).map(|p| p[3]).collect();
+        assert!(row[..8].windows(2).all(|p| p[0] < p[1]) && row[0] < 5);
+        assert!(row[8..32].iter().all(|v| *v == 255));
+        assert!(row.iter().eq(row.iter().rev()) && px[..160] == px[320..]);
+    }
     #[test]
     fn the_bars_glide_and_come_to_rest() {
         let (mut bars, to) = ([0f32, 1.], [1f32, 0.]);
