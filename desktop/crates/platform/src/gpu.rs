@@ -67,21 +67,23 @@ fn ask(card: LUID, kind: i32, which: u32) -> Option<[u64; 97]> {
 struct Engine {
     card: LUID,
     index: u32,
+    /// The one that draws, on the card that counts.
+    first: bool,
     /// How long it has been at work in all, in tenths of a microsecond, and when it said so.
     ran: u64,
     at: Instant,
     load: f32,
 }
 impl Engine {
-    fn new(card: LUID, index: u32) -> Option<Self> {
-        Some(Self { card, index, ran: ask(card, ENGINE, index)?[0], at: Instant::now(), load: 0.0 })
+    fn new(card: LUID, index: u32, first: bool) -> Option<Self> {
+        Some(Self { card, index, first, ran: ask(card, ENGINE, index)?[0], at: Instant::now(), load: 0.0 })
     }
-    /// The driver looks up more than is wanted here whenever it is asked. So only the first engine, which draws, and
-    /// those at work are asked every time. The others are when they may have woken up.
+    /// The driver looks up more than is wanted here whenever it is asked. So only the first one and those at work are
+    /// asked every time. The others are when they may have woken up.
     fn due(&self, now: Instant) -> bool {
         let wait = match (self.index, self.ran) {
-            (0, _) => 0,
-            _ if self.load > 0.001 => 0,
+            _ if self.first || self.load > 0.001 => 0,
+            (0, _) => 1,
             (_, 0) => 20,
             _ => 2,
         };
@@ -110,7 +112,9 @@ impl Engines {
                 self.looked = Some(Instant::now());
                 // The second number is how many engines a card has.
                 let of = |l: LUID| ask(l, CARD, 0).map_or(0, |r| (r[0] >> 32) as u32).min(200);
-                self.all = cards().iter().flat_map(|c| (0..of(c.0)).filter_map(|i| Engine::new(c.0, i))).collect();
+                let cards = cards();
+                let main = cards.iter().max_by_key(|c| c.1).map(|c| c.0);
+                self.all = cards.iter().flat_map(|c| (0..of(c.0)).filter_map(move |i| Engine::new(c.0, i, i == 0 && Some(c.0) == main))).collect();
             }
             return None;
         }
@@ -251,15 +255,14 @@ pub(crate) fn each(query: PDH_HQUERY, counter: PDH_HCOUNTER, format: PDH_FMT, bu
 /// Memory of the graphics card with the most of its own.
 #[derive(Default)]
 pub struct Memory {
-    query: Option<Query>,
-    failed: Option<Instant>,
-    /// Its name in the counters, and its size in bytes.
-    card: Option<(String, u64)>,
-    buf: Vec<u64>,
-    name: String,
-    /// The same for each program, opened when first asked for.
+    /// Which one, and its size in bytes.
+    card: Option<(LUID, u64)>,
+    looked: Option<Instant>,
+    /// What each program takes, opened when first asked for.
     each: Option<Query>,
     each_failed: Option<Instant>,
+    buf: Vec<u64>,
+    name: String,
 }
 
 impl Memory {
@@ -270,41 +273,41 @@ impl Memory {
             self.each = open(w!(r"\GPU Process Memory(*)\Dedicated Usage"));
             self.each_failed = self.each.is_none().then(Instant::now);
         }
-        if let (Some(q), Some((luid, _))) = (&self.each, &self.card) {
+        if let (Some(q), Some((card, _))) = (&self.each, &self.card) {
+            let card = format!("luid_0x{:08x}_0x{:08x}", card.HighPart, card.LowPart);
             each(q.query, q.counter, PDH_FMT_LARGE, &mut self.buf, &mut self.name, |name, v| {
-                taker(&mut all, name, luid, unsafe { v.Anonymous.largeValue });
+                taker(&mut all, name, &card, unsafe { v.Anonymous.largeValue });
             });
         }
         all
     }
-    /// Bytes in use by all programs, and in total. `None` without counters or memory of its own.
+    /// Bytes in use by all programs, and in total. `None` without memory of its own.
     pub fn sample(&mut self) -> Option<(u64, u64)> {
-        if self.query.is_none() || self.card.is_none() {
-            if self.failed.is_some_and(|at| at.elapsed() < RETRY) {
-                return None;
-            }
-            self.card = card();
-            self.query = self.card.as_ref().and_then(|_| open(w!(r"\GPU Adapter Memory(*)\Dedicated Usage")));
-            self.failed = self.query.is_none().then(Instant::now);
+        if self.card.is_none() && self.looked.is_none_or(|at| at.elapsed() >= RETRY) {
+            self.looked = Some(Instant::now());
+            self.card = largest();
         }
-        let (q, (luid, total)) = (self.query.as_ref()?, self.card.as_ref()?);
-        let mut used = 0u64;
-        each(q.query, q.counter, PDH_FMT_LARGE, &mut self.buf, &mut self.name, |name, v| {
-            if name.to_ascii_lowercase().starts_with(luid.as_str()) {
-                used += unsafe { v.Anonymous.largeValue }.max(0) as u64;
-            }
-        })?;
-        Some((used.min(*total), *total))
+        let (card, total) = self.card?;
+        let used = taken(card);
+        if used.is_none() {
+            // It was taken away, or its driver started anew.
+            self.card = None;
+        }
+        Some((used?.min(total), total))
     }
 }
 
-/// Bytes nobody uses on the graphics card with the most memory of its own. The kernel says it at once,
-/// while the counters behind [`Memory`] take a fifth of a second to open.
+/// Bytes nobody uses on the graphics card with the most memory of its own.
 pub fn free() -> Option<u64> {
+    let (card, size) = largest()?;
+    Some(size.saturating_sub(taken(card)?))
+}
+/// Bytes taken of a card's own memory. The kernel says it at once, while the counters that show the same take a fifth
+/// of a second to open and have to be waited for every time.
+fn taken(card: LUID) -> Option<u64> {
     use windows::Wdk::Graphics::Direct3D::*;
-    let (luid, size) = largest()?;
     let ask = |kind, part| {
-        let mut q = D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: luid, ..Default::default() };
+        let mut q = D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: card, ..Default::default() };
         q.Anonymous.QuerySegment.SegmentId = part;
         unsafe { D3DKMTQueryStatistics(&raw mut q) }.is_ok().then_some(q.QueryResult)
     };
@@ -317,12 +320,9 @@ pub fn free() -> Option<u64> {
             used += s.BytesResident;
         }
     }
-    Some(size.saturating_sub(used))
+    Some(used)
 }
 
-fn card() -> Option<(String, u64)> {
-    largest().map(|(l, size)| (format!("luid_0x{:08x}_0x{:08x}", l.HighPart, l.LowPart), size))
-}
 pub(crate) fn main_card() -> Option<LUID> {
     largest().map(|c| c.0)
 }
@@ -488,15 +488,23 @@ mod tests {
     }
 
     #[test]
-    fn the_kernel_and_the_counters_agree_on_what_is_free() {
-        // Other programs take and give back memory in between, so it is asked again a few times.
+    fn the_kernel_and_the_counters_agree_on_what_is_taken() {
         let mut m = Memory::default();
-        let Some((_, all)) = m.sample().filter(|_| m.sample().is_some_and(|(used, _)| used > 0)) else { return };
+        let (Some((_, all)), Some(q)) = (m.sample(), open(w!(r"\GPU Adapter Memory(*)\Dedicated Usage"))) else { return };
+        let card = m.card.unwrap().0;
+        let card = format!("luid_0x{:08x}_0x{:08x}", card.HighPart, card.LowPart);
+        let (mut buf, mut text) = Default::default();
+        // Other programs take and give back memory in between, so it is asked again a few times.
         let near = (0..20).any(|_| {
+            let mut counted = 0;
+            each(q.query, q.counter, PDH_FMT_LARGE, &mut buf, &mut text, |name, v| {
+                if name.to_ascii_lowercase().starts_with(&card) {
+                    counted += unsafe { v.Anonymous.largeValue } as u64;
+                }
+            });
             let (used, _) = m.sample().unwrap();
-            let free = free().unwrap();
-            assert!(free <= all);
-            (all - used).abs_diff(free) < 64 << 20 || {
+            assert!(used <= all && free().unwrap() <= all);
+            used.abs_diff(counted) < 16 << 20 || {
                 std::thread::sleep(Duration::from_millis(100));
                 false
             }

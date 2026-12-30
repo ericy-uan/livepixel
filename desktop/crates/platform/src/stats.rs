@@ -66,11 +66,16 @@ pub enum By {
 
 /// How long disks and the list of programs stay as they are while the rest is read more often.
 pub const SLOW: Duration = Duration::from_millis(980);
+/// How long the way to the internet is taken for the same.
+const WAY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct Sampler {
     cpu: (u64, u64),
-    net: Option<(u64, u64, Instant)>,
+    /// The interface that leads to the internet, and when Windows said so.
+    way: Option<(u32, Instant)>,
+    /// The interface, what came in and went out through it so far, and when that was.
+    net: Option<(u32, (u64, u64), Instant)>,
     /// Idle time and clock of each drive, by its number.
     drives: HashMap<u32, (i64, i64)>,
     /// The disks as last looked at, and whether that included their activity.
@@ -108,14 +113,17 @@ impl Sampler {
         unsafe {
             let _ = GlobalMemoryStatusEx(&mut m);
         }
-        let (rx, tx) = traffic();
+        let moved = self.traffic();
         let now = Instant::now();
         let (mut down, mut up) = (0.0, 0.0);
-        if let Some((r0, t0, at)) = self.net {
-            let s = (now - at).as_secs_f64().max(0.001);
-            (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
+        if let (Some((way, (rx, tx))), Some((was, (r0, t0), at))) = (moved, self.net) {
+            // Each interface has a count of its own.
+            if way == was {
+                let s = (now - at).as_secs_f64().max(0.001);
+                (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
+            }
         }
-        self.net = Some((rx, tx, now));
+        self.net = moved.map(|(way, sum)| (way, sum, now));
         let kept = self.disks.take().filter(|k| disks && k.1 == disk_activity && now.saturating_duration_since(k.0) < SLOW);
         let list = if let Some(k) = kept {
             let list = k.2.clone();
@@ -134,6 +142,23 @@ impl Sampler {
         Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, gpu: None, cpu_heat: None, gpu_heat: None, vram: None }
     }
 
+    /// Bytes in and out so far, and through which interface. Only the one that leads to the internet: virtual ones
+    /// would count twice.
+    fn traffic(&mut self) -> Option<(u32, (u64, u64))> {
+        if self.way.is_none_or(|w| w.1.elapsed() >= WAY) {
+            let mut i = 0;
+            let found = unsafe { GetBestInterface(u32::from_le_bytes([1, 1, 1, 1]), &mut i) } == 0;
+            self.way = found.then(|| (i, Instant::now()));
+        }
+        let (way, _) = self.way?;
+        let mut row = MIB_IF_ROW2 { InterfaceIndex: way, ..Default::default() };
+        if unsafe { GetIfEntry2(&mut row) }.is_err() {
+            // It was taken away.
+            self.way = None;
+            return None;
+        }
+        Some((way, (row.InOctets, row.OutOctets)))
+    }
     /// Partitions of one drive share its activity, as in Task Manager.
     fn activity(&mut self, disks: &mut [Disk]) {
         let mut seen = std::collections::HashMap::new();
@@ -332,21 +357,6 @@ fn process_cpu(old: Option<(u64, u64)>, created: u64, used: u64, dt: u64) -> f32
         // Ignore a reused PID so a new process does not inherit an old one's CPU delta.
         Some((old_created, old_used)) if old_created == created && dt > 0 => used.saturating_sub(old_used) as f32 / dt as f32,
         _ => 0.0,
-    }
-}
-
-fn traffic() -> (u64, u64) {
-    unsafe {
-        // Only the interface that leads to the internet; virtual ones would count twice.
-        let mut i = 0u32;
-        if GetBestInterface(u32::from_le_bytes([1, 1, 1, 1]), &mut i) != 0 {
-            return (0, 0);
-        }
-        let mut row = MIB_IF_ROW2 { InterfaceIndex: i, ..Default::default() };
-        if GetIfEntry2(&mut row).is_err() {
-            return (0, 0);
-        }
-        (row.InOctets, row.OutOctets)
     }
 }
 
