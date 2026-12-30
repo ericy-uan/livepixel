@@ -303,6 +303,26 @@ fn short(s: &str, max: usize) -> String {
     if s.chars().count() > max { s.chars().take(max).collect::<String>() + "…" } else { s }
 }
 
+/// Which window came from what was just opened. A window of something else that happens to appear in the
+/// meantime must not get what is typed next.
+fn arrived(before: &[wins::Win], now: &[wins::Win], name: &str, owner: &str, front: isize, waited: u64) -> Option<isize> {
+    let named = |w: &wins::Win| fit(&w.title, name) > 0 || fit(&file_stem(&w.exe), name) > 0 || w.title.to_lowercase().contains(&name.to_lowercase());
+    let owned = |w: &wins::Win| !owner.is_empty() && (w.aumid.eq_ignore_ascii_case(owner) || file_stem(&w.exe).eq_ignore_ascii_case(owner));
+    let fresh: Vec<_> = now.iter().filter(|w| !before.iter().any(|b| b.hwnd == w.hwnd)).collect();
+    if let Some(w) = fresh.iter().find(|w| named(w)).or_else(|| fresh.iter().find(|w| owned(w))) {
+        return Some(w.hwnd);
+    }
+    // Some programs have windows that are called something else altogether.
+    if let [w] = fresh[..] {
+        let started = !w.exe.is_empty() && !before.iter().any(|b| b.exe.eq_ignore_ascii_case(&w.exe));
+        if waited > 2500 && w.hwnd == front && started {
+            return Some(w.hwnd);
+        }
+    }
+    // Programs that are open only once come forward instead.
+    now.iter().find(|w| named(w)).filter(|w| waited > 900 && w.hwnd == front || waited > 4000).map(|w| w.hwnd)
+}
+
 pub struct Hands {
     apps: Vec<(String, String)>,
     /// The window that is being worked in.
@@ -383,19 +403,14 @@ impl Hands {
         self.rest(450)?;
         Ok(format!("In front: {}", self.called()))
     }
-    /// Wait for the window of something that was just opened.
-    fn arrive(&mut self, known: &HashSet<isize>, name: &str, patience: u64) -> Said<String> {
+    /// Wait for the window of something that was just opened. `owner`: the id of the app or the name of
+    /// the program it belongs to, if that is known.
+    fn arrive(&mut self, before: &[wins::Win], name: &str, owner: &str, patience: u64) -> Said<String> {
         let since = Instant::now();
-        let is = |w: &wins::Win| fit(&w.title, name) > 0 || fit(&file_stem(&w.exe), name) > 0 || w.title.to_lowercase().contains(&name.to_lowercase());
         loop {
             self.rest(150)?;
-            let all = self.others();
             let waited = since.elapsed().as_millis() as u64;
-            let fresh = |w: &&wins::Win| !known.contains(&w.hwnd);
-            let new = all.iter().filter(fresh).find(|w| is(w)).or_else(|| all.iter().find(fresh).filter(|_| waited > 2500));
-            // Programs that are open only once come forward instead.
-            let old = || all.iter().find(|w| is(w)).filter(|w| waited > 900 && w.hwnd == wins::foreground() || waited > 4000);
-            if let Some(h) = new.or_else(old).map(|w| w.hwnd) {
+            if let Some(h) = arrived(before, &self.others(), name, owner, wins::foreground(), waited) {
                 return self.take(h);
             }
             if waited > patience {
@@ -406,12 +421,12 @@ impl Hands {
     fn known(&self) -> HashSet<isize> {
         self.others().iter().map(|w| w.hwnd).collect()
     }
-    fn show(&mut self, target: &str, name: &str) -> Said<String> {
-        let known = self.known();
+    fn show(&mut self, target: &str, name: &str, owner: &str) -> Said<String> {
+        let before = self.others();
         if !util::open(target) {
             return Err(format!("{name} could not be opened."));
         }
-        self.arrive(&known, name, 9000)
+        self.arrive(&before, name, owner, 9000)
     }
     fn browse(&mut self, url: &str) -> Said<String> {
         let front = wins::foreground();
@@ -463,19 +478,19 @@ impl Hands {
                 Ok(format!("Closed {name}"))
             }
             "open_folder" => match place(&FOLDERS, v) {
-                Some(p) => self.show(p, v),
+                Some(p) => self.show(p, v, "explorer"),
                 None => {
                     let found = files::search(v, 12).unwrap_or_default().into_iter().filter(|f| f.folder).collect::<Vec<_>>();
                     let i = best(&found, v, |f| &f.name).ok_or_else(|| format!("No folder is called {v}."))?;
-                    self.show(&found[i].path, &found[i].name)
+                    self.show(&found[i].path, &found[i].name, "explorer")
                 }
             },
             "open_file" => {
                 let found = files::search(v, 12).unwrap_or_default().into_iter().filter(|f| !f.folder && !runnable(&f.path)).collect::<Vec<_>>();
                 let i = best(&found, v, |f| &f.name).ok_or_else(|| format!("No document is called {v}."))?;
-                self.show(&found[i].path, &file_stem(&found[i].path))
+                self.show(&found[i].path, &file_stem(&found[i].path), "")
             }
-            "open_settings" => self.show(place(&SETTINGS, v).unwrap_or("ms-settings:"), "Settings"),
+            "open_settings" => self.show(place(&SETTINGS, v).unwrap_or("ms-settings:"), "Settings", "SystemSettings"),
             "open_url" => {
                 let url = address(v).ok_or_else(|| format!("{v} is not a web address."))?;
                 self.browse(&url)
@@ -518,17 +533,17 @@ impl Hands {
             name = usual.into_iter().find(|b| self.apps.iter().any(|a| a.1 == *b)).unwrap_or("Microsoft Edge").into();
         }
         if fit("File Explorer", &name) == 100 {
-            return self.show("shell:MyComputerFolder", "This PC").or_else(|e| if e == "Stopped." { Err(e) } else { self.show("explorer.exe", "Home") });
+            return self.show("shell:MyComputerFolder", "This PC", "explorer").or_else(|e| if e == "Stopped." { Err(e) } else { self.show("explorer.exe", "Home", "explorer") });
         }
         let Some(i) = best(&self.apps, &name, |a| &a.1) else {
             return Err(format!("No installed app is called {wanted}."));
         };
         let (app, name) = self.apps[i].clone();
-        let known = self.known();
+        let before = self.others();
         if !apps::launch(&app, false) {
             return Err(format!("{name} could not be started."));
         }
-        self.arrive(&known, &name, 20_000)
+        self.arrive(&before, &name, &app, 20_000)
     }
     fn find_window(&self, wanted: &str) -> Said<isize> {
         let all = self.others();
@@ -987,6 +1002,25 @@ mod tests {
             let e = h.act(&Step { tool: tool.into(), value: "zqx no such window 71".into() }).unwrap_err();
             assert!(e.starts_with("No open window is called"), "{e}");
         }
+    }
+    #[test]
+    fn only_the_window_that_was_asked_for_is_taken() {
+        let win = |hwnd, title: &str, exe: &str, aumid: &str| wins::Win { hwnd, title: title.into(), aumid: aumid.into(), exe: format!("C:\\x\\{exe}.exe"), pid: 1, minimized: false, monitor: 0 };
+        let before = [win(1, "Inbox", "chrome", "Chrome"), win(2, "Home", "explorer", "")];
+        let with = |more: &[wins::Win]| before.iter().cloned().chain(more.iter().cloned()).collect::<Vec<_>>();
+        let find = |more: &[wins::Win], front, waited| arrived(&before, &with(more), "Paint", "ms.paint", front, waited);
+        assert_eq!(find(&[win(3, "Untitled - Paint", "mspaint", "")], 1, 150), Some(3), "by its name");
+        assert_eq!(find(&[win(3, "无标题", "x", "MS.Paint")], 1, 150), Some(3), "by its app");
+        let popup = win(4, "Incoming call", "chrome", "Chrome");
+        assert_eq!(find(std::slice::from_ref(&popup), 4, 8000), None, "another window of a program that was open");
+        let other = win(5, "Welcome", "splash", "");
+        assert_eq!(find(std::slice::from_ref(&other), 5, 2000), None, "not yet");
+        assert_eq!(find(std::slice::from_ref(&other), 1, 8000), None, "not in front");
+        assert_eq!(find(std::slice::from_ref(&other), 5, 2600), Some(5));
+        assert_eq!(find(&[other, popup], 5, 8000), None, "which of the two?");
+        assert_eq!(arrived(&before, &with(&[win(6, "下载", "explorer", "")]), "Downloads", "explorer", 1, 150), Some(6), "a folder with a translated name");
+        assert_eq!(arrived(&before, &before, "Inbox", "", 1, 1000), Some(1), "it was open already");
+        assert_eq!(arrived(&before, &before, "Inbox", "", 2, 1000), None);
     }
     #[test]
     fn volume_goes_where_it_was_asked_to() {
