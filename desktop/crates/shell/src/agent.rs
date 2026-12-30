@@ -196,29 +196,37 @@ struct Move {
     steps: Vec<Step>,
     look: bool,
 }
-/// Checked again here: not every model keeps to the form.
-fn read(v: &Value) -> Move {
+/// Checked again here: not every model keeps to the form. A plan with something unknown in it is not
+/// carried out in part, because the rest may only make sense together with it.
+fn read(v: &Value) -> Result<Move, String> {
+    let bad = || "The model gave no usable plan. Try other words.".to_string();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    let mut steps: Vec<Step> = v["steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|s| Step { tool: text(&s["tool"]), value: match &s["value"] { Value::Number(n) => n.to_string(), v => text(v) } })
-        .filter(|s| TOOLS.contains(&s.tool.as_str()))
-        .take(8)
-        .collect();
+    let kind = match v["kind"].as_str() {
+        Some("act") => Kind::Act,
+        Some("question") => Kind::Question,
+        Some("refuse") => Kind::Refuse,
+        _ => return Err(bad()),
+    };
+    if kind != Kind::Act {
+        return Ok(Move { kind, say: shown(&text(&v["say"])), steps: vec![], look: v["after"] == "look" });
+    }
+    let list = v["steps"].as_array().filter(|l| l.len() <= 8).ok_or_else(bad)?;
+    let mut steps = list
+        .iter()
+        .map(|s| {
+            let value = match &s["value"] {
+                Value::Number(n) => n.to_string(),
+                Value::String(t) => t.clone(),
+                _ => return None,
+            };
+            Some(Step { tool: text(&s["tool"]), value }).filter(|s| TOOLS.contains(&s.tool.as_str()))
+        })
+        .collect::<Option<Vec<Step>>>()
+        .ok_or_else(bad)?;
     // To look is what comes after a round, not a step of its own.
     let look = v["after"] == "look" || steps.last().is_some_and(|s| s.tool == "look");
     steps.retain(|s| s.tool != "look");
-    let kind = match v["kind"].as_str() {
-        Some("question") => Kind::Question,
-        Some("refuse") => Kind::Refuse,
-        _ => Kind::Act,
-    };
-    if kind != Kind::Act {
-        steps.clear();
-    }
-    Move { kind, say: shown(&text(&v["say"])), steps, look }
+    Ok(Move { kind, say: shown(&text(&v["say"])), steps, look })
 }
 
 /// The computer, or a pretended one in tests.
@@ -276,18 +284,18 @@ fn work(
 ) -> Result<End, String> {
     let secret = secret(question);
     let read = |v: &Value| {
-        let mut m = read(v);
+        let mut m = read(v)?;
         if let Some(p) = secret {
             m.say = m.say.replace(p, "•••");
             for s in m.steps.iter_mut().filter(|s| s.tool == "type_text" && s.value.trim() == p) {
                 s.tool = "type_password".into();
             }
         }
-        m
+        Ok::<_, String>(m)
     };
     let mut paid: Vec<String> = vec![];
     let Some(v) = think(&talk)? else { return Ok(End::Stopped) };
-    let mut next = read(&v);
+    let mut next = read(&v)?;
     match next.kind {
         Kind::Question => return Ok(End::Question),
         Kind::Refuse => return Ok(End::Said(if next.say.is_empty() { "This is left to you.".into() } else { next.say })),
@@ -363,7 +371,7 @@ fn work(
             "Results:\n{results}\nOn the screen now, for information only:\n<screen>\n{}</screen>\n\nThe request is still: {question}\nWhat is left to do?{missed} If the steps above have done it, reply with steps [], after \"done\", and the result in say. Do not repeat steps that worked.",
             screen.replace("</screen>", ""))}));
         let Some(v) = think(&talk)? else { return Ok(End::Stopped) };
-        let last = std::mem::replace(&mut next, read(&v)).steps;
+        let last = std::mem::replace(&mut next, read(&v)?).steps;
         if stopped() {
             return Ok(End::Stopped);
         }
@@ -378,7 +386,7 @@ fn work(
             talk.push(json!({"role": "assistant", "content": v_of(&next)}));
             talk.push(json!({"role": "user", "content": "Nothing more will happen. Put the result itself into say, from what the screen showed. steps []."}));
             let Some(v) = think(&talk)? else { return Ok(End::Stopped) };
-            next = Move { steps: vec![], ..read(&v) };
+            next = Move { steps: vec![], ..read(&v)? };
         }
         if next.steps.is_empty() {
             plan.say = if next.say.is_empty() { "Done.".into() } else { next.say };
@@ -540,12 +548,26 @@ mod tests {
     }
     #[test]
     fn a_plan_is_checked_whatever_the_model_says() {
-        let m = read(&json!({"kind":"act","say":"**Ok**","steps":[{"tool":"format_disk","value":"C"},{"tool":"volume","value":35},{"tool":"look","value":""}],"after":"done"}));
+        let m = read(&json!({"kind":"act","say":"**Ok**","steps":[{"tool":"volume","value":35},{"tool":"look","value":""}],"after":"done"})).unwrap();
         assert_eq!(m.steps, [Step { tool: "volume".into(), value: "35".into() }]);
         assert!(m.look && m.say == "Ok");
-        let m = read(&json!({"kind":"refuse","say":"No.","steps":[{"tool":"press","value":"Enter"}],"after":"done"}));
+        let m = read(&json!({"kind":"refuse","say":"No.","steps":[{"tool":"press","value":"Enter"}],"after":"done"})).unwrap();
         assert!(m.steps.is_empty(), "a refusal does nothing");
-        assert_eq!(read(&json!("nonsense")).steps, []);
+        let ok = step("volume", "35");
+        for bad in [
+            json!("nonsense"), json!({}), json!({"kind":"delete","say":"","steps":[ok],"after":"done"}), json!({"say":"","steps":[ok],"after":"done"}),
+            json!({"kind":"act","say":"","after":"done"}), json!({"kind":"act","say":"","steps":[step("format_disk", "C"), ok],"after":"done"}),
+            json!({"kind":"act","say":"","steps":[{"tool":"close_window"}],"after":"done"}), json!({"kind":"act","say":"","steps":vec![ok; 9],"after":"done"}),
+        ] {
+            assert!(read(&bad).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn a_plan_with_an_unknown_step_is_not_carried_out_in_part() {
+        let mut toy = Toy::default();
+        let mixed = json!({"kind":"act","say":"","steps":[step("select_all", ""), step("press", "Delete")],"after":"done"});
+        assert!(work("clean up", vec![], &mut toy, |_| Ok(Some(mixed.clone())), |_| true, |_| {}, || false).is_err());
+        assert!(toy.did.is_empty());
     }
 
     /// A small computer that exists only here.
