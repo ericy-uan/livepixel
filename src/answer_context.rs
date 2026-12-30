@@ -194,8 +194,13 @@ fn lookup(question: &str) -> Option<Query> {
 /// What to look up for a question that may lean on the one before it.
 fn after(question: &str, before: Option<&str>) -> Option<Query> {
     if wants_source(question) {
-        // The earlier question has to be fit for sending by itself.
-        let earlier = before.and_then(sendable).map(|(q, _)| terms(&q, false)).filter(|t| !t.is_empty());
+        // Reuse only the public topic that the previous question already qualified
+        // for. Passing the sensitive-word filter alone does not make text public.
+        let earlier = before.and_then(lookup).and_then(|query| match query {
+            Query::Reference(topic) | Query::News(topic) if !topic.is_empty() => Some(topic),
+            Query::Weather(place) if !place.is_empty() => Some(format!("weather {place}")),
+            _ => None,
+        });
         if let Some(topic) = earlier {
             return sendable(question).map(|_| Query::Reference(topic));
         }
@@ -283,7 +288,7 @@ fn after(question: &str, before: Option<&str>) -> Option<Query> {
     let particular = words.len() > 1 && product(q) || han(q) && product(q) || details;
     if particular && has(&["it", "its", "this", "that", "these", "those", "they"]) && !product(q) {
         // "How much does it cost?"
-        let earlier = terms(&sendable(before?)?.0, false);
+        let Query::Reference(earlier) = lookup(before?)? else { return None };
         let topic = format!("{earlier} {}", terms(q, false));
         return (!earlier.is_empty()).then(|| Query::Reference(topic.split_whitespace().take(12).collect::<Vec<_>>().join(" ")));
     }
@@ -771,6 +776,16 @@ mod tests {
         ] {
             assert!(!needs_web(private, None), "unexpected lookup: {private}");
         }
+    }
+    #[test]
+    fn follow_ups_never_publish_a_previously_local_topic() {
+        for earlier in ["hunter22", "type hello", "what is my pin", "now add 9", "open notepad"] {
+            assert!(!needs_web(earlier, None));
+            for q in ["are you sure?", "How much does it cost?", "show me the source", "你确定吗"] {
+                assert!(!needs_web(q, Some(earlier)), "{earlier} / {q}");
+            }
+        }
+        assert_eq!(after("Source?", Some("Who won Euro 2024?")), lookup("Who won Euro 2024?"));
     }
     #[test]
     fn particular_things_are_looked_up_and_a_source_means_the_question_before() {
