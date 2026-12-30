@@ -97,11 +97,11 @@ impl Body {
         let last = ((self.total / tile).ceil() as i32 - 1).max(0);
         let from = (((self.scroll - tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let to = (((self.scroll + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
-        let kids = self.scroller.Children()?;
+        let kids = || self.scroller.Children();
         self.strips.retain(|i, l| {
             let keep = (from - !again as i32..=to + !again as i32).contains(i);
             if !keep {
-                let _ = kids.Remove(&l.visual);
+                let _ = kids().and_then(|c| c.Remove(&l.visual));
             }
             keep
         });
@@ -129,21 +129,21 @@ impl Body {
                 if self.limit() > 0.0 {
                     soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
                 }
-                kids.InsertAtBottom(&l.visual)?;
+                kids()?.InsertAtBottom(&l.visual)?;
             }
         }
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
                     let f = Frame::new(cx.gfx, (self.area.w * k, self.total * k), (2.0 * k).round(), cx.st.pal.accent)?;
-                    kids.InsertAtTop(&f.visual)?;
+                    kids()?.InsertAtTop(&f.visual)?;
                     self.ring = Some(f);
                 }
                 self.ring.as_ref().unwrap().go(px(r, k), q * k, cx.motion.follow(), Duration::ZERO)?;
             }
             None => {
                 if let Some(f) = self.ring.take() {
-                    kids.Remove(&f.visual)?;
+                    kids()?.Remove(&f.visual)?;
                 }
             }
         }
@@ -151,13 +151,13 @@ impl Body {
             (Some(r), Some(c)) => c.place(px(r, k))?,
             (Some(r), None) => {
                 let c = Caret::new(cx.gfx, cx.st.pal.accent)?;
-                kids.InsertAtTop(&c.visual)?;
+                kids()?.InsertAtTop(&c.visual)?;
                 c.place(px(r, k))?;
                 self.caret = Some(c);
             }
             (None, _) => {
                 if let Some(c) = self.caret.take() {
-                    kids.Remove(&c.visual)?;
+                    kids()?.Remove(&c.visual)?;
                 }
             }
         }
@@ -373,13 +373,15 @@ impl Page {
     }
 
     fn parts(&mut self, cx: &Cx) -> Result<()> {
-        let (k, pal, kids) = (cx.scale, &cx.st.pal, self.root.Children()?);
+        let (k, pal) = (cx.scale, &cx.st.pal);
+        // Even to ask for it sends the compositor a change and wakes this thread once more. Most often nothing comes or goes.
+        let kids = || self.root.Children();
         let area = (self.size.w, self.size.h);
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
                     let f = Frame::new(cx.gfx, area, (2.0 * k).round(), pal.accent)?;
-                    kids.InsertAtTop(&f.visual)?;
+                    kids()?.InsertAtTop(&f.visual)?;
                     self.ring = Some(f);
                 }
                 self.ring.as_ref().unwrap().go(px(r, k), q * k, cx.motion.follow(), Duration::ZERO)?;
@@ -405,7 +407,7 @@ impl Page {
                             self.drop_part(&w.2.visual);
                         }
                         let w = Wave::new(cx.gfx, r, c)?;
-                        kids.InsertAtTop(&w.visual)?;
+                        kids()?.InsertAtTop(&w.visual)?;
                         self.wave = Some((r, c, w));
                     }
                 }
@@ -424,7 +426,7 @@ impl Page {
                         self.drop_part(&m.2.visual);
                     }
                     let m = Marquee::new(cx.gfx, r, k, &t, s)?;
-                    kids.InsertAtTop(&m.visual)?;
+                    kids()?.InsertAtTop(&m.visual)?;
                     self.marquee = Some((r, t, m));
                 }
             }
@@ -438,7 +440,7 @@ impl Page {
             Some(r) => {
                 if self.caret.is_none() {
                     let c = Caret::new(cx.gfx, pal.accent)?;
-                    kids.InsertAtTop(&c.visual)?;
+                    kids()?.InsertAtTop(&c.visual)?;
                     self.caret = Some(c);
                 }
                 self.caret.as_ref().unwrap().place(px(r, k))?;
@@ -455,7 +457,7 @@ impl Page {
     /// Match the sprites on screen with the ones the view declared: move, change, add, remove.
     fn sprites(&mut self, cx: &Cx) -> Result<()> {
         let k = cx.scale;
-        let kids = self.above.Children()?;
+        let kids = || self.above.Children();
         let list = std::mem::take(&mut self.out.sprites);
         let first = self.sprites.is_empty();
         let mut old = std::mem::take(&mut self.sprites);
@@ -469,7 +471,7 @@ impl Page {
                 Drawn::Dot(col) => {
                     if live.dot.is_none() {
                         let f = Frame::new(cx.gfx, (self.size.w * 4.0, self.size.h * 2.0), 0.0, *col)?;
-                        kids.InsertAtBottom(&f.visual)?;
+                        kids()?.InsertAtBottom(&f.visual)?;
                         live.dot = Some(f);
                     }
                     let d = live.dot.as_ref().unwrap();
@@ -483,7 +485,7 @@ impl Page {
                     if live.pic.is_none() {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
                         holder.Children()?.InsertAtTop(&l.visual)?;
-                        kids.InsertAtTop(&holder)?;
+                        kids()?.InsertAtTop(&holder)?;
                         live.pic = Some((holder, l));
                     }
                     let (holder, l) = live.pic.as_ref().unwrap();
