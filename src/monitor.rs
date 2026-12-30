@@ -255,6 +255,26 @@ mod tests {
                 _ => rest.top(6, by, &Default::default()),
             }));
         }
+        // The way they are taken, five times a second, a pause makes each of them cost far more.
+        let mut all: Vec<(&str, Box<dyn FnMut()>)> = vec![
+            ("graphics load", Box::new(|| drop(cards.sample(false)))),
+            ("graphics memory", Box::new(|| drop(memory.sample()))),
+            ("processor temperature", Box::new(|| drop(cpu.sample()))),
+            ("graphics temperature", Box::new(|| drop(card.sample()))),
+            ("network, processor and disks", Box::new(|| drop(rest.sample(true, true)))),
+        ];
+        let mut costs = vec![0; all.len()];
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(200));
+            for ((_, f), cost) in all.iter_mut().zip(&mut costs) {
+                let before = crate::cost::own();
+                f();
+                *cost += crate::cost::own() - before;
+            }
+        }
+        for ((name, _), cost) in all.iter().zip(&costs) {
+            println!("{name:<42}{:>10.3} M cycles, five times a second {:.2} M cycles a second", *cost as f64 / 25e6, *cost as f64 / 5e6);
+        }
     }
     #[test]
     #[ignore = "Reads this computer"]
