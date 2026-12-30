@@ -90,11 +90,31 @@ function system(){
 function language(){
     const p=config.prefs;
     const entries=p.preferred.map(([input,text],i)=>`<div class="row">${field('prefs.preferred.'+i+'.0',input,'Pinyin or initials','maxlength="48"')}${ic('e72a')}${field('prefs.preferred.'+i+'.1',text,'First suggestion','maxlength="72"')}${iconButton('deleteWord:'+i,'e74d','Remove suggestion')}</div>`).join('');
-    return header('Simplified Chinese','Type with the offline Pinyin dictionary. Win+Space stays free.')+
-      group(pref('pinyin','Switch languages with Caps Lock','Normal Caps Lock is disabled while this is on.')+pref('chinesePunctuation','Chinese punctuation','Also with Shift: ？ ！ )+pref('matchPrefix','Suggest preferred words while typing'))+
+    const chip=(k,name,text)=>{const on=p.mixedSounds.includes(k);return `<button class="key ${on?'on':''}" data-do="mix:${k}" aria-pressed="${on}"><kbd>${name}</kbd><span>${text}</span></button>`};
+    return header('Chinese input','Type with the offline Pinyin dictionary. Win+Space stays free.',btn('go:exclusions','App exclusions','','flat'))+
+      group(pref('pinyin','Switch languages with Caps Lock','Normal Caps Lock is disabled while this is on.')+
+        pref('shiftSwitch','Shift alone switches to English for a moment','Press Shift again to go on in Chinese.')+
+        row('Spelling','Double Pinyin takes two keys for each syllable.',select('prefs.doublePinyin',p.doublePinyin,[['','Full Pinyin'],['xiaohe','Double, Xiaohe 小鹤'],['ziranma','Double, Ziranma 自然码'],['microsoft','Double, Microsoft 微软'],['sogou','Double, Sogou 搜狗']],'Spelling'))+
+        pref('traditional','Traditional characters','學習漢語 instead of 学习汉语.')+
+        pref('chinesePunctuation','Chinese punctuation','Also with Shift: ？ ！ “ ” （ ） 《 》 —— ……. Numbers such as 3.14 keep their point.'))+
+      '<h2>Suggestions</h2>'+group(
+        pref('learnWords','Learn from what you choose','Your words and their order stay on this computer, readable by your Windows account only. Nothing is learned in password fields.')+
+        row('Learned words','Your preferred suggestions below stay.',btn('forgetWords','Forget everything','e74d','flat'))+
+        pref('nextWords','Suggest the next word','After each word, for some seconds. The number keys choose one.')+
+        pref('symbols','Pictures and symbols','😊 beside 开心, → beside 箭头.'))+
+      '<h2>The box</h2>'+group(
+        row('Suggestions on a page','',range('prefs.choices',p.choices,3,9,1,''))+
+        row('Size','',range('prefs.choicesScale',p.choicesScale,80,160,5,'%'))+
+        pref('choicesList','One below the other'))+
+      '<h2>Sounds you do not tell apart</h2><div class="card keys">'+[['z-zh','z = zh','资 知'],['c-ch','c = ch','词 吃'],['s-sh','s = sh','四 是'],['l-n','l = n','蓝 南'],['f-h','f = h','飞 灰'],['l-r','l = r','路 入'],['an-ang','an = ang','山 上'],['en-eng','en = eng','真 正'],['in-ing','in = ing','林 零']].map(c=>chip(...c)).join('')+'</div>'+
       `<div class="tools"><h2>Preferred suggestions</h2>${btn('addWord','Add suggestion','e710')}</div>`+
-      group(entries||'<div class="empty">Add a Pinyin spelling or initials and the word you want first.</div>')+
-      '<h2>While Pinyin is on</h2>'+group(row('One Shift key','Lowercase English letters.','<kbd>Shift + A</kbd>')+row('Both Shift keys','Uppercase English letters.','<kbd>Left Shift + Right Shift + A</kbd>')+row('Select a word','Space accepts the first suggestion. Choose other suggestions by number.','<kbd>1 – 9</kbd>')+row('Keep the raw input','Press Esc to cancel a composition.','<kbd>Enter</kbd>'));
+      group((entries||'<div class="empty">Add a Pinyin spelling or initials and the word you want first.</div>')+pref('matchPrefix','Suggest them while typing'))+
+      '<h2>Keys</h2>'+group([
+        ['Take the marked word','','Space'],['Take another word','A click works too.','1 – 9'],['Move the mark','','← →'],['Turn the page','Or scroll over the box.','↑ ↓ − ='],
+        ['Separate syllables',"xi'an is 西安, not 先.","'"],['One character of the word','The first or the last.','[ ]'],['Never suggest this word again','','Delete'],
+        ['Numbers, sums and dates','v123, v3*(4+5), v2026-12-30.','v'],['Date, time, weekday','','rq sj xq'],
+        ['Keep the letters','Esc cancels.','Enter'],['One small English letter','Both Shift keys write a capital.','Shift + A']
+      ].map(([a,b,k])=>row(a,b,`<kbd>${k}</kbd>`)).join(''));
 }
 function pins(section){
     if(!library){
@@ -468,6 +488,11 @@ async function command(button){
         changed();render();return
     }
     if(k==='block'){const v=config.prefs.blockedKeys,at=v.indexOf(a);if(at<0)v.push(a);else v.splice(at,1);v.sort((x,y)=>blockable.indexOf(x)-blockable.indexOf(y));changed();render();return}
+    if(k==='mix'){const v=config.prefs.mixedSounds,at=v.indexOf(a);if(at<0)v.push(a);else v.splice(at,1);changed();render();return}
+    if(k==='forgetWords'){
+        if(!await confirmation('Forget all learned words?','The words and orders learned from your choices will be deleted. This cannot be undone.','Forget'))return;
+        await send('forgetWords');status('Learned words deleted.');return
+    }
     if(k==='blockAll'||k==='blockNone'){config.prefs.blockedKeys=k==='blockAll'?[...blockable]:[];changed();render();return}
     if(k==='play'){play();return}
     if(k==='go'){page=a;render(true);if(a==='spiral')play();return}

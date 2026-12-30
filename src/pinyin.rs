@@ -1,6 +1,6 @@
 //! Local composition. English typing goes straight to Windows. Nothing typed is logged or sent anywhere.
 //! Chosen Chinese words are remembered on this computer, unless the setting is off or it is a password.
-use crate::{draw::*, editor, glass::Shape, candidates::{Plan, Spot}, extras, ime::{Dictionary, Mix}, memory::{self, Memory}, shell, shortcuts, typing::{Tools, Typing}};
+use crate::{draw::*, editor, glass::Shape, candidates::{Plan, Spot}, extras, ime::{Dictionary, Mix}, memory::Memory, shell, shortcuts, typing::{Tools, Typing}};
 use livepixel::Prefs;
 use std::{
     cell::{Cell, RefCell},
@@ -347,6 +347,9 @@ pub struct Chinese {
 impl Chinese {
     pub unsafe fn configure(&mut self, owner: HWND, prefs: &Prefs) -> bool {
         self.cancel();
+        if self.memory.deleted() {
+            self.memory = Memory::load(&livepixel::local(livepixel::WORDS), self.dict.as_ref().unwrap())
+        }
         self.typing.size = prefs.choices as usize;
         self.list = prefs.choices_list;
         self.zoom = prefs.choices_scale as f32 / 100.;
@@ -379,7 +382,7 @@ impl Chinese {
         if self.dict.is_none() {
             let ready = self.coming.take().and_then(|t| t.join().ok());
             let dict = ready.unwrap_or_else(Dictionary::new);
-            self.memory = Memory::load(&livepixel::local(memory::FILE), &dict);
+            self.memory = Memory::load(&livepixel::local(livepixel::WORDS), &dict);
             self.dict = Some(dict)
         }
     }

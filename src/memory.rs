@@ -10,7 +10,6 @@ use std::{
 };
 #[path = "user_data.rs"]
 mod user_data;
-pub const FILE: &str = "LivePixel.words.bin";
 const WORDS: usize = 4000;
 const PAIRS: usize = 8000;
 /// Two words sent further apart than this have nothing to do with each other.
@@ -52,6 +51,8 @@ pub struct Memory {
     /// Since when something is not in the file yet.
     changed: Option<Instant>,
     file: Option<PathBuf>,
+    /// There has been a file.
+    written: bool,
 }
 fn day() -> u32 {
     (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400) as u32
@@ -62,6 +63,7 @@ fn chinese(s: &str) -> bool {
 impl Memory {
     pub fn load(path: &Path, dict: &Dictionary) -> Self {
         let mut m = Self { today: day(), file: Some(path.to_path_buf()), ..Default::default() };
+        m.written = path.exists();
         let saved: Saved = fs::read(path)
             .ok()
             .and_then(|b| user_data::crypt(&b, false).ok())
@@ -79,6 +81,10 @@ impl Memory {
         }
         m.hidden = saved.hidden.into_iter().collect();
         m
+    }
+    /// The settings have deleted the file: what was learned is gone here too.
+    pub fn deleted(&self) -> bool {
+        self.written && self.file.as_ref().is_some_and(|f| !f.exists())
     }
     pub fn words(&self) -> &[Own] {
         &self.words
@@ -214,6 +220,7 @@ impl Memory {
                 let _ = user_data::replace(&path, &b);
             }
         };
+        self.written = true;
         if now {
             write()
         } else {
@@ -269,10 +276,12 @@ mod tests {
         m.save(dict(), true);
         let bytes = fs::read(&path).unwrap();
         assert!(!bytes.windows(6).any(|w| w == "亮皮".as_bytes()));
+        assert!(!m.deleted());
         let again = Memory::load(&path, dict());
         assert_eq!(again.words().len(), 3);
         assert!(again.is_hidden("您好"));
         assert_eq!(again.next("亮"), ["皮"]);
         let _ = fs::remove_file(path);
+        assert!(m.deleted() && again.deleted());
     }
 }

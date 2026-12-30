@@ -10,6 +10,8 @@ pub const SETTINGS_CHANGED: u32 = 0x8000 + 75;
 pub const APPEARANCE: &str = "LivePixel.settings.json";
 pub const BAND: &str = "LivePixel.actions.txt";
 pub const SHORTCUTS: &str = "LivePixel.shortcuts.txt";
+/// What the Chinese input has learned.
+pub const WORDS: &str = "LivePixel.words.bin";
 pub const UNITS: &str = "LivePixel.ram.txt";
 pub fn local(name: &str) -> PathBuf {
     std::env::current_exe()

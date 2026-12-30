@@ -403,15 +403,19 @@ impl Session {
             oc_apply(&data.oc)?;
         }
         tx.committed = true;
-        let running = std::env::var_os("LIVEPIXEL_TEST").is_none()
+        let running = Self::tell();
+        data.oc = oc_read();
+        self.loaded = Some(data.clone());
+        Ok(json!({"data":data,"running":running}))
+    }
+    /// LivePixel reads its files again. False: it is not running.
+    fn tell() -> bool {
+        std::env::var_os("LIVEPIXEL_TEST").is_none()
             && unsafe {
                 FindWindowW(w!("LivePixel.Overlay.1"), None).is_ok_and(|h| {
                     PostMessageW(Some(h), SETTINGS_CHANGED, WPARAM(0), LPARAM(0)).is_ok()
                 })
-            };
-        data.oc = oc_read();
-        self.loaded = Some(data.clone());
-        Ok(json!({"data":data,"running":running}))
+            }
     }
     /// Somebody else has changed the files since this window read them.
     pub fn stale(&self) -> bool {
@@ -442,6 +446,15 @@ impl Session {
                     .map_err(|_| "Windows could not unlock this action.".into())
             }
             "save" => self.save(req),
+            "forgetWords" => {
+                match std::fs::remove_file(local(livepixel::WORDS)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err("The learned words could not be deleted.".into())
+                    }
+                    _ => Self::tell(),
+                };
+                Ok(Value::Null)
+            }
             "startOC" => {
                 oc_start(req["again"] == true);
                 Ok(Value::Null)
