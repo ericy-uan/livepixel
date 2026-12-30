@@ -703,15 +703,20 @@ fn hear(cancel: &Cancel, runner: Option<&Runner>, mut ask: Value, since: Instant
     if cancel.stopped() {
         return Ok(());
     }
+    if let Some(r) = runner.filter(|_| text_runner::long(&ask)) {
+        r.shorten(&mut ask);
+    }
     let mut r = match open(&ask) {
         // Some model backends explicitly refuse log probabilities. Retry
         // before any output, and use the runner's final statistics there.
         Err(reason) if reason.to_lowercase().contains("logprob") && !cancel.stopped() => {
             ask.as_object_mut().unwrap().remove("logprobs");
-            open(&ask).map_err(plain)?
+            open(&ask)
         }
-        result => result.map_err(plain)?,
-    };
+        Err(reason) if plain(reason.clone()) == TOO_LONG && runner.is_some_and(|r| r.shorten(&mut ask)) => open(&ask),
+        result => result,
+    }
+    .map_err(plain)?;
     let mut line = String::new();
     loop {
         // Closing the connection is how Ollama learns that nobody listens any more.

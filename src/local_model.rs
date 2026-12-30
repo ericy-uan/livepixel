@@ -349,6 +349,13 @@ mod tests {
         }
         let (text, _) = hear(&mut talk, "Which code words did I tell you? List them, nothing else.").unwrap();
         assert!(!text.contains("apple") && text.contains("engine") && text.contains("guitar"));
+        // More tokens than their length lets expect.
+        let mut talk = Chat::default();
+        for word in ["apple", "bridge", "candle", "dragon", "engine", "forest", "guitar"] {
+            talk.exchanges.push(Exchange { question: format!("My code word is {word}."), answer: format!("Noted: {word}. {}", "4817209365".repeat(180)), ..Default::default() });
+        }
+        let (text, _) = hear(&mut talk, "Which code words did I tell you? List them, nothing else.").unwrap();
+        assert!(!text.contains("apple") && text.contains("guitar"));
         assert_eq!(hear(&mut Chat::default(), &"The river runs to the harbour. ".repeat(1500)).unwrap_err(), TOO_LONG);
         let lease = POOL.lock().unwrap().iter().find_map(Weak::upgrade).map(Lease).unwrap();
         let runner = lease.runner().expect("the runner was not used");

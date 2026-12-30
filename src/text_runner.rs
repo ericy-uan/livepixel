@@ -202,8 +202,7 @@ impl Runner {
     }
     /// Ask over a connection to it. Every line that comes back is for `reply`.
     pub fn ask(&self, s: TcpStream, ask: &Value) -> Said<BufReader<TcpStream>> {
-        let mut chat = question(ask);
-        self.shorten(&mut chat);
+        let chat = question(ask);
         if !ask["format"].is_object() {
             return request_with(s, "/v1/chat/completions", Some(&chat), &self.key);
         }
@@ -220,16 +219,19 @@ impl Runner {
     fn written(&self, chat: &Value) -> Said<String> {
         Ok(self.look_up("/apply-template", chat)?["prompt"].as_str().ok_or(GONE)?.into())
     }
-    fn count(&self, chat: &Value) -> Said<usize> {
-        let v = self.look_up("/tokenize", &json!({"content": self.written(chat)?, "add_special": true, "parse_special": true}))?;
+    fn count(&self, ask: &Value) -> Said<usize> {
+        let text = self.written(&question(ask))?;
+        let v = self.look_up("/tokenize", &json!({"content": text, "add_special": true, "parse_special": true}))?;
         Ok(v["tokens"].as_array().ok_or(GONE)?.len())
     }
     /// Leave out the oldest part of what the model cannot hold together with its answer. Ollama does the same,
-    /// and the runner by itself would answer nothing.
-    fn shorten(&self, chat: &mut Value) {
-        let room = (CONTEXT as usize).saturating_sub(chat["max_tokens"].as_u64().unwrap_or(0) as usize);
-        // No token is shorter than a byte, so most conversations need not be counted.
-        while most(chat) > room && self.count(chat).is_ok_and(|n| n > room) && forget(chat) {}
+    /// and the runner by itself would answer nothing. `false` if nothing was left out.
+    pub fn shorten(&self, ask: &mut Value) -> bool {
+        let mut shorter = false;
+        while self.count(ask).is_ok_and(|n| n > room(ask)) && forget(ask) {
+            shorter = true;
+        }
+        shorter
     }
     /// Go through the instructions that every question begins with, so that the first one need not wait for it.
     pub fn prime(&self) {
@@ -248,14 +250,18 @@ impl Drop for Runner {
     }
 }
 
-/// More tokens than this it cannot be.
-fn most(chat: &Value) -> usize {
-    // Each message has a frame of a few tokens.
-    chat["messages"].as_array().map_or(0, |all| all.iter().map(|m| m["content"].as_str().map_or(0, str::len) + 20).sum())
+/// Tokens the model has for the conversation, besides its answer.
+fn room(ask: &Value) -> usize {
+    (CONTEXT as usize).saturating_sub(ask["options"]["num_predict"].as_u64().unwrap_or(0) as usize)
+}
+/// If it may be too much for the model. To count takes a moment, and a token has at least two bytes in
+/// nearly every text. Long numbers have more tokens, and the runner turns them down if they are too many.
+pub fn long(ask: &Value) -> bool {
+    ask["messages"].as_array().is_some_and(|all| all.iter().map(|m| m["content"].as_str().map_or(0, str::len)).sum::<usize>() > 2 * room(ask))
 }
 /// Leave out the oldest question with its answer, but neither the instructions nor what is asked now.
-fn forget(chat: &mut Value) -> bool {
-    let Some(all) = chat["messages"].as_array_mut() else { return false };
+fn forget(ask: &mut Value) -> bool {
+    let Some(all) = ask["messages"].as_array_mut() else { return false };
     let from = all.iter().take_while(|m| m["role"] == "system").count();
     let last = all.len().saturating_sub(1);
     if from >= last {
@@ -343,15 +349,16 @@ mod tests {
     #[test]
     fn the_oldest_part_of_a_long_conversation_goes_first() {
         let say = |role: &str, text: &str| json!({"role": role, "content": text});
-        let left = |chat: &Value| chat["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-        let mut chat = json!({"messages": [say("system", "s"), say("user", "1"), say("assistant", "one"), say("user", "2"), say("user", "3"), say("assistant", "three"), say("user", "now")]});
-        assert_eq!(most(&chat), 7 * 20 + 15);
+        let left = |ask: &Value| ask["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let mut ask = json!({"messages": [say("system", "s"), say("user", "1"), say("assistant", "one"), say("user", "2"), say("user", "3"), say("assistant", "three"), say("user", "now")]});
         for wanted in [["s", "2", "3", "three", "now"].as_slice(), &["s", "3", "three", "now"], &["s", "now"]] {
-            assert!(forget(&mut chat));
-            assert_eq!(left(&chat), wanted);
+            assert!(forget(&mut ask));
+            assert_eq!(left(&ask), wanted);
         }
-        assert!(!forget(&mut chat) && left(&chat) == ["s", "now"]);
+        assert!(!forget(&mut ask) && left(&ask) == ["s", "now"]);
         assert!(!forget(&mut json!({"messages": []})) && !forget(&mut json!({})));
+        let of = |n: usize| json!({"messages": [say("system", "s"), say("user", &"x".repeat(n))], "options": {"num_predict": 192}});
+        assert!(!long(&of(15_999)) && long(&of(16_000)));
     }
     #[test]
     fn the_same_question_and_answer_as_with_ollama() {
