@@ -13,7 +13,7 @@ const select=(key,v,items,title='Choose an option')=>`<select data-bind="${key}"
 const field=(key,v,hint='',extra='')=>`<input data-bind="${key}" aria-label="${escapeText(hint||key)}" autocomplete="off" spellcheck="false" value="${escapeText(v)}" placeholder="${escapeText(hint)}" ${extra}>`;
 const range=(key,v,min,max,step,unit,title='',reverse=false)=>`<input aria-label="${title||key}" type="range" min="${min}" max="${max}" step="${step}" value="${reverse?100-v:v}" data-bind="${key}" data-reverse="${+reverse}" data-unit="${unit}"><output>${reverse?100-v:v}${unit}</output>`;
 const rec=(key,label)=>btn("record:"+key,label||'Set shortcut','e765','record');
-const tabs=[['appearance','Appearance','e790'],['band','Quick actions','e945'],['wheel','Radial menu','ecca'],['spiral','Radial animation','e72c'],['system','System tab','e9d9'],['keys','Shortcuts','e765'],['windows','Windows shortcuts','lock'],['exclusions','App exclusions','close'],['taskbar','Taskbar','e7f4'],['sections','Bar elements','e71d'],['start','Start menu','e8a9'],['capture','OpenCapture','e722'],['language','Chinese input','e775']];
+const tabs=[['appearance','Appearance','e790'],['band','Quick actions','e945'],['wheel','Radial menu','ecca'],['spiral','Radial animation','e72c'],['system','System tab','e9d9'],['keys','Shortcuts','e765'],['windows','Windows shortcuts','lock'],['exclusions','App exclusions','close'],['taskbar','Taskbar','e7f4'],['sections','Bar elements','e71d'],['start','Start menu','e8a9'],['conversations','Conversations','inbox'],['capture','OpenCapture','e722'],['language','Chinese input','e775']];
 let config,original,defaults,choices,blockable=[],fills={},draft={},page='appearance',chosen={wheel:0,band:0,keys:0},revision=0,callNumber=0,pending=new Map(),dirty=false,recording='',library,appLoading=false;
 const send=(op,arg={})=>new Promise((resolve,reject)=>{
     const id=++callNumber;pending.set(id,{resolve,reject});
@@ -21,6 +21,8 @@ const send=(op,arg={})=>new Promise((resolve,reject)=>{
 });
 window.chrome.webview.addEventListener("message",e=>{
     const m=e.data;
+    if(m.event==='activated'){conversations.activate();return}
+    if(m.event==='answer'){conversations.message(m);return}
     if(m.event==='changed'){
         if(dirty)status('These settings were changed elsewhere. Discard your changes to see the current ones.',true);
         else load().catch(problem);
@@ -34,6 +36,7 @@ window.addEventListener("error",e=>problem(e.error||e.message));
 window.addEventListener("unhandledrejection",e=>problem(e.reason));
 function changed(state=true){
     dirty=state;
+    document.body.classList.toggle('keepFooter',state);
     window.chrome.webview.postMessage({op:'dirty',value:dirty});
     $('apply').disabled=$('undo').disabled=!dirty;
     status(dirty?'Unsaved changes':'');
@@ -62,7 +65,10 @@ function render(reset=false){
     if(!config)return;
     if(!$('nav').querySelector('[data-do="go:'+page+'"].on'))$('nav').innerHTML=tabs.map(([k,t,g])=>`<button title="${t}" data-do="go:${k}" class="${page===k?'on':''}" ${page===k?'aria-current="page"':''}>${ic(g)}<span>${t}</span></button>`).join('');
     const y=reset?0:$('scroll').scrollTop;
-    if(page==='band'||page==='wheel'||page==='keys')actionsPage();
+    document.body.classList.toggle('chatMode',page==='conversations');
+    document.body.classList.toggle('motion',config.prefs.motion);
+    if(page==='conversations')conversations.render();
+    else if(page==='band'||page==='wheel'||page==='keys')actionsPage();
     else $('view').innerHTML=({appearance,system,taskbar,start,capture,language,exclusions,sections,spiral,windows:windowsKeys})[page]();
     $('scroll').scrollTop=y;
     updateStyle();
@@ -173,11 +179,12 @@ function taskbar(){
     group(pref('taskbar','Use LivePixel taskbar','Restore the Windows taskbar automatically when LivePixel closes.')+pref('hideFullscreen','Hide over fullscreen apps','Move to the bottom edge to reveal the bar.')+pref('weather','Local weather in °C','Uses your public IP with IPWho.is. Open-Meteo receives a rounded location.')+slider('barScale','Bar size',75,140,5,'%')+slider('barGap','Distance from the bottom',0,40,1,' px'))+
     '<h2>Pinned apps</h2>'+pins('pinned');
 }
+// @CHAT_JS@
 function start(){
     const p=config.prefs;
     return header('Start menu','')+
     group(pref('searchFirst','Search-first layout')+pref('winKey','Open with either Windows key','Win+Q and Win+S open it too.'))+
-    '<h2>Answers</h2>'+group(pref('askAi','Answer when nothing matches','Defines the term or answers the question with a model on this computer. Needs Ollama. Nothing is sent to the internet.')+row('Model','Leave empty to use the first one installed.',field('prefs.aiModel',p.aiModel,'For example llama3.2','maxlength="80" style="max-width:220px"')))+
+    '<h2>Answers</h2>'+group(pref('askAi','Answer when nothing matches','Press Enter or pause to ask Ollama on this PC. Closing Start clears the view. Read saved replies and follow up in Conversations.')+row('Model','Leave empty to use the first one installed.',field('prefs.aiModel',p.aiModel,'For example qwen3.5:4b','maxlength="80" style="max-width:220px"')))+
     '<h2>Favourite apps</h2>'+pins('favourites')+'<p class="muted">By default Start uses the first six pins.</p>';
 }
 function capture(){

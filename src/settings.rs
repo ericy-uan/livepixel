@@ -1,5 +1,12 @@
 #![windows_subsystem = "windows"]
 //! Offline WebView2 front end in its own process. The overlay never hosts a browser.
+mod answers;
+mod conversations;
+#[allow(dead_code)]
+mod backing;
+#[allow(dead_code)]
+mod glass;
+mod settings_glass;
 mod control;
 mod picker;
 use serde_json::{json, Value};
@@ -9,7 +16,7 @@ use std::{
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
-    core::{w, HSTRING, PCWSTR, PWSTR},
+    core::{w, Interface, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
@@ -23,6 +30,8 @@ fn page() -> String {
     include_str!("settings.html")
         .replace("@STYLE@", include_str!("settings.css"))
         .replace("@SCRIPT@", include_str!("settings.js"))
+        .replace("@CHAT_CSS@", include_str!("conversations.css"))
+        .replace("// @CHAT_JS@", include_str!("conversations.js"))
         .replace("@ICONS@", include_str!("coolicons.json"))
 }
 thread_local! {
@@ -31,6 +40,7 @@ thread_local! {
     static DIRTY:Cell<bool>=const{Cell::new(false)};
 }
 unsafe fn resize(h: HWND) {
+    settings_glass::resize(h, false);
     let mut r = RECT::default();
     if GetClientRect(h, &mut r).is_ok() {
         let ctrl = HOST.with(|v| v.borrow().clone());
@@ -42,6 +52,11 @@ unsafe fn resize(h: HWND) {
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => resize(h),
+        WM_WINDOWPOSCHANGED => {
+            let result = DefWindowProcW(h, msg, w, l);
+            settings_glass::resize(h, false);
+            return result;
+        }
         WM_DPICHANGED => {
             let r = *(l.0 as *const RECT);
             let _ = SetWindowPos(
@@ -156,7 +171,7 @@ unsafe fn run() -> AnyResult<()> {
     let width = (1080 * dx as i32 / 96).min(r.right - r.left - 32);
     let height = (770 * dy as i32 / 96).min(r.bottom - r.top - 36);
     let h = CreateWindowExW(
-        WS_EX_APPWINDOW,
+        WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
         CLASS,
         w!("LivePixel Settings"),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -169,7 +184,11 @@ unsafe fn run() -> AnyResult<()> {
         Some(instance),
         None,
     )?;
+    let glass = settings_glass::start(h);
     let controller = browser(h)?;
+    let transparent = glass && controller.cast::<ICoreWebView2Controller2>().is_ok_and(|ctrl|
+        ctrl.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 }).is_ok()
+    );
     HOST.with(|v| *v.borrow_mut() = Some(controller.clone()));
     resize(h);
     controller.SetIsVisible(true)?;
@@ -230,19 +249,40 @@ unsafe fn run() -> AnyResult<()> {
         })),
         &mut token,
     )?;
-    view.NavigateToString(&HSTRING::from(page().trim_start_matches('\u{feff}')))?;
+    let html = page().replace("@BACKDROP@", if transparent { "live" } else { "solid" });
+    view.NavigateToString(&HSTRING::from(html.trim_start_matches('\u{feff}')))?;
     let _ = ShowWindow(h, SW_SHOWNORMAL);
+    settings_glass::resize(h, false);
     let _ = SetForegroundWindow(h);
     let mut msg = MSG::default();
     let mut session = control::Session::default();
+    let mut chats = conversations::Bridge::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         if msg.hwnd == h && msg.message == EVENT {
+            if msg.wParam.0 == 2 {
+                for event in chats.take() {
+                    view.PostWebMessageAsJson(&HSTRING::from(event.to_string()))?;
+                }
+                continue;
+            }
+            if msg.wParam.0 == 1 {
+                view.PostWebMessageAsJson(w!(r#"{"event":"activated"}"#))?;
+            }
             if msg.wParam.0 == 1 && session.stale() {
+                settings_glass::resize(h, true);
                 view.PostWebMessageAsJson(w!(r#"{"event":"changed"}"#))?;
             }
             for request in QUEUE.with(|q| q.take()) {
                 let id = request["id"].clone();
-                let response = match session.handle(h, &request) {
+                let result = if request["op"] == "conversations" {
+                    chats.handle(h, &request)
+                } else {
+                    session.handle(h, &request)
+                };
+                if request["op"] == "save" && result.is_ok() {
+                    settings_glass::resize(h, true);
+                }
+                let response = match result {
                     Ok(data) => json!({"id":id,"value":data}),
                     Err(err) => json!({"id":id,"error":err}),
                 };
@@ -254,6 +294,7 @@ unsafe fn run() -> AnyResult<()> {
         }
     }
     controller.Close()?;
+    settings_glass::finish();
     HOST.with(|v| v.borrow_mut().take());
     Ok(())
 }
