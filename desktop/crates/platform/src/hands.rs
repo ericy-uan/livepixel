@@ -332,17 +332,15 @@ fn browser() -> String {
     if r.is_ok() { file_stem(&String::from_utf16_lossy(&path[..(len as usize).saturating_sub(1)])) } else { String::new() }
 }
 /// If a web page has opened in the window in front. `was`: the one in front before. A browser that takes
-/// long must not leave what is typed next to the document that is still in front.
-fn browsed(now: &[wins::Win], browser: &str, was: isize, front: isize, waited: u64) -> bool {
+/// long must not leave what is typed next to the document that is still in front, or again once Start closes.
+fn browsed(before: &[wins::Win], now: &[wins::Win], browser: &str, was: isize, front: isize, waited: u64) -> bool {
     let Some(w) = now.iter().find(|w| w.hwnd == front) else { return false };
-    match (!browser.is_empty() && file_stem(&w.exe).eq_ignore_ascii_case(browser), front != was) {
-        (true, true) => true,
-        // It was in front already, and only gets another tab.
-        (true, false) => waited > 1200,
-        // Some sites belong to an app.
-        (false, true) => waited > 2500,
-        (false, false) => false,
+    if !browser.is_empty() && file_stem(&w.exe).eq_ignore_ascii_case(browser) {
+        // One that was in front already only gets another tab.
+        return front != was || waited > 1200;
     }
+    // Some sites belong to an app.
+    waited > 2500 && !before.iter().any(|b| b.hwnd == front)
 }
 
 pub struct Hands {
@@ -448,7 +446,7 @@ impl Hands {
         self.arrive(&before, name, owner, 9000)
     }
     fn browse(&mut self, url: &str) -> Said<String> {
-        let (was, browser) = (wins::foreground(), browser());
+        let (was, before, browser) = (wins::foreground(), self.others(), browser());
         if !util::open(url) {
             return Err("The browser could not be opened.".into());
         }
@@ -456,7 +454,7 @@ impl Hands {
         while since.elapsed() < Duration::from_secs(9) {
             self.rest(200)?;
             let front = wins::foreground();
-            if browsed(&self.others(), &browser, was, front, since.elapsed().as_millis() as u64) {
+            if browsed(&before, &self.others(), &browser, was, front, since.elapsed().as_millis() as u64) {
                 self.take(front)?;
                 self.rest(900)?;
                 return Ok(format!("In front: {}", self.called()));
@@ -1041,14 +1039,16 @@ mod tests {
     #[test]
     fn a_page_is_never_looked_for_in_what_was_in_front() {
         let win = |hwnd, exe: &str| wins::Win { hwnd, title: String::new(), aumid: String::new(), exe: format!("C:\\x\\{exe}.exe"), pid: 1, minimized: false, monitor: 0 };
+        let before = [win(1, "winword"), win(2, "Chrome")];
         let now = [win(1, "winword"), win(2, "Chrome"), win(3, "spotify")];
-        let at = |was, front, waited| browsed(&now, "chrome", was, front, waited);
+        let at = |was, front, waited| browsed(&before, &now, "chrome", was, front, waited);
         assert!(!at(1, 1, 8000), "the document that was in front");
+        assert!(!at(7, 1, 8000), "the same behind Start, which has closed");
         assert!(at(1, 2, 200), "the browser came");
         assert!(!at(2, 2, 800) && at(2, 2, 1300), "another tab");
         assert!(!at(1, 3, 800) && at(1, 3, 2600), "an app for this site");
         assert!(!at(1, 9, 8000), "a window of Windows itself");
-        assert!(!browsed(&now, "", 1, 1, 8000) && browsed(&now, "", 1, 2, 2600), "a browser nobody knows");
+        assert!(!browsed(&before, &now, "", 1, 2, 8000) && browsed(&before, &now, "", 1, 3, 2600), "a browser nobody knows");
         assert!(!browser().contains(['\\', '.']));
     }
     #[test]
