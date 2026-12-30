@@ -1,5 +1,5 @@
 //! Quick settings: what the status element grows into.
-use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
+use super::bar::{battery_color, battery_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
 use livepixel_core::i18n::{capital, tr};
@@ -233,7 +233,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
     if let Some(b) = &st.battery {
-        ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
+        ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, battery_color(&c, b).unwrap_or(c.text));
         foot.cut_left(6.0);
         let left = b.minutes.map(|m| format!(" · {}", livepixel_core::i18n::span(m as i64 * 60))).unwrap_or_default();
         ui.text(&(livepixel_core::i18n::percent(b.percent) + &left), foot, 12.5, 400, c.dim);
@@ -311,7 +311,7 @@ fn power(ui: &mut Ui, mut a: Rect) {
         ui.card(r);
         r = r.inset(16.0, 0.0);
         let ring = r.cut_left(44.0);
-        let col = if b.percent <= 15 && !b.plugged { c.bad } else { c.good };
+        let col = battery_color(&c, b).unwrap_or(c.good);
         ui.p.ring(ring.cx(), ring.cy(), 18.0, 4.5, b.percent as f32 / 100.0, col, c.track);
         r.cut_left(12.0);
         ui.text(&livepixel_core::i18n::percent(b.percent), rect(r.x, r.cy() - 21.0, r.w, 22.0), 17.0, 600, c.text);

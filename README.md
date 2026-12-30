@@ -54,6 +54,10 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 
 The network panel lists the apps with the most traffic: the speed of each right now, and what it has downloaded and uploaded today. Windows tells the exact split of the live speed to administrators only, so that figure is both ways together. The amounts of today are those Windows keeps itself. They can be some minutes behind.
 
+## Battery on the taskbar
+
+The battery is green with a charging sign while it is plugged in, also when it is full. Unplugged, it turns red below 15%.
+
 ## Disk activity on the taskbar
 
 The storage panel lists the apps that read and write the most right now. Windows gives the exact list to administrators only, so these figures are an estimate: what the drives really moved is exact, and it is shared out among the apps that asked for it. Reading from memory does not count.
@@ -89,6 +93,8 @@ Caps Lock switches between English and Simplified Chinese. Everything works offl
 ## OpenCapture
 
 Keep OpenCapture running and use your existing shortcuts. If they stop responding, **LivePixel Settings → OpenCapture → Restart OpenCapture** closes it and starts it again. OpenCapture manages review and the clipboard. LivePixel watches the top level of `%USERPROFILE%\iCloudDrive\OpenCapture\Captures` and `Videos`. It adds newly appearing media files once their size stabilises. Existing files and private pending recordings are skipped. Files copied manually into those folders can appear too. Set the environment variable `OPENCAPTURE_HOME` before launch if the installation moves. The scissors action opens Captures with the newest files first.
+
+The whole screen stands still while you choose an area, the dynamic island and the taskbar included. Recordings are MP4 files with the sound of the computer and no size limit. **Sound in recordings** in LivePixel Settings also adds the microphone or turns sound off.
 
 LivePixel can be seen in screenshots. The watcher only reads those folders. OpenCapture's own settings change only when you change them in LivePixel Settings.
 

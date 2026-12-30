@@ -384,8 +384,14 @@ pub fn elevated(pid: u32) -> bool {
     }
 }
 
+/// The windows of OpenCapture. Its frozen screen shows the bar already, which must not leave behind it.
+const CAPTURE: &str = "OpenCapture.Window";
+/// Is the screen frozen to choose what to capture?
+pub fn frozen() -> bool {
+    unsafe { FindWindowW(w!("OpenCapture.Window"), w!("OpenCapture frozen screen")).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
+}
 fn is_fullscreen_window(class: &str, style: WINDOW_STYLE, zoomed: bool, r: RECT, q: RECT) -> bool {
-    if matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "XamlExplorerHostIslandWindow" | "IslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame") {
+    if matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "XamlExplorerHostIslandWindow" | "IslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame" | CAPTURE) {
         return false;
     }
     // Programs that draw their own title bar clear `WS_CAPTION`, or resize to `rcWork` without
@@ -701,6 +707,7 @@ mod tests {
         assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_POPUP | WS_THICKFRAME | WS_MAXIMIZE, true, screen, screen));
         assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_THICKFRAME, false, screen, screen));
         assert!(!is_fullscreen_window("IslandWindow", WS_POPUP, false, screen, screen));
+        assert!(!is_fullscreen_window(CAPTURE, WS_POPUP, false, screen, screen));
         assert!(!is_fullscreen_window("Windows.UI.Core.CoreWindow", WS_POPUP, false, screen, screen));
     }
     #[test]

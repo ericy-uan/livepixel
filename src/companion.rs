@@ -22,6 +22,10 @@ const HELLO: usize = 99;
 pub fn window() -> Option<HWND> {
     unsafe { FindWindowW(None, w!("OpenCapture.LivePixel.Settings.1")).ok() }
 }
+/// The screen is frozen to choose what to capture. The picture on it shows the island and the taskbar already.
+pub fn frozen() -> bool {
+    unsafe { FindWindowW(w!("OpenCapture.Window"), w!("OpenCapture frozen screen")).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
+}
 /// `None` when nobody answers in time. A window alone says little: that of a stuck program is still there.
 pub fn ask(command: usize, ms: u32) -> Option<usize> {
     let h = window()?;

@@ -443,6 +443,24 @@ pub fn battery_glyph(b: &livepixel_platform::power::Battery) -> char {
     }
 }
 
+/// Green while it is plugged in, red when little is left. Otherwise like everything beside it.
+pub fn battery_color(c: &Palette, b: &livepixel_platform::power::Battery) -> Option<Color> {
+    if b.plugged {
+        Some(c.good)
+    } else {
+        (b.percent < 15).then_some(c.bad)
+    }
+}
+fn battery_icon(b: &livepixel_platform::power::Battery) -> &'static str {
+    match b.percent {
+        _ if b.plugged => "battery-charging",
+        71.. => "battery-full",
+        41.. => "battery-medium",
+        11.. => "battery-low",
+        _ => "battery-empty",
+    }
+}
+
 fn pinned_tray(st: &State) -> impl Iterator<Item = usize> + '_ {
     st.cfg.bar.tray_pins.iter().filter_map(|key| st.tray.iter().position(|t| t.available() && t.pin_key == *key))
 }
@@ -538,10 +556,10 @@ fn element(f: &mut Flow, st: &State, ctx: Ctx, i: Element) {
                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
                 if let Some(b) = &st.battery {
                     f.gap(8.0);
-                    let icon=if b.charging {"battery-charging"} else if b.percent>70 {"battery-full"} else if b.percent>40 {"battery-medium"} else if b.percent>10 {"battery-low"} else {"battery-empty"};
-                    f.add(23.,|ui,r|{ui.p.cool(icon,r,23.,c.text);});
+                    let color = battery_color(&c, b);
+                    f.add(23.,|ui,r|{ui.p.cool(battery_icon(b),r,23.,color.unwrap_or(c.text));});
                     f.gap(3.0);
-                    f.sized(&livepixel_core::i18n::percent(b.percent), "88%", 12.5, 400, c.dim);
+                    f.sized(&livepixel_core::i18n::percent(b.percent), "88%", 12.5, 400, color.unwrap_or(c.dim));
                 }
             });
             if !st.cfg.bar.compact {clock(f)}
@@ -992,6 +1010,23 @@ mod tests {
         let look = livepixel_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let st = State::new(Default::default(), look);
         assert!(matches!(whole(&st, Element::ShowDesktop), Some((_, Act::ShowDesktop))));
+    }
+
+    #[test]
+    fn the_battery_is_green_while_plugged_in_and_red_when_low() {
+        use super::*;
+        let look = livepixel_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let c = State::new(Default::default(), look).pal;
+        let is = |percent, plugged| {
+            let b = livepixel_platform::power::Battery { percent, charging: false, plugged, saver: false, minutes: None };
+            (battery_color(&c, &b), battery_icon(&b))
+        };
+        // Full, or held at 80 %, it does not charge but is still plugged in.
+        assert_eq!(is(100, true), (Some(c.good), "battery-charging"));
+        assert_eq!(is(9, true).0, Some(c.good));
+        assert_eq!(is(15, false).0, None);
+        assert_eq!(is(14, false), (Some(c.bad), "battery-low"));
+        assert_eq!(is(5, false), (Some(c.bad), "battery-empty"));
     }
 
     #[test]

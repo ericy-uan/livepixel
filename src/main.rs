@@ -235,6 +235,7 @@ unsafe fn run() -> Result<()> {
         }
         if (msg.message == shortcuts::DOWN || (msg.message == WM_HOTKEY && msg.wParam.0 == 1))
             && bindings.allowed(1)
+            && !livepixel::companion::frozen()
         {
             fill.stop();
             wheel.start(&paint, &bindings);
@@ -485,6 +486,11 @@ unsafe fn run() -> Result<()> {
             views.iter().any(|v| v.opened && v.page == MIXER)
                 && views.iter().all(|v| v.press.is_none()),
         );
+        // Behind the frozen screen everything stays as it is, neither moving nor coming to the front.
+        if livepixel::companion::frozen() {
+            prev = cursor;
+            continue;
+        }
         let foreground = GetForegroundWindow();
         let retop = foreground != fg || last_top.elapsed().as_secs() > 3;
         if retop {

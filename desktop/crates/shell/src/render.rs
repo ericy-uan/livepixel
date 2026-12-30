@@ -51,6 +51,10 @@ pub fn run(args: &[String]) -> Result<()> {
         if has("ai") {
             st.cfg.bar.order.push(Element::Ai);
         }
+        if let (Some(b), Some(n)) = (&mut st.battery, val("battery")) {
+            // `battery=80+` is plugged in.
+            (b.plugged, b.percent) = (n.ends_with('+'), n.trim_end_matches('+').parse().unwrap_or(b.percent));
+        }
         if has("idle") {
             (st.code, st.track) = (None, None);
         }
