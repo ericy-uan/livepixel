@@ -12,15 +12,18 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::{fs::FileExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst}, Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::{Foundation::HANDLE, System::{JobObjects::*, Threading::{GetProcessIoCounters, IO_COUNTERS}}};
+use windows::Win32::{Foundation::HANDLE, System::{JobObjects::*, Threading::{GetProcessIoCounters, WaitForSingleObject, IO_COUNTERS}}};
 
 /// What the model takes on the graphics card, with some room. With less free the runner has to fit it in.
 const ROOM: u64 = 4_600 << 20;
 const PATIENCE: Duration = Duration::from_secs(90);
 /// The one before may still be giving back its memory.
 static LAST: Mutex<Option<Child>> = Mutex::new(None);
+/// Failures in a row. An update of Ollama can bring a runner that wants to be started or asked in another
+/// way. After two everything is left to Ollama, until LivePixel starts again.
+static FAILURES: AtomicU8 = AtomicU8::new(0);
 
 pub struct Runner {
     child: Mutex<Option<Child>>,
@@ -99,9 +102,18 @@ fn read_ahead(path: PathBuf) -> Ahead {
     ahead
 }
 
+/// Wait until the one before has given back its memory.
+pub fn settle() {
+    // Whoever closes Start must not wait for this, so nothing is locked meanwhile.
+    let old = LAST.lock().unwrap().take();
+    if let Some(old) = old {
+        unsafe { WaitForSingleObject(HANDLE(old.as_raw_handle()), 5000) };
+    }
+}
+
 impl Runner {
     /// Ready to answer, or `None`. `wanted` is asked all the time, `read` hears how many bytes were read, of how many.
-    pub fn start(model: &str, info: &Value, wanted: impl Fn() -> bool, mut read: impl FnMut(u64, u64)) -> Option<Self> {
+    pub fn start(model: &str, info: &Value, wanted: impl Fn() -> bool, read: impl FnMut(u64, u64)) -> Option<Self> {
         // Its answers and plans were compared with those through Ollama. Other models were not.
         if model != RECOMMENDED {
             return None;
@@ -112,17 +124,20 @@ impl Runner {
             return None;
         }
         let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Programs\Ollama\lib\ollama");
+        Self::start_from(&base, files(info)?, wanted, read)
+    }
+    fn start_from(base: &Path, (weights, draft): (PathBuf, Option<PathBuf>), wanted: impl Fn() -> bool, mut read: impl FnMut(u64, u64)) -> Option<Self> {
+        if FAILURES.load(SeqCst) > 1 {
+            return None;
+        }
         let (exe, cuda) = (base.join("llama-server.exe"), base.join("cuda_v13"));
         let driver = PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\nvcuda.dll");
-        let (weights, draft) = files(info)?;
         if ![&exe, &cuda.join("ggml-cuda.dll"), &driver, &weights].iter().all(|p| p.is_file()) {
             return None;
         }
         let size = weights.metadata().map_or(0, |m| m.len());
         let _ahead = read_ahead(weights.clone());
-        if let Some(mut old) = LAST.lock().unwrap().take() {
-            let _ = old.wait();
-        }
+        settle();
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?.local_addr().ok()?.port();
         let key = format!("{:032x}", windows::core::GUID::new().ok()?.to_u128());
         let mut path = std::ffi::OsString::from(format!("{};{};", cuda.display(), base.display()));
@@ -138,7 +153,7 @@ impl Runner {
         run.args(if livepixel_platform::gpu::free().is_some_and(|b| b > ROOM) { ["--fit", "off", "--gpu-layers", "all"].as_slice() } else { &["--fit", "on"] });
         const NO_WINDOW: u32 = 0x0800_0000;
         let child = run.env("PATH", path).env("GGML_BACKEND_PATH", cuda.join("ggml-cuda.dll")).env("LLAMA_API_KEY", &key)
-            .current_dir(&base).creation_flags(NO_WINDOW)
+            .current_dir(base).creation_flags(NO_WINDOW)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
         let Some(job) = job(&child) else {
             let mut child = child;
@@ -158,7 +173,20 @@ impl Runner {
             }
             std::thread::sleep(Duration::from_millis(30));
         };
+        if !ready && wanted() {
+            runner.failed(true);
+        }
         ready.then_some(runner)
+    }
+    /// If it could not do its work this time.
+    pub fn failed(&self, yes: bool) {
+        if yes { FAILURES.fetch_add(1, SeqCst); } else { FAILURES.store(0, SeqCst); }
+    }
+    pub fn stop(&self) {
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            *LAST.lock().unwrap() = Some(c);
+        }
     }
     pub fn alive(&self) -> bool {
         self.child.lock().unwrap().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
@@ -216,10 +244,7 @@ impl Runner {
 }
 impl Drop for Runner {
     fn drop(&mut self) {
-        if let Some(mut c) = self.child.lock().unwrap().take() {
-            let _ = c.kill();
-            *LAST.lock().unwrap() = Some(c);
-        }
+        self.stop();
     }
 }
 
@@ -293,6 +318,27 @@ mod tests {
         }
         assert!(Runner::start("another:7b", &info, || true, |_, _| {}).is_none());
         assert!(Runner::start(RECOMMENDED, &info, || true, |_, _| {}).is_none(), "missing files are left to Ollama");
+    }
+    #[test]
+    fn a_runner_that_does_not_start_is_tried_twice() {
+        // Any program that ends at once, as the runner does if it does not know an argument.
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let base = std::env::temp_dir().join(format!("livepixel-runner-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("cuda_v13")).unwrap();
+        std::fs::copy(system.join("where.exe"), base.join("llama-server.exe")).unwrap();
+        std::fs::write(base.join(r"cuda_v13\ggml-cuda.dll"), "").unwrap();
+        std::fs::write(base.join("weights"), "x").unwrap();
+        let start = |wanted: bool| {
+            assert!(Runner::start_from(&base, (base.join("weights"), None), || wanted, |_, _| {}).is_none());
+            settle();
+            FAILURES.load(SeqCst)
+        };
+        let seen = [start(false), start(true), start(true), start(true)];
+        FAILURES.store(0, SeqCst);
+        std::fs::remove_dir_all(&base).unwrap();
+        // Without a graphics card for it nothing is started at all.
+        let card = system.join("nvcuda.dll").is_file();
+        assert_eq!(seen, if card { [0, 1, 2, 2] } else { [0; 4] });
     }
     #[test]
     fn the_oldest_part_of_a_long_conversation_goes_first() {

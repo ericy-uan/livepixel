@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, Arc, Mutex};
 use std::time::{Duration, Instant};
-use local_model::text_runner::{self, Runner};
+use local_model::{text_runner::{self, Runner}, Lease};
 
 const PORT: u16 = 11434;
 const RECOMMENDED: &str = "gemma4:e4b";
@@ -408,12 +408,13 @@ impl Generation {
             return Ok(None);
         }
         let (mut text, mut timing) = (String::new(), Timing::default());
-        converse(&self.cancel, ready.runner().as_deref(), task_request(&model, messages, form), self.since, |part| match part {
+        converse(&self.cancel, ready, task_request(&model, messages, form), self.since, |part| match part {
             Part::Text(t) => text.push_str(&t),
             Part::Measured(m) => {
                 timing = m;
                 emit(Part::Measured(m));
             }
+            Part::Loading(_) => emit(part),
             _ => {}
         })?;
         if self.cancel.stopped() {
@@ -631,7 +632,7 @@ fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool,
         context::prepare(&mut messages, online, cancel, |refs| emit(Part::References(refs)));
     }
     if cancel.stopped() { return Ok(()); }
-    converse(cancel, lease.runner().as_deref(), chat_request(&model, messages), since, emit)
+    converse(cancel, &lease, chat_request(&model, messages), since, emit)
 }
 fn prepare_while_loading(
     prepare: impl FnOnce(std::sync::mpsc::Sender<Part>) + Send,
@@ -655,7 +656,30 @@ fn plain(why: String) -> String {
     if long { TOO_LONG.into() } else { why }
 }
 /// One request to a model that is ready, up to its last word.
-fn converse(cancel: &Cancel, runner: Option<&Runner>, mut ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
+fn converse(cancel: &Cancel, lease: &Lease, ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
+    let Some(runner) = lease.runner() else { return hear(cancel, None, ask, since, emit) };
+    let mut silent = true;
+    let r = hear(cancel, Some(&runner), ask.clone(), since, |p| {
+        silent &= !matches!(p, Part::Text(_));
+        emit(p);
+    });
+    if cancel.stopped() {
+        return r;
+    }
+    let lost = r.as_ref().is_err_and(|why| why != TOO_LONG);
+    runner.failed(lost);
+    if !lost {
+        return r;
+    }
+    lease.without(&runner)?;
+    if !silent {
+        return r;
+    }
+    // Nobody has seen anything of it yet.
+    lease.wait(cancel, &mut emit)?;
+    hear(cancel, None, ask, since, emit)
+}
+fn hear(cancel: &Cancel, runner: Option<&Runner>, mut ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let mut meter = Meter::default();
     let open = |body: &Value| {
         let stream = match runner {

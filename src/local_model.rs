@@ -77,18 +77,22 @@ impl Lease {
                 e
             }
         };
-        let worker = entry.clone();
-        std::thread::Builder::new().name("LivePixel model".into()).spawn(move || {
-            let result = worker.load(&info);
-            *worker.ready.lock().unwrap() = Some(result);
-            worker.done.notify_all();
-            // A question that waits already goes through the instructions itself.
-            let runner = worker.runner.lock().unwrap().clone();
-            if let Some(r) = runner.filter(|_| worker.waiting.load(SeqCst) == 0 && Arc::strong_count(&worker) > 1) {
-                r.prime();
-            }
-        }).map_err(|_| "Could not start the model loader.")?;
+        entry.clone().begin(info)?;
         Ok(Self(entry))
+    }
+    /// This runner cannot answer, so have Ollama load the model.
+    pub(super) fn without(&self, runner: &Arc<Runner>) -> Said<()> {
+        // Another question may have noticed it first.
+        if !self.runner().is_some_and(|r| Arc::ptr_eq(&r, runner)) {
+            return Ok(());
+        }
+        // One lock at a time: `acquire` looks at both.
+        *self.0.ready.lock().unwrap() = None;
+        *self.0.runner.lock().unwrap() = None;
+        self.0.percent.store(0, SeqCst);
+        runner.stop();
+        // With nothing known about the files, no other runner is started.
+        self.0.clone().begin(Value::Null)
     }
 
     pub(super) fn wait(&self, cancel: &Cancel, mut emit: impl FnMut(Part)) -> Said<()> {
@@ -120,6 +124,18 @@ impl Lease {
 }
 
 impl Load {
+    fn begin(self: Arc<Self>, info: Value) -> Said<()> {
+        std::thread::Builder::new().name("LivePixel model".into()).spawn(move || {
+            let result = self.load(&info);
+            *self.ready.lock().unwrap() = Some(result);
+            self.done.notify_all();
+            // A question that waits already goes through the instructions itself.
+            let runner = self.runner.lock().unwrap().clone();
+            if let Some(r) = runner.filter(|_| self.waiting.load(SeqCst) == 0 && Arc::strong_count(&self) > 1) {
+                r.prime();
+            }
+        }).map(|_| ()).map_err(|_| "Could not start the model loader.".into())
+    }
     /// Still in memory. A runner can end and Ollama can let go of a model while Start is idle.
     fn there(&self) -> bool {
         match &*self.runner.lock().unwrap() {
@@ -138,6 +154,8 @@ impl Load {
             return Ok(());
         }
         if !wanted() { return Ok(()) }
+        // Ollama looks how much graphics memory is free. A runner that has just ended may still have some.
+        text_runner::settle();
         self.owned.store(true, SeqCst);
         let before = runners();
         let body = json!({"model":self.model,"messages":[],"stream":false,"keep_alive":KEEP_ALIVE,
@@ -302,6 +320,52 @@ mod tests {
             std::thread::sleep(CHECK);
         }
         println!("released in {} ms", closed.elapsed().as_millis());
+    }
+    /// Run alone with --ignored --nocapture on an idle machine, as the one above.
+    #[test]
+    #[ignore = "starts the installed Gemma model twice, with the runner and then with Ollama"]
+    fn long_conversations_and_a_lost_runner_still_get_an_answer() {
+        use super::super::{answer, Chat, Exchange, RECOMMENDED, TOO_LONG};
+        use std::time::Instant;
+        assert!(!resident(RECOMMENDED) && runners().is_empty(), "close other model sessions first");
+        let window = StartSession::open(String::new());
+        let hear = |chat: &mut Chat, question: &str| {
+            let (mut text, mut loading) = (String::new(), 0);
+            let since = Instant::now();
+            let (_, messages) = chat.ask(question);
+            let r = answer(&Cancel::default(), "", messages, false, since, |p| match p {
+                Part::Text(t) => text.push_str(&t),
+                Part::Loading(_) => loading += 1,
+                _ => {}
+            });
+            println!("{:5} ms, {loading} times loading, {r:?}: {}", since.elapsed().as_millis(), text.chars().take(120).collect::<String>());
+            r.map(|_| (text, loading > 0))
+        };
+        // Nobody can hold all of this.
+        let mut talk = Chat::default();
+        for word in ["apple", "bridge", "candle", "dragon", "engine", "forest", "guitar"] {
+            let answer = format!("Noted: {word}. {}", "The river runs from the hills past the old mill to the harbour. ".repeat(110));
+            talk.exchanges.push(Exchange { question: format!("My code word is {word}."), answer, ..Default::default() });
+        }
+        let (text, _) = hear(&mut talk, "Which code words did I tell you? List them, nothing else.").unwrap();
+        assert!(!text.contains("apple") && text.contains("engine") && text.contains("guitar"));
+        assert_eq!(hear(&mut Chat::default(), &"The river runs to the harbour. ".repeat(1500)).unwrap_err(), TOO_LONG);
+        let lease = POOL.lock().unwrap().iter().find_map(Weak::upgrade).map(Lease).unwrap();
+        let runner = lease.runner().expect("the runner was not used");
+        assert!(runner.alive());
+        // It ends while a question is on its way.
+        runner.stop();
+        lease.0.runner.lock().unwrap().replace(runner);
+        let asked = super::super::converse(&Cancel::default(), &lease, super::super::chat_request(RECOMMENDED, Chat::default().ask("What is the capital of France?").1), Instant::now(), |_| {});
+        assert!(asked.is_ok() && lease.runner().is_none() && resident(RECOMMENDED));
+        let (text, loading) = hear(&mut Chat::default(), "What is the capital of France? Give just its name.").unwrap();
+        assert!(text.contains("Paris") && !loading);
+        drop((window, lease));
+        let closed = Instant::now();
+        while resident(RECOMMENDED) {
+            assert!(closed.elapsed() < Duration::from_secs(15), "model remained after close");
+            std::thread::sleep(CHECK);
+        }
     }
     #[test]
     fn only_confirmed_readiness_can_report_100() {
