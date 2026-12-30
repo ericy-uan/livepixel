@@ -565,6 +565,8 @@ pub struct View {
     /// A title too long for its place, and how far it was moved when last painted.
     title: Option<(f32, f32)>,
     rolled: f32,
+    /// How far the song was when it was painted.
+    second: u64,
     /// The bubble of the quick actions could not be made, so it is painted.
     still: bool,
     /// The quick actions it was painted with.
@@ -628,6 +630,7 @@ impl View {
             looked: None,
             title: None,
             rolled: 0.,
+            second: 0,
             still: false,
             slots: vec![],
         }
@@ -828,7 +831,8 @@ impl View {
         let ([_, was_on], [_, on]) = (self.hover.parts(), hover.parts());
         let news = self.stamp != m.revision;
         let around = self.opened && (fresh || lit || self.hover.parts()[0] != hover.parts()[0] || (news && self.slots != m.ring.slots));
-        let within = fresh || lit || news || rolls || was_on != on;
+        let ticks = active && self.opened && self.second != m.track.now() as u64;
+        let within = fresh || lit || news || rolls || ticks || was_on != on;
         self.hover = hover;
         if around || within {
             let was = self.goal;
@@ -885,6 +889,7 @@ impl View {
             }
             self.title = c.rolls.get();
             self.rolled = rolled(self.title);
+            self.second = m.track.now() as u64;
             let ink = c.lit(self.glow);
             drop(c);
             let area = if self.opened { MIDDLE } else { [0., 0., self.w + 1., self.h + 1.] };
@@ -1090,9 +1095,9 @@ impl View {
             let height = 3. + 51. * m.levels[i];
             c.rect_raw(WAVE[0] + p * WAVE[1], 76. - height / 2., WAVE[2], height, WAVE[2] / 2., blend(m.tones(INK), p / 12.));
         }
-        let done = if t.duration > 0. { (t.position / t.duration) as f32 } else { 0. };
+        let done = if t.duration > 0. { (t.now() / t.duration) as f32 } else { 0. };
         c.bar(SEEK[0], 119., SEEK[1], done, ACCENT, t.seek && self.hover == Hit::Seek);
-        for (x, v) in [(146., t.position), (516., t.duration)] {
+        for (x, v) in [(146., t.now()), (516., t.duration)] {
             c.text(&format_time(v as u64), x, 119., 54., 12., REG, DIM, true);
         }
         self.button(c, Hit::Back, 169., 152., PREV, false);

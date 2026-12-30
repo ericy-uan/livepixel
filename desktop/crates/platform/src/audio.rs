@@ -220,40 +220,71 @@ impl Ears {
     }
 }
 
+/// The output in use. Windows says when its volume changes or another one takes its place.
+pub struct Output {
+    e: IMMDeviceEnumerator,
+    listener: ComObject<Listener>,
+    open: Option<(IMMDevice, IAudioEndpointVolume, String)>,
+}
+impl Output {
+    /// `changed` is called on other threads and must return at once. After it, ask again.
+    pub fn new(changed: impl Fn() + 'static) -> Result<Output> {
+        let o = Output { e: enumerator()?, listener: ComObject::new(Listener(Box::new(changed))), open: None };
+        let _ = unsafe { o.e.RegisterEndpointNotificationCallback(&o.listener.to_interface::<IMMNotificationClient>()) };
+        Ok(o)
+    }
+    /// Opened only when it is another one than before.
+    fn find(&mut self) {
+        unsafe {
+            let current = self.e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
+            let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
+            if self.id() == id {
+                return;
+            }
+            self.close();
+            if let Some(d) = current {
+                if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    let _ = v.RegisterControlChangeNotify(&self.listener.to_interface::<IAudioEndpointVolumeCallback>());
+                    self.open = Some((d, v, id));
+                }
+            }
+        }
+    }
+    fn id(&self) -> &str {
+        self.open.as_ref().map_or("", |o| &o.2)
+    }
+    pub fn volume(&mut self) -> Option<&IAudioEndpointVolume> {
+        self.find();
+        self.open.as_ref().map(|o| &o.1)
+    }
+    /// After an error: the next question opens it again.
+    pub fn close(&mut self) {
+        if let Some(o) = self.open.take() {
+            let _ = unsafe { o.1.UnregisterControlChangeNotify(&self.listener.to_interface::<IAudioEndpointVolumeCallback>()) };
+        }
+    }
+}
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.close();
+        let _ = unsafe { self.e.UnregisterEndpointNotificationCallback(&self.listener.to_interface::<IMMNotificationClient>()) };
+    }
+}
+
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("sound", move || unsafe {
-        let Ok(e) = enumerator() else { return };
-        let refresh = || {
-            let own = own.clone();
-            Listener(Box::new(move || drop(own.send(Cmd::Refresh))))
-        };
-        let on_volume: IAudioEndpointVolumeCallback = refresh().into();
-        let on_device: IMMNotificationClient = refresh().into();
-        let _ = e.RegisterEndpointNotificationCallback(&on_device);
-        let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
+        let Ok(mut output) = Output::new(move || drop(own.send(Cmd::Refresh))) else { return };
         let mut last = Sound::default();
         let mut watch = false;
         let mut next = Cmd::Refresh;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
         loop {
-            let current = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
-            let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
-            if open.as_ref().map_or("", |o| o.2.as_str()) != id {
-                if let Some(o) = open.take() {
-                    let _ = o.1.UnregisterControlChangeNotify(&on_volume);
-                }
-                if let Some(d) = current {
-                    if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                        let _ = v.RegisterControlChangeNotify(&on_volume);
-                        open = Some((d, v, id.clone()));
-                    }
-                }
-            }
-            if let Some((d, v, _)) = &open {
+            output.find();
+            if let Some((d, v, _)) = &output.open {
                 match &next {
                     Cmd::Volume(x) => {
                         let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
@@ -295,8 +326,8 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 Cmd::Watch(w) => watch = *w,
                 _ => {}
             }
-            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
-            if let Some((d, v, _)) = &open {
+            let mut now = Sound { device: output.id().into(), devices: devices(&output.e).unwrap_or_default(), ..Default::default() };
+            if let Some((d, v, _)) = &output.open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
                 if watch {
@@ -329,7 +360,6 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
             }
         }
-        let _ = e.UnregisterEndpointNotificationCallback(&on_device);
     });
     tx
 }

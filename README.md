@@ -160,7 +160,7 @@ This is a native Rust macro engine. It needs no AutoHotkey installation and does
 
 The app reads local structured Codex events and thread names from `CODEX_HOME` or `%USERPROFILE%\.codex`. It looks at the logs of the last 30 days, and only at what is new in them. For Claude it reads the counters in `%USERPROFILE%\.claude\projects` and the usage history of the Claude app. It does not access API keys or request online billing data. Token counts include cached input. The API cost is what the same tokens would come to at the public prices of December 2026. It is not a bill: a plan does not charge it. Models without a known price are counted in tokens only, and the cost then ends in `+`. After five minutes without a fresh event a running task appears idle. Log format changes can affect the display.
 
-Windows topmost mode remains enabled during fullscreen use. Exclusive fullscreen, protected desktops and competing topmost windows may cover the dynamic island. Windows controls notification access. If permission is unavailable, previews remain off. Brightness events require a compatible WMI monitor. The portable build is unsigned.
+Windows topmost mode remains enabled during fullscreen use. Exclusive fullscreen, protected desktops and competing topmost windows may cover the dynamic island. Windows controls notification access. If permission is unavailable, previews remain off. Brightness is that of the built-in screen of a laptop. The portable build is unsigned.
 
 ## Build
 

@@ -15,7 +15,6 @@ serde_json = '1'
 webview2-com = "0.39.1"
 windows-core = '0.62.2'
 windows-numerics = '0.3'
-wmi = { version = '0.18', default-features = false }
 
 [dependencies.windows]
 version = "0.62.2"

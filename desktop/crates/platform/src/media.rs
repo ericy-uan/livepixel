@@ -167,20 +167,22 @@ fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
     image::decode(&b, 400).ok()
 }
 
-struct Watch {
-    session: Session,
+/// Listens to one player for as long as it is kept.
+pub struct Watch {
+    pub session: Session,
     tokens: [i64; 3],
 }
 impl Watch {
-    fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
-        let send = |c: Cmd| {
+    /// Another title or cover sends `song`, anything else `other`.
+    pub fn new<T: Clone + Send + 'static>(session: Session, tx: &Sender<T>, song: T, other: T) -> Result<Watch> {
+        let send = |c: T| {
             let tx = tx.clone();
             move || {
-                let _ = tx.send(c);
+                let _ = tx.send(c.clone());
                 Ok(())
             }
         };
-        let (a, b, c) = (send(Cmd::Song), send(Cmd::Changed), send(Cmd::Changed));
+        let (a, b, c) = (send(song), send(other.clone()), send(other));
         let tokens = [
             session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a()))?,
             session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?,
@@ -194,6 +196,36 @@ impl Drop for Watch {
         let _ = self.session.RemoveMediaPropertiesChanged(self.tokens[0]);
         let _ = self.session.RemovePlaybackInfoChanged(self.tokens[1]);
         let _ = self.session.RemoveTimelinePropertiesChanged(self.tokens[2]);
+    }
+}
+
+/// All players there are. Tells when one comes, goes or becomes the current one, for as long as it is kept.
+pub struct Players {
+    pub manager: Manager,
+    tokens: [i64; 2],
+}
+impl Players {
+    pub fn new<T: Clone + Send + 'static>(tx: &Sender<T>, news: T) -> Result<Players> {
+        let manager = Manager::RequestAsync()?.join()?;
+        let send = || {
+            let (tx, news) = (tx.clone(), news.clone());
+            move || {
+                let _ = tx.send(news.clone());
+                Ok(())
+            }
+        };
+        let (a, b) = (send(), send());
+        let tokens = [
+            manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| a()))?,
+            manager.SessionsChanged(&TypedEventHandler::new(move |_, _| b()))?,
+        ];
+        Ok(Players { manager, tokens })
+    }
+}
+impl Drop for Players {
+    fn drop(&mut self) {
+        let _ = self.manager.RemoveCurrentSessionChanged(self.tokens[0]);
+        let _ = self.manager.RemoveSessionsChanged(self.tokens[1]);
     }
 }
 
@@ -227,17 +259,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
-        let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
-        let send = own.clone();
-        let _ = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
-            Ok(())
-        }));
-        let send = own.clone();
-        let _ = m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
-            Ok(())
-        }));
+        let Ok(everyone) = Players::new(&own, Cmd::Sessions) else { return };
+        let m = &everyone.manager;
         let mut watch: Option<Watch> = None;
         let mut picked: Option<String> = None;
         let mut song = (String::new(), String::new(), None);
@@ -280,7 +303,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.GetCurrentSession().ok());
                 let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
                 if !same {
-                    watch = chosen.and_then(|c| Watch::new(c, &own).ok());
+                    watch = chosen.and_then(|c| Watch::new(c, &own, Cmd::Song, Cmd::Changed).ok());
                     cmd = Cmd::Song;
                 }
             }

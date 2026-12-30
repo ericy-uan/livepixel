@@ -174,8 +174,8 @@ fn panel_level(b: [u8; 3], plugged: Option<bool>) -> f32 {
     };
     raw.min(100) as f32 / 100.0
 }
-/// The laptop's own panel.
-fn panel(set: Option<f32>) -> Option<f32> {
+/// The brightness of the laptop's own panel, after setting it if there is something to set.
+pub fn panel(set: Option<f32>) -> Option<f32> {
     unsafe {
         let h = CreateFileW(w!(r"\\.\LCD"), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
         let mut n = 0u32;
