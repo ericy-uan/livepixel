@@ -21,34 +21,88 @@ For arithmetic, use the previous numeric result for follow-up calculations. Doub
 /// How much of the conversation the model gets to see again.
 const REMEMBERED: usize = 8;
 
-/// First displayed token includes model load, prompt evaluation and transport.
-/// Generation speed is calculated from the runner's token count and nanoseconds.
+/// Time to first visible text includes lookup and model loading. New replies
+/// also record output tokens. Existing encrypted replies can lack that field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Timing {
     pub first_ms: Option<u64>,
+    pub tokens: Option<u64>,
     pub tokens_per_second: Option<f64>,
 }
 impl Timing {
     fn finish(&mut self, v: &Value) {
-        if let (Some(count), Some(duration)) = (v["eval_count"].as_u64(), v["eval_duration"].as_u64()) {
-            if count > 0 && duration > 0 {
-                self.tokens_per_second = Some(count as f64 * 1e9 / duration as f64);
+        if let Some(count) = v["eval_count"].as_u64() {
+            // The runner knows the exact final count, including any end token
+            // for which there was no visible text.
+            self.tokens = Some(count);
+            if let Some(ns) = v["eval_duration"].as_u64().filter(|&n| n > 0) {
+                self.tokens_per_second = Some(count as f64 * 1e9 / ns as f64);
             }
         }
     }
     pub fn label(self, waiting: bool) -> String {
-        let speed = match self.tokens_per_second {
+        let mut fields = Vec::new();
+        let loading = waiting && self.first_ms.is_none();
+        match self.tokens {
+            Some(1) => fields.push("1 token".to_owned()),
+            Some(n) => fields.push(format!("{n} tokens")),
+            None if loading => fields.push("0 tokens".to_owned()),
+            None if waiting => fields.push("— tokens".to_owned()),
+            _ => {}
+        }
+        fields.push(match self.tokens_per_second {
             Some(tps) => format!("{tps:.1} tokens/s"),
-            None if waiting => "Generating…".into(),
+            None if loading || waiting && self.tokens.is_some() => "0.0 tokens/s".into(),
             None => "— tokens/s".into(),
-        };
-        let first = match self.first_ms {
-            Some(ms) if ms >= 1000 => format!("{:.2} s", ms as f64 / 1000.0),
-            Some(ms) => format!("{ms} ms"),
-            None => "—".into(),
-        };
-        format!("{speed}   ·   First token {first}")
+        });
+        if let Some(ms) = self.first_ms {
+            let t = if ms >= 1000 { format!("{:.2} s", ms as f64 / 1000.0) } else { format!("{ms} ms") };
+            fields.push(format!("First token {t}"));
+        } else if !waiting {
+            fields.push("First token —".into());
+        }
+        fields.join("   ·   ")
+    }
+}
+
+/// Ollama can combine several tokens into one text packet, particularly for
+/// multilingual replies. Only count token records. Never estimate from words,
+/// characters, network packets or elapsed time before the first token.
+#[derive(Default)]
+struct Meter {
+    timing: Timing,
+    first: Option<(Duration, u64)>,
+    next: Duration,
+}
+impl Meter {
+    fn sample(&mut self, v: &Value, elapsed: Duration) -> Option<Timing> {
+        let delta = v["logprobs"].as_array().map_or(0, |tokens| tokens.len() as u64);
+        let visible = v["message"]["content"].as_str().is_some_and(|s| !s.trim().is_empty());
+        let first_text = visible && self.timing.first_ms.is_none();
+        if first_text {
+            self.timing.first_ms = Some(elapsed.as_millis() as u64);
+        }
+        if delta > 0 {
+            let total = self.timing.tokens.unwrap_or(0) + delta;
+            self.timing.tokens = Some(total);
+            let (at, initial) = *self.first.get_or_insert((elapsed, total));
+            let seconds = elapsed.saturating_sub(at).as_secs_f64();
+            if seconds > 0.0 {
+                self.timing.tokens_per_second = Some((total - initial) as f64 / seconds);
+            }
+        }
+        if v["done"] == true {
+            self.timing.finish(v);
+            return Some(self.timing);
+        }
+        // Keep the first token visible immediately and avoid repainting the
+        // WebView for every token on a fast GPU.
+        if first_text || delta > 0 && elapsed >= self.next {
+            self.next = elapsed + Duration::from_millis(65);
+            return Some(self.timing);
+        }
+        None
     }
 }
 
@@ -358,7 +412,7 @@ fn choose(list: &Value, wanted: &str) -> Said<String> {
         .ok_or_else(|| format!("{wanted} is unavailable. Choose an installed local chat model in LivePixel Settings."))
 }
 fn chat_request(model: &str, messages: Vec<Value>) -> Value {
-    let mut ask = json!({"model": model, "messages": messages, "stream": true, "keep_alive": "5m", "options": {"num_predict": 900}});
+    let mut ask = json!({"model": model, "messages": messages, "stream": true, "logprobs": true, "keep_alive": "5m", "options": {"num_predict": 900}});
     if model.starts_with("qwen3.5:") {
         // Start needs the first visible word quickly. Bound the cache on laptop GPUs.
         ask["think"] = json!(false);
@@ -380,10 +434,14 @@ fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool,
     }
     context::prepare(&mut messages, online, cancel, |refs| emit(Part::References(refs)));
     if cancel.stopped() { return Ok(()); }
-    let ask = chat_request(&model, messages);
-    let mut timing = Timing::default();
-    let stream = wake()?;
-    *cancel.socket.lock().unwrap() = Some(stream.try_clone().map_err(|_| GONE)?);
+    let mut ask = chat_request(&model, messages);
+    let mut meter = Meter::default();
+    let open = |body: &Value| {
+        let stream = wake()?;
+        *cancel.socket.lock().unwrap() = Some(stream.try_clone().map_err(|_| GONE)?);
+        if cancel.stopped() { return Err(GONE.to_owned()) }
+        request(stream, "/api/chat", Some(body))
+    };
     struct Reset<'a>(&'a Cancel);
     impl Drop for Reset<'_> {
         fn drop(&mut self) {
@@ -394,7 +452,15 @@ fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool,
     if cancel.stopped() {
         return Ok(());
     }
-    let mut r = request(stream, "/api/chat", Some(&ask))?;
+    let mut r = match open(&ask) {
+        // Some model backends explicitly refuse log probabilities. Retry
+        // before any output, and use the runner's final statistics there.
+        Err(reason) if reason.to_lowercase().contains("logprob") && !cancel.stopped() => {
+            ask.as_object_mut().unwrap().remove("logprobs");
+            open(&ask)?
+        }
+        result => result?,
+    };
     let mut line = String::new();
     loop {
         // Closing the connection is how Ollama learns that nobody listens any more.
@@ -409,16 +475,13 @@ fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool,
         if let Some(e) = v["error"].as_str() {
             return Err(e.into());
         }
+        if let Some(snapshot) = meter.sample(&v, since.elapsed()) {
+            emit(Part::Measured(snapshot));
+        }
         if let Some(t) = v["message"]["content"].as_str().filter(|t| !t.is_empty()) {
-            if timing.first_ms.is_none() && !t.trim().is_empty() {
-                timing.first_ms = Some(since.elapsed().as_millis() as u64);
-                emit(Part::Measured(timing));
-            }
             emit(Part::Text(t.into()));
         }
         if v["done"] == true {
-            timing.finish(&v);
-            emit(Part::Measured(timing));
             return Ok(());
         }
     }
@@ -488,6 +551,7 @@ mod tests {
         let ask = chat_request(RECOMMENDED, vec![json!({"role":"user","content":"你好"})]);
         assert_eq!(ask["think"], false);
         assert_eq!(ask["stream"], true);
+        assert_eq!(ask["logprobs"], true);
         assert_eq!(ask["options"]["num_ctx"], 4096);
         assert_eq!(ask["messages"][0]["content"], "你好");
         assert!(chat_request("llama3.2:latest", vec![]).get("think").is_none());
@@ -539,7 +603,66 @@ mod tests {
             eprintln!("{q} | {} | {} links | {}", result.timing.label(false), result.references.sources.len(), result.answer.chars().take(160).collect::<String>());
             assert_eq!(!result.references.sources.is_empty(), web);
             assert!(result.timing.first_ms.is_some() && result.timing.tokens_per_second.is_some());
-            assert!(result.answer.to_lowercase().contains(expected));
+            if q.contains("weather") {
+                // A concise forecast may omit the city the user just typed.
+                // Check the geocoded source and a temperature in the reply.
+                assert!(result.references.sources.iter().any(|s| s.title.to_lowercase().contains(expected)));
+                let weather = result.answer.to_lowercase();
+                assert!(weather.contains('°') || weather.contains("degrees"));
+                assert!(weather.chars().any(|c| c.is_ascii_digit()));
+            } else {
+                assert!(result.answer.to_lowercase().contains(expected));
+            }
+        }
+    }
+    #[test]
+    fn streamed_token_records_handle_hidden_thinking_batches_and_the_final_stop() {
+        let mut m = Meter::default();
+        let t = Duration::from_millis;
+        assert_eq!(m.timing.label(true), "0 tokens   ·   0.0 tokens/s");
+        let hidden = json!({"message":{"thinking":"internal"},"logprobs":[{},{}]});
+        let first = m.sample(&hidden, t(3600)).unwrap();
+        assert_eq!(first.tokens, Some(2));
+        assert_eq!(first.first_ms, None);
+        let text = json!({"message":{"content":"月球"},"logprobs":[{},{},{}]});
+        let visible = m.sample(&text, t(3630)).unwrap();
+        assert_eq!(visible.tokens, Some(5));
+        assert_eq!(visible.first_ms, Some(3630));
+        assert_eq!(visible.tokens_per_second, Some(100.0));
+        assert!(m.sample(&text, t(3650)).is_none());
+        let live = m.sample(&text, t(3700)).unwrap();
+        assert_eq!(live.tokens, Some(11));
+        assert_eq!(live.tokens_per_second, Some(90.0));
+        let done = m.sample(&json!({"done":true, "eval_count":12, "eval_duration":150000000}), t(3740)).unwrap();
+        assert_eq!(done.label(false), "12 tokens   ·   80.0 tokens/s   ·   First token 3.63 s");
+    }
+    #[test]
+    fn old_chats_and_backends_without_logprobs_do_not_invent_live_counts() {
+        let old: Timing = serde_json::from_value(json!({"firstMs":300,"tokensPerSecond":2.5})).unwrap();
+        assert_eq!(old.label(false), "2.5 tokens/s   ·   First token 300 ms");
+        let mut m = Meter::default();
+        let t = m.sample(&json!({"message":{"content":"not one token"}}), Duration::from_millis(123)).unwrap();
+        assert_eq!(t.tokens, None);
+        assert_eq!(t.tokens_per_second, None);
+        assert_eq!(t.first_ms, Some(123));
+    }
+    #[test]
+    #[ignore = "requires installed local Qwen and Gemma models"]
+    fn real_stream_counters_advance_before_the_final_measurement() {
+        for model in [RECOMMENDED, "gemma3:4b"] {
+            let mut chat = Chat::default();
+            let (_, messages) = chat.ask("List the integers from 1 to 60 separated by commas.");
+            let mut readings = Vec::new();
+            answer(&chat.cancel, model, messages, false, Instant::now(), |part| {
+                if let Part::Measured(m) = part { readings.push(m); }
+            }).unwrap();
+            let total = readings.pop().unwrap();
+            eprintln!("{model}: {} updates, final {}", readings.len(), total.label(false));
+            assert!(readings.len() > 2);
+            assert!(readings.windows(2).all(|t| t[0].tokens < t[1].tokens));
+            assert!(readings.iter().any(|v| v.tokens_per_second.is_some_and(|n| n > 0.0)));
+            assert!(total.tokens >= readings.last().unwrap().tokens);
+            assert_eq!(total.first_ms, readings.last().unwrap().first_ms);
         }
     }
     #[test]
@@ -548,7 +671,7 @@ mod tests {
         timing.finish(&json!({"eval_count":10,"eval_duration":0}));
         assert_eq!(timing.tokens_per_second, None);
         timing.finish(&json!({"eval_count":51,"eval_duration":2_000_000_000u64}));
-        assert_eq!(timing.label(false), "25.5 tokens/s   ·   First token 82 ms");
+        assert_eq!(timing.label(false), "51 tokens   ·   25.5 tokens/s   ·   First token 82 ms");
         timing.first_ms = Some(2012);
         assert!(timing.label(false).ends_with("2.01 s"));
     }

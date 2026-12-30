@@ -158,7 +158,10 @@ fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
     ui.button(controls.cut_left(98.0), Some(g::BACK), "Search", Kind::Normal, Act::SearchAgain);
     controls.cut_left(10.0);
     if st.chat.waiting.is_some() {
-        ui.button(controls.cut_right(72.0), None, "Stop", Kind::Normal, Act::ChatStop);
+        let stop = ui.button(controls.cut_right(72.0), None, "Stop", Kind::Normal, Act::ChatStop);
+        if let Some(turn) = st.chat.exchanges.last() {
+            stop.detail = turn.timing.label(true);
+        }
     } else {
         ui.button(controls.cut_right(108.0), Some(g::ADD), "New chat", Kind::Normal, Act::ChatNew);
     }
@@ -188,12 +191,12 @@ fn exchange(ui: &Ui, i: usize, w: f32, threaded: bool) -> ExchangeLayout {
     if let Some(why) = &e.failed {
         said = if said.is_empty() { why.clone() } else { format!("{said}\n\n{why}") };
     } else if said.is_empty() {
-        said = if waiting { "Thinking…" } else { "Stopped." }.into();
+        said = if waiting { e.timing.label(true) } else { "Stopped.".into() };
     }
     let limit = w - 4.0;
     let qw = if threaded { (ui.p.measure(&e.question, 14.0, 400) + 2.0 * INSET + 2.0).max(46.0).min(w * 0.76) } else { limit };
     let refs = &e.references;
-    let min_width = if refs.sources.len() > 1 { 440.0 } else { 290.0 };
+    let min_width = if refs.sources.len() > 1 { 440.0 } else { 350.0 };
     let aw = if threaded { (ui.p.measure(&said, 14.0, 400) + 2.0 * INSET + 2.0).max(min_width).min(w * 0.84) } else { limit };
     let qh = ui.p.height(&e.question, 14.0, 400, qw - 2.0 * INSET).ceil() + 22.0;
     let links = if refs.sources.is_empty() && refs.note.is_empty() { 0.0 } else { 32.0 };

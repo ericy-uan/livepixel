@@ -41,8 +41,15 @@ const conversations=(()=>{
         }
     }
     function timing(measure,pending){
-        const rate=pending?'Generating…':seconds(measure?.tokensPerSecond);
-        return rate+'   ·   First token '+duration(measure?.firstMs);
+        const parts=[];
+        const loading=pending&&!Number.isFinite(measure?.firstMs);
+        const count=measure?.tokens;
+        if(Number.isFinite(count))parts.push(count+(count===1?' token':' tokens'));
+        else if(pending)parts.push(loading?'0 tokens':'— tokens');
+        const speed=measure?.tokensPerSecond;
+        parts.push(seconds(speed??(loading||pending&&Number.isFinite(count)?0:null)));
+        if(!pending||Number.isFinite(measure?.firstMs))parts.push('First token '+duration(measure?.firstMs));
+        return parts.join('   ·   ');
     }
     function controls(){
         if(!active())return;
@@ -70,7 +77,7 @@ const conversations=(()=>{
         return entry;
     }
     function updateTurn(entry,t){
-        entry.querySelector('.answerText').textContent=t.answer||t.failed||(t.pending?'Thinking…':'Stopped.');
+        entry.querySelector('.answerText').textContent=t.answer||t.failed||(t.pending?timing(t.timing,true):'Stopped.');
         entry.querySelector('.chatStats span').textContent=t.answer?(t.model?t.model+'   ·   ':'')+timing(t.timing,t.pending):'';
         entry.querySelector('.copyChat').hidden=!t.answer;
         const sources=entry.querySelector('.chatSources');
