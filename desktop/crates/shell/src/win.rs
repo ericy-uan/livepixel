@@ -90,6 +90,7 @@ thread_local! {
 pub const WAKE: u32 = WM_APP + 1;
 /// Callback of the reserved strips.
 pub const STRIP: u32 = WM_APP + 2;
+const ASKED: u32 = WM_APP + 3;
 
 pub fn push(e: Ev) {
     QUEUE.with_borrow_mut(|q| {
@@ -277,6 +278,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             // ABN_FULLSCREENAPP (2) and friends: look at the windows again.
             STRIP if w.0 == 1 => push(Ev::Strip),
             STRIP => push(Ev::Shell(4, 0)),
+            ASKED => crate::uia::asked().for_each(push),
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if m == explorer && explorer != 0 => push(Ev::Explorer),
             _ if m == call && call != 0 => push(Ev::Call(if w.0 == Call::Quit as usize { Call::Quit } else if w.0 == Call::Reload as usize {Call::Reload} else if w.0 == Call::Timer as usize {Call::Timer} else { Call::Show })),
@@ -383,10 +385,10 @@ pub fn destroy(h: isize) {
         let _ = DestroyWindow(hwnd(h));
     }
 }
-/// Make the thread that owns a window look at the list of events.
-pub fn nudge(h: isize) {
+/// Tell the thread that owns a window that somebody asked for something. Any thread may do that.
+pub fn asked(h: isize) {
     unsafe {
-        let _ = PostMessageW(Some(hwnd(h)), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd(h)), ASKED, WPARAM(0), LPARAM(0));
     }
 }
 /// Does one of our windows hold the mouse?

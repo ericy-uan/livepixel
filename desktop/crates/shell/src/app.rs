@@ -211,6 +211,8 @@ pub struct App {
     visible: bool,
     /// The player whose sound moves the bars.
     listening: Option<String>,
+    /// When other programs last got a copy of all places.
+    published: Instant,
     used: (String, i64),
     /// The last notification shown, and when.
     said: (String, Instant),
@@ -323,6 +325,7 @@ impl App {
             game: false,
             visible: true,
             listening: None,
+            published: Instant::now(),
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
@@ -500,7 +503,11 @@ impl App {
         }
         self.check_focus();
         self.demand();
-        crate::uia::publish(self);
+        // For other programs. Readings change all the time; nobody listens to them that closely.
+        if dirty != topic::STATS || self.published.elapsed() >= Duration::from_secs(1) {
+            self.published = Instant::now();
+            crate::uia::publish(self);
+        }
     }
 
     /// Start and stop whatever costs something, depending on what is on show.

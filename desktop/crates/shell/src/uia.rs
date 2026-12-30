@@ -1,8 +1,10 @@
 //! What screen readers and other tools see: every screen is a small tree of groups with buttons,
 //! switches, sliders and fields in them.
 //!
-//! The answers come from a copy of what is shown, made after every repaint, so a question never
-//! has to wait for the program or look into it halfway through a change.
+//! The answers come from a copy of what is shown, made after repaints, so a question never has to
+//! wait for the program or look into it halfway through a change. They are given on threads of
+//! Windows' own: whoever wants a list of all places asks more than a thousand questions for it, and
+//! going through the program's own thread with each of them cost it seven times as much.
 // The names of the constants come from Windows.
 #![allow(non_upper_case_globals)]
 use crate::app::App;
@@ -15,8 +17,7 @@ use livepixel_core::config::Element;
 use livepixel_core::Rect;
 use livepixel_platform::util::{hwnd, id as handle};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, RwLock};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::SAFEARRAY;
@@ -64,13 +65,19 @@ impl Snap {
     }
 }
 
+/// What each window shows.
+static SNAPS: RwLock<Vec<(isize, Arc<Snap>)>> = RwLock::new(vec![]);
+/// What was wanted since the program last looked.
+static ASKED: Mutex<Vec<(isize, usize, Ask)>> = Mutex::new(vec![]);
 thread_local! {
-    static SNAPS: RefCell<HashMap<isize, Rc<Snap>>> = RefCell::default();
     /// What was chosen in a list last time, so that a change is said once.
     static CHOSEN: RefCell<String> = RefCell::default();
 }
-fn snap(win: isize) -> Rc<Snap> {
-    SNAPS.with_borrow(|s| s.get(&win).cloned().unwrap_or_default())
+fn find(win: isize) -> Option<Arc<Snap>> {
+    SNAPS.read().unwrap().iter().find(|s| s.0 == win).map(|s| s.1.clone())
+}
+fn snap(win: isize) -> Arc<Snap> {
+    find(win).unwrap_or_default()
 }
 
 // Numbers for places: the surface, whether it is the scrolled part, and which one in it.
@@ -139,10 +146,10 @@ pub fn publish(a: &App) {
         if let Some((_, slot, p)) = a.focus.filter(|f| f.0 == s.input) {
             out.focus = encode(slot, p);
         }
-        (s.input, Rc::new(out))
+        (s.input, Arc::new(out))
     });
-    let all: HashMap<_, _> = all.collect();
-    SNAPS.set(all);
+    let all: Vec<_> = all.collect();
+    *SNAPS.write().unwrap() = all;
     // The keyboard stays in the field while the arrows move through a list: say what is chosen.
     let chosen = match a.panel() {
         Some(What::Start) => a.st.results.get(a.st.selected).map(|h| format!("{}, {}", h.title, h.kind)),
@@ -184,7 +191,8 @@ pub fn focused(a: &App) {
 }
 /// The window is about to go.
 pub fn forget(win: isize) {
-    if SNAPS.with_borrow_mut(|s| s.remove(&win)).is_some() {
+    if find(win).is_some() {
+        SNAPS.write().unwrap().retain(|s| s.0 != win);
         unsafe {
             UiaReturnRawElementProvider(hwnd(win), WPARAM(0), LPARAM(0), None);
         }
@@ -193,7 +201,7 @@ pub fn forget(win: isize) {
 
 pub fn answer(h: HWND, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     let win = handle(h);
-    if l.0 as i32 != UiaRootObjectId || !SNAPS.with_borrow(|s| s.contains_key(&win)) {
+    if l.0 as i32 != UiaRootObjectId || find(win).is_none() {
         return None;
     }
     let root: IRawElementProviderSimple = Root { win }.into();
@@ -211,10 +219,14 @@ fn on_screen(win: isize, r: Rect) -> UiaRect {
     let (ox, oy) = snap(win).origin;
     UiaRect { left: (ox as f32 + r.x) as f64, top: (oy as f32 + r.y) as f64, width: r.w as f64, height: r.h as f64 }
 }
+/// This is on another thread: the window tells the program.
 fn ask(win: isize, id: usize, a: Ask) {
-    win::push(Ev::Ask(win, id, a));
-    // The question may have come in the middle of waiting; look at the list again.
-    win::nudge(win);
+    ASKED.lock().unwrap().push((win, id, a));
+    win::asked(win);
+}
+/// What was wanted since the last time.
+pub fn asked() -> impl Iterator<Item = Ev> {
+    std::mem::take(&mut *ASKED.lock().unwrap()).into_iter().map(|(win, id, a)| Ev::Ask(win, id, a))
 }
 
 #[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot)]
@@ -223,7 +235,7 @@ struct Root {
 }
 impl IRawElementProviderSimple_Impl for Root_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
-        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+        Ok(ProviderOptions_ServerSideProvider)
     }
     fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> {
         nothing()
@@ -304,7 +316,7 @@ impl Item {
 }
 impl IRawElementProviderSimple_Impl for Item_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
-        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+        Ok(ProviderOptions_ServerSideProvider)
     }
     fn GetPatternProvider(&self, p: UIA_PATTERN_ID) -> Result<IUnknown> {
         let role = self.get(|n| n.role)?;
@@ -318,8 +330,9 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
         }
     }
     fn GetPropertyValue(&self, p: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let focus = snap(self.win).focus == self.id;
-        self.get(|n| match p {
+        let s = snap(self.win);
+        let n = s.node(self.id).ok_or_else(missing)?;
+        Ok(match p {
             UIA_NamePropertyId => VARIANT::from(n.name.as_str()),
             UIA_ControlTypePropertyId => VARIANT::from(
                 match n.role {
@@ -333,7 +346,7 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
                 .0,
             ),
             UIA_IsKeyboardFocusablePropertyId => VARIANT::from(n.role.is_some()),
-            UIA_HasKeyboardFocusPropertyId => VARIANT::from(focus),
+            UIA_HasKeyboardFocusPropertyId => VARIANT::from(s.focus == self.id),
             UIA_IsEnabledPropertyId | UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
             UIA_IsOffscreenPropertyId => VARIANT::from(n.hidden),
             UIA_IsPasswordPropertyId => VARIANT::from(n.secret),
@@ -467,5 +480,68 @@ mod tests {
             }
         }
         assert_eq!(decode(0), None);
+    }
+
+    /// What a screen reader does, and OpenCapture for the places it can capture.
+    unsafe fn every_place(win: isize, press: &str) -> Result<Vec<(String, i32, RECT)>> {
+        use windows::Win32::System::Com::*;
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let client: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let wanted = client.CreateCacheRequest()?;
+        for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId, UIA_AutomationIdPropertyId, UIA_IsInvokePatternAvailablePropertyId] {
+            wanted.AddProperty(p)?;
+        }
+        let all = client.ElementFromHandle(hwnd(win))?.FindAllBuildCache(TreeScope_Descendants, &client.RawViewCondition()?, &wanted)?;
+        let mut out = vec![];
+        for i in 0..all.Length()? {
+            let e = all.GetElement(i)?;
+            let name = e.CachedName()?.to_string();
+            if name == press {
+                e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?.Invoke()?;
+            }
+            out.push((name, e.CachedControlType()?.0, e.CachedBoundingRectangle()?));
+        }
+        Ok(out)
+    }
+    #[test]
+    fn another_program_sees_every_place_and_can_press_it() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // Like the program itself.
+        unsafe { windows::Win32::System::Ole::OleInitialize(None) }.unwrap();
+        win::register().unwrap();
+        let (show, input) = win::pair(-20000, -20000, 900, 60).unwrap();
+        let slot = Slot::Bar(Element::Apps);
+        let group = surface_no(slot) << 20 | GROUP;
+        let node = |id, parent, name: String, role, x| Node { id, parent, name, role, r: livepixel_core::rect(x, 0.0, 20.0, 40.0), value: 0.0, text: None, secret: false, hidden: false };
+        let buttons = (0..40).map(|i| node(encode(slot, Place::Chrome(i)), group, format!("app {i}"), Some(Role::Button), i as f32 * 20.0));
+        let nodes: Vec<_> = [node(group, 0, "Apps".into(), None, 0.0)].into_iter().chain(buttons).collect();
+        SNAPS.write().unwrap().push((input, Arc::new(Snap { origin: (-20000, -20000), nodes, focus: 0 })));
+        let before = crate::cost::own();
+        let asking = std::thread::spawn(move || {
+            let seen = unsafe { every_place(input, "app 7") };
+            // One more thing to wake up for: the other thread waits in `GetMessageW`.
+            let _ = unsafe { PostMessageW(Some(hwnd(input)), WM_NULL, WPARAM(0), LPARAM(0)) };
+            seen
+        });
+        while !asking.is_finished() {
+            let mut m = MSG::default();
+            unsafe {
+                let _ = GetMessageW(&mut m, None, 0, 0);
+                DispatchMessageW(&m);
+            }
+        }
+        let own = crate::cost::own() - before;
+        let seen = asking.join().unwrap().unwrap();
+        assert_eq!(seen.len(), 41);
+        assert_eq!((seen[0].0.as_str(), seen[0].1), ("Apps", UIA_GroupControlTypeId.0));
+        assert_eq!((seen[8].0.as_str(), seen[8].1, seen[8].2.left), ("app 7", UIA_ButtonControlTypeId.0, -20000 + 7 * 20));
+        // The press came through the window to the program.
+        let events: Vec<_> = std::iter::from_fn(win::next).collect();
+        assert!(events.iter().any(|e| matches!(e, Ev::Ask(w, id, Ask::Press) if *w == input && decode(*id) == Some((slot, Place::Chrome(7))))));
+        println!("asked for {} places, which took {:.2} M cycles of the program's own thread", seen.len(), own as f64 / 1e6);
+        forget(input);
+        assert!(find(input).is_none());
+        win::destroy(input);
+        win::destroy(show);
     }
 }
