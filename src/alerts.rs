@@ -122,7 +122,7 @@ pub fn start() -> Option<ListenerTask> {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        thread::spawn(move || {
+        livepixel_platform::util::thread("notifications", move || {
             unsafe {
                 let _ = RoInitialize(RO_INIT_MULTITHREADED);
             }
@@ -136,7 +136,7 @@ pub fn start() -> Option<ListenerTask> {
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
-    thread::spawn(move || {
+    livepixel_platform::util::thread("notifications", move || {
         let _ = watch(&tx, &flag);
         let _ = tx.send(None);
     });

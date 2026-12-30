@@ -3,7 +3,7 @@
 use std::{
     collections::VecDeque,
     f32::consts::PI,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -27,8 +27,9 @@ const RANGE: f32 = 30.;
 struct State {
     source: String,
     levels: [f32; BARS],
+    over: bool,
 }
-pub struct Wave(Arc<Mutex<State>>);
+pub struct Wave(Arc<(Mutex<State>, Condvar)>);
 fn matches(source: &str, process: &str) -> bool {
     let process = process.to_lowercase();
     let source = source.to_lowercase();
@@ -283,25 +284,25 @@ pub fn few(l: &[f32; BARS]) -> [f32; 5] {
 }
 impl Wave {
     pub fn new() -> Self {
-        let shared = Arc::new(Mutex::new(State::default()));
-        let weak = Arc::downgrade(&shared);
-        thread::spawn(move || unsafe {
-            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                return;
-            }
+        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let mine = shared.clone();
+        livepixel_platform::util::thread("music bars", move || unsafe {
             let mut tap: Option<Tap> = None;
             let mut bars = Bars::new();
             let mut last = String::new();
             let mut next = Instant::now();
-            while let Some(shared) = weak.upgrade() {
-                let source = shared.lock().unwrap().source.clone();
-                if source.is_empty() {
+            loop {
+                if mine.0.lock().unwrap().source.is_empty() {
                     tap = None;
-                    last.clear();
-                    drop(shared);
-                    thread::sleep(Duration::from_millis(140));
-                    continue;
+                    last.clear()
                 }
+                // Until there is music.
+                let s = mine.1.wait_while(mine.0.lock().unwrap(), |s| s.source.is_empty() && !s.over).unwrap();
+                if s.over {
+                    return;
+                }
+                let source = s.source.clone();
+                drop(s);
                 if last != source || tap.is_none() || Instant::now() >= next {
                     if last != source {
                         bars = Bars::new()
@@ -323,26 +324,30 @@ impl Wave {
                 }
                 let levels = heard.unwrap_or([0.; BARS]);
                 {
-                    let mut s = shared.lock().unwrap();
+                    let mut s = mine.0.lock().unwrap();
                     if s.source == source {
                         s.levels = levels
                     }
                 }
-                drop(shared);
                 thread::sleep(if tap.is_some() { STEP } else { Duration::from_millis(500) });
             }
-            drop(tap);
-            CoUninitialize();
         });
         Self(shared)
     }
     pub fn get(&self, source: &str) -> [f32; BARS] {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0 .0.lock().unwrap();
         if s.source != source {
             s.levels.fill(0.);
-            s.source = source.to_owned()
+            s.source = source.to_owned();
+            self.0 .1.notify_one()
         }
         s.levels
+    }
+}
+impl Drop for Wave {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().over = true;
+        self.0 .1.notify_one()
     }
 }
 #[cfg(test)]

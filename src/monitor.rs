@@ -56,7 +56,7 @@ impl Monitor {
     pub fn new() -> Self {
         let shared = Arc::new((Mutex::new(Inner::default()), Condvar::new()));
         let mine = shared.clone();
-        thread::spawn(move || {
+        livepixel_platform::util::thread("readings", move || {
             gpu::find();
             let mut cards = gpu::Sampler::default();
             let mut memory = gpu::Memory::default();
@@ -257,10 +257,10 @@ mod tests {
         }
         // The way they are taken, five times a second, a pause makes each of them cost far more.
         let mut all: Vec<(&str, Box<dyn FnMut()>)> = vec![
-            ("graphics load", Box::new(|| drop(cards.sample(false)))),
-            ("graphics memory", Box::new(|| drop(memory.sample()))),
-            ("processor temperature", Box::new(|| drop(cpu.sample()))),
-            ("graphics temperature", Box::new(|| drop(card.sample()))),
+            ("graphics load", Box::new(|| { cards.sample(false); })),
+            ("graphics memory", Box::new(|| { memory.sample(); })),
+            ("processor temperature", Box::new(|| { cpu.sample(); })),
+            ("graphics temperature", Box::new(|| { card.sample(); })),
             ("network, processor and disks", Box::new(|| drop(rest.sample(true, true)))),
         ];
         let mut costs = vec![0; all.len()];

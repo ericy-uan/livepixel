@@ -2,14 +2,19 @@
 use std::{
     collections::HashSet,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use windows::{
-    Win32::{Foundation::*, UI::WindowsAndMessaging::*},
+    core::HSTRING,
+    Win32::{Foundation::*, Storage::FileSystem::*, System::Threading::WaitForMultipleObjects, UI::WindowsAndMessaging::*},
 };
+/// Between two looks at a file that may still be written.
+const GROWING: Duration = Duration::from_millis(600);
+/// Looked at that often even if Windows says nothing, in case it cannot tell of some folder.
+const ANYWAY: Duration = Duration::from_secs(30);
 /// Have OpenCapture choose an area, for a picture or for a recording. It is started when it is not running, and started
 /// again when it does not answer.
 pub fn ask(record: bool) {
@@ -59,26 +64,73 @@ fn files(folder: &PathBuf) -> HashSet<PathBuf> {
         })
         .collect()
 }
+/// Rings when a file in a folder is made, renamed or written.
+struct Bell(HANDLE);
+impl Bell {
+    fn new(folder: &Path) -> Option<Self> {
+        let what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        let h = unsafe { FindFirstChangeNotificationW(&HSTRING::from(folder.as_os_str()), false, what) };
+        h.ok().map(Self)
+    }
+    /// Until one of them rings, but not for longer than this. If one did, whether they all can ring again.
+    fn wait<'a>(bells: impl IntoIterator<Item = &'a Self>, most: Duration) -> Option<bool> {
+        let all: Vec<HANDLE> = bells.into_iter().map(|b| b.0).collect();
+        if all.is_empty() {
+            thread::sleep(most);
+            return None;
+        }
+        match unsafe { WaitForMultipleObjects(&all, false, most.as_millis() as u32) } {
+            WAIT_TIMEOUT => None,
+            first => {
+                // Set again before anybody looks, so that nothing is missed. A folder that was deleted does not ring.
+                let bell = all.get(first.0.wrapping_sub(WAIT_OBJECT_0.0) as usize);
+                Some(bell.is_some_and(|b| unsafe { FindNextChangeNotification(*b) }.is_ok()))
+            }
+        }
+    }
+}
+impl Drop for Bell {
+    fn drop(&mut self) {
+        let _ = unsafe { FindCloseChangeNotification(self.0) };
+    }
+}
 pub fn watch() -> Receiver<String> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    livepixel_platform::util::thread("captures", move || {
+        let notes = livepixel::capture_data();
+        let (mut said, mut bells) = (Bell::new(&notes), folders().map(|dir| Bell::new(&dir)));
         let mut dirs = folders().map(|dir| {
             let time = dir.metadata().and_then(|m| m.modified()).ok();
             let old = files(&dir);
             (dir, old, time)
         });
-        let mut waiting = vec![];
-        let mut last_dirs = std::time::Instant::now();
+        let mut waiting: Vec<(PathBuf, u64, SystemTime)> = vec![];
+        let mut last_look = Instant::now();
         loop {
-            if last_dirs.elapsed().as_secs() >= 2 {
-                for ((dir, old, last), new) in dirs.iter_mut().zip(folders()) {
-                    if *dir != new {
-                        *dir = new;
-                        *old = files(dir);
-                        *last = fs::metadata(&*dir).and_then(|m| m.modified()).ok();
-                    }
+            let most = if waiting.is_empty() { ANYWAY } else { GROWING.saturating_sub(last_look.elapsed()) };
+            let rung = Bell::wait(bells.iter().chain([&said]).flatten(), most);
+            if rung == Some(false) {
+                thread::sleep(GROWING);
+                (said, bells) = (None, [None, None])
+            }
+            // One that is written makes itself heard with every piece. Two looks at its size lie further apart.
+            if rung.is_some() && !waiting.is_empty() && last_look.elapsed() < GROWING {
+                continue;
+            }
+            last_look = Instant::now();
+            for (((dir, old, last), bell), new) in dirs.iter_mut().zip(&mut bells).zip(folders()) {
+                if *dir != new {
+                    *dir = new;
+                    *old = files(dir);
+                    *last = fs::metadata(&*dir).and_then(|m| m.modified()).ok();
+                    *bell = None
                 }
-                last_dirs = std::time::Instant::now();
+                if bell.is_none() {
+                    *bell = Bell::new(dir)
+                }
+            }
+            if said.is_none() {
+                said = Bell::new(&notes)
             }
             for (dir, old, last) in &mut dirs {
                 let changed = fs::metadata(&dir).and_then(|m| m.modified()).ok();
@@ -116,8 +168,32 @@ pub fn watch() -> Receiver<String> {
                 }
                 true
             });
-            thread::sleep(Duration::from_millis(600));
         }
     });
     rx
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rings_for_a_new_file_and_only_then() {
+        let dirs = ["one", "two"].map(|n| std::env::temp_dir().join(format!("livepixel-bell-{n}-{}", std::process::id())));
+        for d in &dirs {
+            fs::create_dir_all(d).unwrap()
+        }
+        let bells = dirs.each_ref().map(|d| Bell::new(d).unwrap());
+        let (soon, now) = (Duration::from_millis(500), Duration::from_millis(60));
+        assert_eq!(Bell::wait(&bells, now), None);
+        for d in &dirs {
+            fs::write(d.join("a.png"), "picture").unwrap();
+            assert_eq!(Bell::wait(&bells, soon), Some(true));
+            // Made and written are two things, told one after the other.
+            while Bell::wait(&bells, now).is_some() {}
+        }
+        assert!(Bell::new(&dirs[0].join("nothing")).is_none());
+        drop(bells);
+        for d in &dirs {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
 }
