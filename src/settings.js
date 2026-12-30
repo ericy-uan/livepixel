@@ -76,7 +76,7 @@ function appearance(){
     group(slider('scale','Dynamic island size',75,160,5,'%')+slider('opacity','Glass transparency',8,90,1,'%','',true)+slider('edge','Edge highlights',0,100,1,'%')+slider('top','Distance from the top',0,100,1,' px','At zero, moving to the top centre opens LivePixel.'))+
     group(slider('closeDelay','Close after',0,1000,25,' ms','Delay after the pointer leaves.')+pref('motion','Spring animation')+pref('bars','Playing bars')+pref('previews','Notification previews','Show new notifications in the dynamic island for a moment.')+pref('codex','AI activity','Show what Codex and Claude are working on, without prompts.'));
 }
-const statItems=[['cpu','CPU','With its temperature'],['gpu','GPU','With its temperature'],['vram','VRAM','Memory of the graphics card'],['ram','RAM',''],['network','Network','Download and upload'],['disk','Storage','Space left on the Windows disk'],['activity','Disk activity',''],['battery','Battery',''],['uptime','Uptime','Time since Windows started']];
+const statItems=[['cpu','CPU','With its temperature and a graph'],['gpu','GPU','With its temperature and a graph'],['vram','VRAM','Memory of the graphics card'],['ram','RAM',''],['network','Network','Download and upload'],['disk','Storage','Space left on the Windows disk'],['activity','Disk activity',''],['battery','Battery',''],['uptime','Uptime','Time since Windows started']];
 function system(){
     const p=config.prefs;
     return header('System tab','')+

@@ -26,6 +26,8 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 | --- | --- |
 | ![Radial menu, light](docs/wheel-light.png) | ![Radial menu, dark](docs/wheel-dark.png) |
 
+![System page, dark](docs/system-dark.png)
+
 ![AI page, dark](docs/ai-dark.png)
 
 ![Settings](docs/settings-wheel.png)
@@ -45,7 +47,7 @@ The dynamic island, radial menu, tray menu, Chinese candidates and the taskbar s
 2. **Mixer** controls master volume and every app with sound on any active output. Spotify stays on top, followed by the apps that are playing. Nine fit at once. Scroll through longer lists. Click speaker icons to mute. The cog opens Windows output settings. Sessions of one executable share a slider.
 3. **File shelf** accepts files dropped from Explorer. Click to open, drag out to copy or right-click to remove a reference. Exit clears the shelf. No originals are deleted. Moving or removing a source breaks its reference.
 4. **Timer** has 5, 15 and 25 minute presets. Use + and −, or scroll, for one-minute steps, also while it runs. A timer started on the taskbar appears here and the other way round.
-5. **System** shows CPU and GPU with their temperatures, RAM, VRAM, storage left and network speed in Kb/s or Mb/s. Choose what is on it in the settings. RAM defaults to total physical memory in use across the machine, including Windows and system processes. GB follows the Windows binary convention. Use **Show RAM as percentage** in the tray to toggle units. The app saves changes in LivePixel.ram.txt beside the EXE. Power, battery, built-in brightness, mute and volume changes briefly replace the compact view when supported.
+5. **System** shows CPU and GPU with a graph of the last minute each: the load as a line over the temperature as an area. One line marks amber (75% or 60 °C) and one red (90% or 80 °C). Beside them are RAM, VRAM, storage left and network speed in Kb/s or Mb/s. Choose what is on it in the settings. RAM defaults to total physical memory in use across the machine, including Windows and system processes. GB follows the Windows binary convention. Use **Show RAM as percentage** in the tray to toggle units. The app saves changes in LivePixel.ram.txt beside the EXE. Power, battery, built-in brightness, mute and volume changes briefly replace the compact view when supported.
 6. **AI** shows Codex and Claude Code side by side: tokens and API cost today and over the last 30 days, how many tasks are running, and for both limits what is left and when it starts over. A bar turns red at 15% left. The compact view shows a mark and a token count while a task runs. No prompts and no task names are shown. The Claude app writes its limits down only now and then. In between LivePixel works them out from what was used since, and marks such numbers with `~`.
 
 ## Network on the taskbar

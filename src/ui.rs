@@ -295,6 +295,7 @@ impl Model {
         }
         if now.duration_since(self.sampled) >= Duration::from_secs(1) {
             self.sampled = now;
+            self.monitor.list(&self.prefs.stats);
             if mixing {
                 let rows = mixer::rows().unwrap_or_default();
                 if rows != self.rows {
@@ -408,8 +409,10 @@ impl Model {
         let (name, (value, level)) = match key {
             "cpu" => {
                 heat = r.cpu_heat;
-                color = signal(self.stats.cpu as f32, 75., 90., INK);
-                ("CPU", part(self.stats.cpu as f32 / 100.))
+                // The number belongs to the end of the graph.
+                let v = r.cpu.unwrap_or(self.stats.cpu as f32 / 100.);
+                color = signal(v * 100., 75., 90., INK);
+                ("CPU", part(v))
             }
             "gpu" => {
                 heat = r.gpu_heat;
@@ -1077,19 +1080,36 @@ impl View {
             c.text("Choose what to show in Settings", 10., 110., INNER - 20., 13., REG, DIM, true);
             return;
         }
-        let (cols, rows) = grid(list.len());
-        let wide = (INNER - 36. - 40. * (cols - 1) as f32) / cols as f32;
+        // The processor and the graphics card have graphs; the others stand beside them.
+        let (graphs, list): (Vec<_>, Vec<_>) = list.iter().partition(|k| matches!(k.as_str(), "cpu" | "gpu"));
+        let few = list.len() <= 4;
+        let (cols, rows) = match (graphs.len(), list.len()) {
+            (0, n) => grid(n),
+            (1, n) if !few => (2, n.div_ceil(2)),
+            (_, n) => if few { (1, n.max(1)) } else { (2, n.div_ceil(2)) },
+        };
+        let start = match (graphs.len(), list.len()) {
+            (0, _) => 18.,
+            (_, 0) => INNER + 10.,
+            _ => if few { 712. } else { 610. },
+        };
+        let trail = if graphs.is_empty() { vec![] } else { m.monitor.trail() };
+        let room = (start - 46. - 18.) / graphs.len().max(1) as f32;
+        for (i, key) in graphs.iter().enumerate() {
+            card(c, &m.stat(key), &trail, usize::from(*key == "gpu"), 18. + room * i as f32 + 18. * i as f32, room - if graphs.len() > 1 { 0. } else { -18. })
+        }
+        let wide = (INNER - 18. - start - 40. * (cols - 1) as f32) / cols as f32;
         let step = 58f32.min(134. / rows as f32);
         let top = 110. - step * rows as f32 / 2.;
         for (i, key) in list.iter().enumerate() {
-            let x = 18. + (wide + 40.) * (i % cols) as f32;
+            let x = start + (wide + 40.) * (i % cols) as f32;
             let y = top + step * (i / cols) as f32;
             let s = m.stat(key);
             c.icon(s.icon, x + 7., y + 11., 14., DIM);
             c.text(s.name, x + 18., y + 11., wide * 0.5, 13., BOLD, DIM, false);
             match &s.second {
                 Some(second) => {
-                    for (v, y, down) in [(&s.value, y + 11., true), (second, y + 27., false)] {
+                    for (v, y, down) in [(&s.value, y + 10., true), (second, y + 25., false)] {
                         arrow(c, x + wide - 73., y, down, if down { ACCENT } else { MINT });
                         c.right(v, x + wide, y, 70., 12., BOLD, INK)
                     }
@@ -1273,6 +1293,49 @@ fn arrow(c: &Canvas, x: f32, y: f32, down: bool, color: u32) {
 fn blend([a, b]: [u32; 2], t: f32) -> u32 {
     let part = |s: u32| ((a >> s & 255) as f32 + ((b >> s & 255) as f32 - (a >> s & 255) as f32) * t).round() as u32;
     0xff000000 | part(16) << 16 | part(8) << 8 | part(0)
+}
+/// How high amber and red are in every graph, whatever it measures. The same as on the taskbar.
+const MARKS: [f32; 2] = [0.58, 0.84];
+/// Stretch a reading in percent so that its own marks come to those heights: then one pair of lines goes for both.
+fn level(v: f32, amber: f32, red: f32) -> f32 {
+    let [low, high] = MARKS;
+    let v = v.clamp(0., 100.);
+    if v < amber {
+        v / amber * low
+    } else if v < red {
+        low + (v - amber) / (red - amber) * (high - low)
+    } else {
+        high + (v - red) / (100. - red) * (1. - high)
+    }
+}
+/// The processor or the graphics card: load, temperature and the last minute of both.
+fn card(c: &Canvas, s: &Stat, trail: &[monitor::Moment], which: usize, x: f32, wide: f32) {
+    let right = x + wide;
+    c.icon(s.icon, x + 7., 56., 15., DIM);
+    c.text(s.name, x + 18., 56., 40., 13.5, BOLD, INK, false);
+    c.right(&s.value, right, 56., 50., 14., BOLD, s.color);
+    if let Some(t) = s.heat {
+        c.right(&format!("{t:.0} °C"), right - 48., 56., 60., 13., BOLD, signal(t, 60., 80., DIM));
+    }
+    let model = if which == 0 { livepixel_platform::stats::processor() } else { livepixel_platform::gpu::model() };
+    // The whole name or none.
+    if let Some(name) = model.filter(|n| c.measure(n, 11.5, REG) < wide - 158.) {
+        c.text(name, x + 51., 56.5, wide - 154., 11.5, REG, DIM, false)
+    }
+    let area = [x, 71., wide, 101.];
+    c.rect(x, area[1], wide, area[3], 9., 0x1effffff);
+    let Some(end) = trail.last().map(|m| m.at) else { return };
+    let place = |at: Instant| 1. - end.duration_since(at).as_secs_f32() / monitor::SPAN.as_secs_f32();
+    let load: Vec<_> = trail.iter().filter_map(|m| m.load[which].map(|v| (place(m.at), level(v * 100., 75., 90.)))).collect();
+    let heat: Vec<_> = trail
+        .iter()
+        .filter_map(|m| m.heat[which].map(|t| {
+            let color = crate::glass::neutral(signal(t, 60., 80., INK));
+            let strength = if t.round() < 60. { 0x26000000 } else { 0x80000000 };
+            (place(m.at), level(t, 60., 80.), color & 0xffffff | strength)
+        }))
+        .collect();
+    c.graph(area, &load, &heat, MARKS)
 }
 /// What one half of the AI page has, and one of the two columns in it.
 const HALF: f32 = INNER / 2. - 32.;
@@ -1635,6 +1698,16 @@ mod tests {
         assert!(mix_top(MIX_ROWS + 1) <= 180.);
     }
     #[test]
+    fn the_marks_of_load_and_heat_meet() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-5, "{a} {b}");
+        for (amber, red) in [(75., 90.), (60., 80.)] {
+            near(level(amber, amber, red), MARKS[0]);
+            near(level(red, amber, red), MARKS[1]);
+            near(level(0., amber, red), 0.);
+            near(level(130., amber, red), 1.);
+        }
+    }
+    #[test]
     fn sliders_answer_where_they_are_drawn() {
         let mut m = Model::new();
         m.rows = (0..14).map(|i| mixer::Row::sample("App", i)).collect();
@@ -1725,9 +1798,20 @@ fn render_fixtures() {
                 up: 318_000.,
                 disk: Some((512_000_000_000, 1_000_000_000_000)),
                 busy: Some(0.12),
+                cpu: Some(0.34),
+                turn: 1,
                 cpu_heat: Some(84.),
                 gpu_heat: Some(66.),
             };
+            let begin = Instant::now();
+            m.monitor.pretend((0..=300u32).map(|i| {
+                let t = i as f32;
+                monitor::Moment {
+                    at: begin + Duration::from_millis(200) * i,
+                    load: [Some((0.3 + 0.2 * (t * 0.35).sin().abs() + if (90..150).contains(&i) { 0.42 } else { 0. }).min(1.)), Some(0.2 + 0.25 * (t * 0.1).sin().abs())],
+                    heat: [Some(66. + 19. * (t * 0.012).sin()), Some(52. + 14. * t / 300.)],
+                }
+            }).collect());
             m.timer.preset(15);
             for (theme, dark) in [("light", false), ("dark", true)] {
                 crate::glass::preview(dark, true);

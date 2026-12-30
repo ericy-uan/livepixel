@@ -1,17 +1,27 @@
 //! Readings for the system tab that take a while: graphics, network and disks. A thread of its own
-//! takes them, and only while the tab is open.
+//! takes them while the tab is open. In between it only keeps the graphs going, once a second.
+use crate::system::Usage;
 use livepixel_platform::{gpu, heat, stats};
 use std::{
+    collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
 const STEP: Duration = Duration::from_millis(200);
+/// The same for the graphs while nobody looks.
+const SLOW: Duration = Duration::from_secs(1);
+/// How far back they go.
+pub const SPAN: Duration = Duration::from_secs(60);
 /// Without anybody looking for this long, it rests.
 const REST: Duration = Duration::from_millis(900);
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Reading {
+    /// Counts up, so that a graph moves on when nothing else has changed.
+    pub turn: u64,
+    /// 0-1.
+    pub cpu: Option<f32>,
     /// 0-1.
     pub gpu: Option<f32>,
     /// Degrees Celsius.
@@ -27,8 +37,16 @@ pub struct Reading {
     /// 0-1, the busiest disk.
     pub busy: Option<f32>,
 }
+/// What a graph shows of one moment: load and degrees, of the processor and of the graphics card.
+#[derive(Clone, Copy)]
+pub struct Moment {
+    pub at: Instant,
+    pub load: [Option<f32>; 2],
+    pub heat: [Option<f32>; 2],
+}
 #[derive(Default)]
 struct Inner {
+    trail: VecDeque<Moment>,
     wanted: Option<Instant>,
     stats: Vec<String>,
     now: Reading,
@@ -39,34 +57,48 @@ impl Monitor {
         let shared = Arc::new((Mutex::new(Inner::default()), Condvar::new()));
         let mine = shared.clone();
         thread::spawn(move || {
+            gpu::find();
             let mut cards = gpu::Sampler::default();
             let mut memory = gpu::Memory::default();
             let (mut cpu_heat, mut gpu_heat) = (heat::Cpu::default(), heat::Gpu::default());
             let mut rest = stats::Sampler::default();
             let mut asleep = true;
+            let mut processor = Usage::default();
             loop {
-                let list = {
+                let (list, open) = {
+                    let watched = |s: &Inner| s.wanted.is_some_and(|at| at.elapsed() < REST);
                     let mut s = mine.0.lock().unwrap();
-                    while !s.wanted.is_some_and(|at| at.elapsed() < REST) {
+                    if !watched(&s) {
                         asleep = true;
-                        s = mine.1.wait(s).unwrap()
+                        // Without a graph there is nothing to do until somebody looks.
+                        let idle = !s.stats.iter().any(|s| s == "cpu" || s == "gpu");
+                        s = if idle { mine.1.wait(s).unwrap() } else { mine.1.wait_timeout(s, SLOW).unwrap().0 }
                     }
-                    s.stats.clone()
+                    (s.stats.clone(), watched(&s))
                 };
                 let has = |name: &str| list.iter().any(|s| s == name);
                 let start = Instant::now();
+                let last = mine.0.lock().unwrap().now.clone();
                 let mut r = Reading {
-                    gpu: has("gpu").then(|| cards.sample()).flatten(),
-                    cpu_heat: has("cpu").then(|| cpu_heat.sample()).flatten(),
-                    gpu_heat: has("gpu").then(|| gpu_heat.sample()).flatten(),
-                    vram: has("vram").then(|| memory.sample()).flatten(),
+                    turn: last.turn + 1,
+                    cpu: has("cpu").then(|| {
+                        processor.sample();
+                        // The first one covers the whole time since Windows started.
+                        (last.turn > 0).then_some(processor.cpu as f32 / 100.)
+                    }).flatten(),
+                    gpu: steady(last.gpu, has("gpu").then(|| cards.sample()).flatten()),
+                    cpu_heat: steady(last.cpu_heat, has("cpu").then(|| cpu_heat.sample()).flatten()),
+                    gpu_heat: steady(last.gpu_heat, has("gpu").then(|| gpu_heat.sample()).flatten()),
+                    vram: (open && has("vram")).then(|| memory.sample()).flatten(),
                     ..Default::default()
                 };
-                if has("network") || has("disk") || has("activity") {
+                if !open {
+                    // The rest stays as it was last seen, until the tab opens.
+                    r = Reading { cpu: r.cpu, gpu: r.gpu, cpu_heat: r.cpu_heat, gpu_heat: r.gpu_heat, turn: r.turn, ..last }
+                } else if has("network") || has("disk") || has("activity") {
                     let s = rest.sample(has("disk") || has("activity"), has("activity"));
                     // The first one after a rest covers all that time.
                     if !asleep {
-                        let last = mine.0.lock().unwrap().now.clone();
                         r.down = calm(last.down, s.down);
                         r.up = calm(last.up, s.up);
                     }
@@ -80,12 +112,40 @@ impl Monitor {
                     r.busy = (has("activity") && !s.disks.is_empty())
                         .then(|| s.disks.iter().map(|d| d.busy).fold(0., f32::max));
                 }
+                {
+                    let mut s = mine.0.lock().unwrap();
+                    s.trail.push_back(Moment { at: start, load: [r.cpu, r.gpu], heat: [r.cpu_heat, r.gpu_heat] });
+                    // One more than fits, for the line that leaves at the left.
+                    while s.trail.get(1).is_some_and(|m| start.duration_since(m.at) > SPAN) {
+                        s.trail.pop_front();
+                    }
+                    s.now = r
+                }
+                if !open {
+                    continue;
+                }
                 asleep = false;
-                mine.0.lock().unwrap().now = r;
                 thread::sleep(STEP.saturating_sub(start.elapsed()).max(Duration::from_millis(20)));
             }
         });
         Self(shared)
+    }
+    /// What the graphs are kept for.
+    pub fn list(&self, stats: &[String]) {
+        let mut s = self.0 .0.lock().unwrap();
+        if s.stats != stats {
+            s.stats = stats.to_vec();
+            drop(s);
+            self.0 .1.notify_one()
+        }
+    }
+    /// The last minute, oldest first.
+    pub fn trail(&self) -> Vec<Moment> {
+        self.0 .0.lock().unwrap().trail.iter().copied().collect()
+    }
+    #[cfg(test)]
+    pub fn pretend(&self, trail: Vec<Moment>) {
+        self.0 .0.lock().unwrap().trail = trail.into()
     }
     /// Keeps the readings coming and returns the latest.
     pub fn look(&self, stats: &[String]) -> Reading {
@@ -99,6 +159,10 @@ impl Monitor {
         self.0 .1.notify_one();
         now
     }
+}
+/// Halfway from the last reading, as on the taskbar.
+fn steady(last: Option<f32>, new: Option<f32>) -> Option<f32> {
+    new.map(|v| (v + last.unwrap_or(v)) / 2.)
 }
 /// Traffic comes in bursts; this follows them without flickering.
 fn calm(last: f64, new: f64) -> f64 {
@@ -141,6 +205,22 @@ mod tests {
         assert_eq!(uptime(125 * 60_000), "2 h 5 min");
         assert_eq!(uptime(50 * 3_600_000), "2 d 2 h");
         assert_eq!(calm(0., 10.), 0.);
+    }
+    #[test]
+    #[ignore = "Reads this computer"]
+    fn the_graphs_go_on_unseen() {
+        let m = Monitor::new();
+        m.list(&["cpu", "gpu"].map(Into::into));
+        thread::sleep(Duration::from_millis(3600));
+        let unseen = m.trail();
+        println!("{} in 3.6 s", unseen.len());
+        assert!((3..=5).contains(&unseen.len()) && unseen.last().unwrap().load.iter().all(Option::is_some));
+        for _ in 0..10 {
+            m.look(&["cpu", "gpu"].map(Into::into));
+            thread::sleep(Duration::from_millis(150))
+        }
+        println!("{} after 1.5 s of looking", m.trail().len());
+        assert!(m.trail().len() >= unseen.len() + 5);
     }
     #[test]
     #[ignore = "Reads this computer"]

@@ -771,6 +771,82 @@ impl Canvas<'_> {
             GdipDeleteBrush(brush.cast());
         }
     }
+    /// The last minute of a load as a line, over a temperature as an area, as on the taskbar: `heights` 0-1 from
+    /// left to right, each at its own place. Above a mark the line has the colour of that mark.
+    pub fn graph(&self, [x, y, w, h]: [f32; 4], load: &[(f32, f32)], heat: &[(f32, f32, u32)], [amber, red]: [f32; 2]) {
+        use crate::glass::neutral;
+        let at = |(t, v): (f32, f32)| (x + t * w, y + h - v.clamp(0., 1.) * h);
+        let [low, high] = [signal(75., 75., 90., INK), signal(90., 75., 90., INK)].map(neutral);
+        unsafe {
+            let point = |x: f32, y: f32| PointF { X: x, Y: y };
+            let curve = |points: &[(f32, f32)]| {
+                let mut path = null_mut();
+                GdipCreatePath(FillModeAlternate, &mut path);
+                for p in points.windows(2) {
+                    let (a, b) = (at(p[0]), at(p[1]));
+                    let middle = (a.0 + b.0) / 2.;
+                    GdipAddPathBezier(path, a.0, a.1, middle, a.1, middle, b.1, b.0, b.1);
+                }
+                path
+            };
+            let brush = |from: PointF, to: PointF, stops: &[(f32, u32)]| {
+                let mut brush = null_mut();
+                GdipCreateLineBrush(&from, &to, stops[0].1, stops[stops.len() - 1].1, WrapModeTileFlipXY, &mut brush);
+                if !brush.is_null() {
+                    let (pos, colors): (Vec<f32>, Vec<u32>) = stops.iter().copied().unzip();
+                    GdipSetLinePresetBlend(brush, colors.as_ptr(), pos.as_ptr(), pos.len() as i32);
+                }
+                brush
+            };
+            let edge = rounded(x, y, w, h, 9.);
+            GdipSetClipPath(self.g, edge, CombineModeReplace);
+            GdipDeletePath(edge);
+            if let [first, .., last] = heat {
+                let points: Vec<_> = heat.iter().map(|p| (p.0, p.1)).collect();
+                let path = curve(&points);
+                let (left, right) = (at(points[0]).0, at(points[points.len() - 1]).0);
+                GdipAddPathLine(path, right, y + h, left, y + h);
+                GdipClosePathFigure(path);
+                // A stop is only needed where the colour changes.
+                let wide = (last.0 - first.0).max(1e-3);
+                let mut stops: Vec<(f32, u32)> = vec![(0., first.2)];
+                for i in 1..heat.len() - 1 {
+                    let t = (heat[i].0 - first.0) / wide;
+                    if (heat[i].2 != heat[i - 1].2 || heat[i].2 != heat[i + 1].2) && t > stops[stops.len() - 1].0 && t < 1. {
+                        stops.push((t, heat[i].2))
+                    }
+                }
+                stops.push((1., last.2));
+                let b = brush(point(left, y), point(right.max(left + 0.1), y), &stops);
+                GdipFillPath(self.g, b.cast(), path);
+                GdipDeleteBrush(b.cast());
+                GdipDeletePath(path);
+            }
+            for (mark, color) in [(amber, low), (red, high)] {
+                let line = y + h - mark * h;
+                let mut pen = null_mut();
+                GdipCreatePen1(color, 1. / self.scale, UnitWorld, &mut pen);
+                // Crisp: one pixel, not a blur of two.
+                GdipSetSmoothingMode(self.g, SmoothingModeNone);
+                GdipDrawLine(self.g, pen, x, line, x + w, line);
+                GdipSetSmoothingMode(self.g, SmoothingModeAntiAlias);
+                GdipDeletePen(pen);
+            }
+            if load.len() > 1 {
+                let path = curve(load);
+                let calm = neutral(ACCENT);
+                let b = brush(point(x, y - 1.), point(x, y + h + 1.), &[(0., high), (1. - red, high), (1. - amber, low), (1. - amber + 0.004, calm), (1., calm)]);
+                let mut pen = null_mut();
+                GdipCreatePen2(b.cast(), 1.8, UnitWorld, &mut pen);
+                GdipSetPenLineJoin(pen, LineJoinRound);
+                GdipDrawPath(self.g, pen, path);
+                GdipDeletePen(pen);
+                GdipDeleteBrush(b.cast());
+                GdipDeletePath(path);
+            }
+            GdipResetClip(self.g);
+        }
+    }
     /// The whole surface becomes one piece of glass. Call it before anything else is drawn.
     pub fn pill(&self, w: f32, h: f32) {
         self.sheet(w, h, !crate::glass::live())
