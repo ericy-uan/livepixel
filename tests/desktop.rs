@@ -113,7 +113,7 @@ fn desktop() {
             let (h, open) = expanded.into_iter().find(|(h, _)| *h == hwnd).unwrap();
             assert!(open.right - open.left >= 1130 && open.bottom - open.top >= 220);
             let scale = (open.right - open.left) as f32 / 1140.;
-            for tab in [1, 2, 3, 4, 5, 6, 0] {
+            for tab in [1, 2, 3, 4, 5, 0] {
                 let x = ((110 + 112 * tab) as f32 * scale) as isize;
                 let y = (22. * scale) as isize;
                 for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {

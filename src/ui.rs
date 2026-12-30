@@ -31,20 +31,18 @@ pub const MIXER: usize = 1;
 pub const SHELF: usize = 2;
 pub const TIMER: usize = 3;
 const SYSTEM: usize = 4;
-const CODEX: usize = 5;
-const CLAUDE: usize = 6;
-const TABS: [(&str, &str); 7] = [
+const AI: usize = 5;
+const TABS: [(&str, &str); 6] = [
     ("\u{e90b}", "Music"),
     ("\u{e767}", "Mixer"),
     ("\u{e8b7}", "File shelf"),
     ("\u{e917}", "Timer"),
     ("\u{e9d9}", "System"),
-    (OPENAI, "Codex"),
-    // It has a mark of its own.
-    ("", "Claude"),
+    // With the marks of both.
+    ("", "AI"),
 ];
-/// Stands in for the mark of Codex.
-const OPENAI: &str = "\u{e99a}";
+/// In the order of Model::feeds.
+const MAKERS: [&str; 2] = ["Codex", "Claude"];
 /// From one tab to the next.
 const TAB: f32 = 112.;
 /// What one AI at work takes in the compact view.
@@ -95,7 +93,7 @@ pub enum Alert {
     Message(String),
 }
 pub struct Model {
-    /// Of Codex and of Claude, in the order of their tabs.
+    /// Of Codex and of Claude.
     pub feeds: [Feed; 2],
     activity: [std::sync::mpsc::Receiver<Feed>; 2],
     working: [bool; 2],
@@ -444,7 +442,7 @@ impl Model {
     fn at_work(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
         self.feeds.iter().enumerate().filter(|(_, f)| f.running() > 0).map(|(i, f)| {
             let tokens = f.tasks.iter().filter(|t| t.running()).map(|t| if t.turn_tokens > 0 { t.turn_tokens } else { t.tokens }).sum();
-            (CODEX + i, tokens)
+            (i, tokens)
         })
     }
     /// What the bars of the music are painted in: the colours of the cover, or `calm` without any.
@@ -994,8 +992,15 @@ impl View {
                 c.lens(x, 7., TAB - 6., 30., 13.);
             }
             let color = if self.page == i { ACCENT } else { INK };
-            mark(c, i, icon, x + 19., 22., 16., color);
-            c.text(name, x + 31., 22., TAB - 38., 12.5, BOLD, color, false);
+            let mut at = x + 19.;
+            if i == AI {
+                mark(c, 0, at, 22., 16., color);
+                at += 20.;
+                mark(c, 1, at, 22., 16., color)
+            } else {
+                c.icon(icon, at, 22., 16., color)
+            }
+            c.text(name, at + 12., 22., x + TAB - 7. - at - 12., 12.5, BOLD, color, false);
         }
         // What the pointer is on, where the picture alone may not say it.
         let title = match self.hover {
@@ -1012,7 +1017,12 @@ impl View {
             MIXER => self.mixer(c, m),
             SHELF => self.shelf(c, m),
             TIMER => self.timing(c, m, now),
-            CODEX | CLAUDE => self.agent(c, &m.feeds[self.page - CODEX]),
+            AI => {
+                for i in 0..2 {
+                    agent(c, i, &m.feeds[i], 16. + INNER / 2. * i as f32)
+                }
+                c.line(INNER / 2., 50., INNER / 2., 172., FAINT, 1.);
+            }
             _ => self.stats(c, m),
         }
     }
@@ -1029,42 +1039,6 @@ impl View {
             if major { 17. } else { 15. },
             if hot { ACCENT } else { INK },
         );
-    }
-    /// Everything Codex or Claude does, in one view.
-    fn agent(&self, c: &Canvas, f: &Feed) {
-        if f.tasks.is_empty() && f.month.tokens == 0 {
-            c.text(&format!("No {} activity", TABS[self.page].1), 10., 110., INNER - 20., 15., BOLD, DIM, true);
-            return;
-        }
-        let running = match f.running() {
-            0 => "No task running".to_string(),
-            1 => "1 task running".into(),
-            n => format!("{n} tasks running"),
-        };
-        for (x, name, value) in [(16., "Tokens today", count(f.today.tokens)), (176., "API cost today", f.today.money())] {
-            c.text(name, x, 60., 150., 12., REG, DIM, false);
-            // Large letters keep more room at their left.
-            c.text(&value, x - 2.5, 85., 156., 26., BOLD, INK, false);
-        }
-        c.text(&running, 344., 60., 160., 12., BOLD, if f.running() > 0 { MINT } else { DIM }, false);
-        for (x, name, value) in [(16., "Tokens, last 30 days", count(f.month.tokens)), (176., "API cost, last 30 days", f.month.money())] {
-            c.text(name, x, 128., 156., 12., REG, DIM, false);
-            c.text(&value, x - 1., 150., 156., 17., BOLD, INK, false);
-        }
-        c.line(516., 54., 516., 168., FAINT, 1.);
-        for (i, l) in f.limits.iter().enumerate() {
-            let y = 72. + 56. * i as f32;
-            let Some(l) = l else {
-                c.text(if i == 0 { "5 h limit not known" } else { "Week limit not known" }, 544., y, 480., 13., REG, DIM, false);
-                continue;
-            };
-            let left = l.left();
-            let color = if left.is_some_and(|v| v <= 15.) { signal(100., 1., 2., INK) } else { INK };
-            c.text(&l.name(), 544., y, 60., 14., BOLD, INK, false);
-            c.text(&l.share(), 604., y, 160., 14., BOLD, color, false);
-            c.right(&l.reset_time(), INNER - 16., y, 240., 13., REG, DIM);
-            c.bar(546., y + 18., INNER - 564., left.unwrap_or(0.) as f32 / 100., if color == INK { ACCENT } else { color }, false);
-        }
     }
     fn music(&self, c: &Canvas, m: &Model, now: Instant) {
         let t = &m.track;
@@ -1300,20 +1274,57 @@ fn blend([a, b]: [u32; 2], t: f32) -> u32 {
     let part = |s: u32| ((a >> s & 255) as f32 + ((b >> s & 255) as f32 - (a >> s & 255) as f32) * t).round() as u32;
     0xff000000 | part(16) << 16 | part(8) << 8 | part(0)
 }
-/// The picture of a page.
-fn mark(c: &Canvas, page: usize, icon: &str, x: f32, y: f32, px: f32, color: u32) {
-    // As on the taskbar.
-    let picture = match page {
-        CODEX => mixer::codex(),
-        CLAUDE => mixer::claude(),
-        _ => &None,
+/// What one half of the AI page has, and one of the two columns in it.
+const HALF: f32 = INNER / 2. - 32.;
+const SPAN: f32 = (HALF - 24.) / 2.;
+/// Everything Codex or Claude does. Today and the last 30 days count the same.
+fn agent(c: &Canvas, i: usize, f: &Feed, x: f32) {
+    let right = x + HALF;
+    mark(c, i, x + 9., 57., 18., INK);
+    c.text(MAKERS[i], x + 23., 57., 120., 14.5, BOLD, INK, false);
+    if f.tasks.is_empty() && f.month.tokens == 0 {
+        c.text("No activity", x, 112., HALF, 14., BOLD, DIM, true);
+        return;
+    }
+    let running = match f.running() {
+        0 => "No task running".to_string(),
+        1 => "1 task running".into(),
+        n => format!("{n} tasks running"),
     };
+    c.right(&running, right, 57., 200., 12., BOLD, if f.running() > 0 { MINT } else { DIM });
+    for (n, (name, sum)) in [("Today", &f.today), ("Last 30 days", &f.month)].into_iter().enumerate() {
+        let x = x + (SPAN + 24.) * n as f32;
+        c.text(name, x, 82., SPAN, 12., BOLD, DIM, false);
+        for (x, value, what) in [(x, count(sum.tokens), "tokens"), (x + SPAN / 2., sum.money(), "API cost")] {
+            // Large letters keep more room at their left.
+            c.text(&value, x - 1.5, 101., SPAN / 2. + 4., 20., BOLD, INK, false);
+            c.text(what, x, 119., SPAN / 2., 11., REG, DIM, false);
+        }
+    }
+    for (n, l) in f.limits.iter().enumerate() {
+        let (x, y) = (x + (SPAN + 24.) * n as f32, 146.);
+        let Some(l) = l else {
+            c.text(if n == 0 { "5 h limit not known" } else { "Week limit not known" }, x, y, SPAN, 12., REG, DIM, false);
+            continue;
+        };
+        let left = l.left();
+        let color = if left.is_some_and(|v| v <= 15.) { signal(100., 1., 2., INK) } else { INK };
+        let name = l.name();
+        c.text(&name, x, y, 50., 12.5, BOLD, INK, false);
+        c.text(&l.share(), x + c.measure(&name, 12.5, BOLD) + 7., y, 90., 12.5, BOLD, color, false);
+        c.right(&l.reset_time(), x + SPAN, y, 128., 12., REG, DIM);
+        c.bar(x + 2., y + 17., SPAN - 3., left.unwrap_or(0.) as f32 / 100., if color == INK { ACCENT } else { color }, false);
+    }
+}
+/// The mark of Codex or Claude, as on the taskbar.
+fn mark(c: &Canvas, maker: usize, x: f32, y: f32, px: f32, color: u32) {
+    let picture = if maker == 0 { mixer::codex() } else { mixer::claude() };
     if picture.is_some() {
         c.art(picture, (x - px / 2.).round(), (y - px / 2.).round(), px)
-    } else if page == CLAUDE {
+    } else if maker == 1 {
         c.spark(x, y, px, color)
     } else {
-        c.icon(icon, x, y, px, color)
+        c.icon("\u{e99a}", x, y, px, color)
     }
 }
 fn compact(c: &Canvas, m: &Model, now: Instant) {
@@ -1335,12 +1346,12 @@ fn compact(c: &Canvas, m: &Model, now: Instant) {
         c.bar(x + 70., 18., COUNT - 88., m.timer.left(now) as f32 / m.timer.seconds.max(1) as f32, ACCENT, false);
     }
     if m.event.is_none() {
-        for (n, (page, tokens)) in m.at_work().enumerate() {
+        for (n, (maker, tokens)) in m.at_work().enumerate() {
             let x = if m.track.title.is_empty() { IDLE } else { SONG } - 2. + WORK * n as f32;
             c.rect(x, 8., 1., 20., 0.5, FAINT);
-            mark(c, page, OPENAI, x + 16., 18., 14., MINT);
+            mark(c, maker, x + 16., 18., 14., MINT);
             let tokens = if tokens > 0 { count(tokens) } else { "Active".into() };
-            c.text(TABS[page].1, x + 27., 18., 50., 12., BOLD, INK, false);
+            c.text(MAKERS[maker], x + 27., 18., 50., 12., BOLD, INK, false);
             c.right(&tokens, x + WORK - 12., 18., 62., 12., BOLD, DIM);
         }
     }
@@ -1722,7 +1733,7 @@ fn render_fixtures() {
                 crate::glass::preview(dark, true);
                 for page in 0..TABS.len() {
                     v.page = page;
-                    v.hover = [Hit::Slot(5), Hit::Tab(0), Hit::Slot(0), Hit::Set(15), Hit::Slot(3), Hit::None, Hit::None][page];
+                    v.hover = [Hit::Slot(5), Hit::Tab(0), Hit::Slot(0), Hit::Set(15), Hit::Slot(3), Hit::None][page];
                     let c = paint.surface(WIDTH, HEIGHT, 1.5).unwrap();
                     c.pill(WIDTH, HEIGHT);
                     v.panel(&c, &m, now);
