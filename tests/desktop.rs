@@ -111,10 +111,10 @@ fn desktop() {
             let expanded = visible();
             println!("Hover {expanded:?}");
             let (h, open) = expanded.into_iter().find(|(h, _)| *h == hwnd).unwrap();
-            assert!(open.right - open.left >= 1130 && open.bottom - open.top >= 220);
-            let scale = (open.right - open.left) as f32 / 1140.;
+            assert!(open.right - open.left >= 674 && open.bottom - open.top >= 220);
+            let scale = (open.right - open.left) as f32 / 684.;
             for tab in [1, 2, 3, 4, 5, 0] {
-                let x = ((110 + 112 * tab) as f32 * scale) as isize;
+                let x = ((77 + 46 * tab) as f32 * scale) as isize;
                 let y = (22. * scale) as isize;
                 for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
                     PostMessageW(Some(h), message, WPARAM(0), LPARAM((y << 16) + x)).unwrap();

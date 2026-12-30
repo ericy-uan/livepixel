@@ -219,11 +219,11 @@ function glyph(action){
 }
 function bandPoint(t){
     // Drawn shorter than it is: only the straight part in the middle gives way.
-    const mirror=t>.5,d=(mirror?1-t:t)*(2*152+48*Math.PI+996);
+    const mirror=t>.5,d=(mirror?1-t:t)*(2*152+48*Math.PI+540);
     let x,y,angle=0;
     if(d<152){x=24;y=4+d}
     else if(d<152+24*Math.PI){const a=(d-152)/48;x=72-48*Math.cos(a);y=156+48*Math.sin(a);angle=-a*180/Math.PI;}
-    else{x=72+(d-152-24*Math.PI)*312/996;y=204;angle=-90;}
+    else{x=72+(d-152-24*Math.PI)*312/540;y=204;angle=-90;}
     return [(mirror?456-x:x)*100/456,y*100/228,mirror?-angle:angle]
 }
 let ruler;
