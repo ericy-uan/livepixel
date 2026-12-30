@@ -9,6 +9,6 @@ license.workspace = true
 
 [dependencies]
 livepixel-core.workspace = true
-windows = { workspace = true, features = ["Win32_System_Performance"] }
+windows = { workspace = true, features = ["Win32_System_Performance", "Wdk_Graphics_Direct3D"] }
 windows-core.workspace = true
 windows-collections.workspace = true

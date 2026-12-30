@@ -199,6 +199,28 @@ impl Memory {
     }
 }
 
+/// Bytes nobody uses on the graphics card with the most memory of its own. The kernel says it at once,
+/// while the counters behind [`Memory`] take a fifth of a second to open.
+pub fn free() -> Option<u64> {
+    use windows::Wdk::Graphics::Direct3D::*;
+    let (luid, size) = largest()?;
+    let ask = |kind, part| {
+        let mut q = D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: luid, ..Default::default() };
+        q.Anonymous.QuerySegment.SegmentId = part;
+        unsafe { D3DKMTQueryStatistics(&raw mut q) }.is_ok().then_some(q.QueryResult)
+    };
+    let parts = unsafe { ask(D3DKMT_QUERYSTATISTICS_ADAPTER, 0)?.AdapterInformation.NbSegments };
+    let mut used = 0;
+    for part in 0..parts {
+        let s = unsafe { ask(D3DKMT_QUERYSTATISTICS_SEGMENT, part)?.SegmentInformation };
+        // The others are windows onto the memory of the computer.
+        if s.Aperture == 0 {
+            used += s.BytesResident;
+        }
+    }
+    Some(size.saturating_sub(used))
+}
+
 fn card() -> Option<(String, u64)> {
     largest().map(|(l, size)| (format!("luid_0x{:08x}_0x{:08x}", l.HighPart, l.LowPart), size))
 }
@@ -339,6 +361,23 @@ mod tests {
             taker(&mut all, name, luid, bytes);
         }
         assert_eq!(all, HashMap::from([(12, 520)]));
+    }
+
+    #[test]
+    fn the_kernel_and_the_counters_agree_on_what_is_free() {
+        // Other programs take and give back memory in between, so it is asked again a few times.
+        let mut m = Memory::default();
+        let Some((_, all)) = m.sample().filter(|_| m.sample().is_some_and(|(used, _)| used > 0)) else { return };
+        let near = (0..20).any(|_| {
+            let (used, _) = m.sample().unwrap();
+            let free = free().unwrap();
+            assert!(free <= all);
+            (all - used).abs_diff(free) < 64 << 20 || {
+                std::thread::sleep(Duration::from_millis(100));
+                false
+            }
+        });
+        assert!(near);
     }
 
     #[test]

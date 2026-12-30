@@ -134,9 +134,8 @@ impl Runner {
         if let Some(draft) = draft.filter(|d| d.is_file()) {
             run.args(["--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-model"]).arg(draft);
         }
-        let free = livepixel_platform::gpu::Memory::default().sample().map(|(used, all)| all.saturating_sub(used));
         // To measure what fits takes the runner another half a second.
-        run.args(if free.is_some_and(|b| b > ROOM) { ["--fit", "off", "--gpu-layers", "all"].as_slice() } else { &["--fit", "on"] });
+        run.args(if livepixel_platform::gpu::free().is_some_and(|b| b > ROOM) { ["--fit", "off", "--gpu-layers", "all"].as_slice() } else { &["--fit", "on"] });
         const NO_WINDOW: u32 = 0x0800_0000;
         let child = run.env("PATH", path).env("GGML_BACKEND_PATH", cuda.join("ggml-cuda.dll")).env("LLAMA_API_KEY", &key)
             .current_dir(&base).creation_flags(NO_WINDOW)
