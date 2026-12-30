@@ -185,7 +185,8 @@ fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
         ui.button(controls.cut_right(108.0), Some(g::ADD), "New chat", Kind::Normal, Act::ChatNew);
     }
     let model = st.chat.exchanges.last().map(|e| &e.model).filter(|m| !m.is_empty()).unwrap_or(&st.cfg.bar.ask_model);
-    let ready = st.cfg.bar.ask_web && crate::ask::context::needs_web(st.draft(Field::Search));
+    let before = st.chat.exchanges.last().map(|e| e.question.as_str());
+    let ready = st.cfg.bar.ask_web && crate::ask::context::needs_web(st.draft(Field::Search), before);
     let label = if st.chat.works() { "Working   ·   Esc stops".to_owned() }
         else if ready { "Will check live sources".to_string() }
         else if model.is_empty() { "On this PC".to_owned() }
@@ -354,7 +355,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
     if st.results.is_empty() {
         if can_ask(st) {
             let mut prompt = a.center(a.w, 68.0);
-            let lookup = st.cfg.bar.ask_web && crate::ask::context::needs_web(st.draft(Field::Search));
+            let lookup = st.cfg.bar.ask_web && crate::ask::context::needs_web(st.draft(Field::Search), None);
             let (icon, label) = if lookup { (Some(g::GLOBE), "Ask with live sources") } else { (None, "Ask on this PC") };
             ui.button(prompt.cut_top(36.0).center(198.0, 36.0), icon, label, Kind::Normal, Act::AskStart);
             let hint = if worth_asking(st) { "Sends after 1.5 s   ·   Press Enter to ask now" } else { "Press Enter for an answer" };

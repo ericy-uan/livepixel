@@ -1,7 +1,7 @@
 //! Bridge from the shared, on-device answer engine to the Windows shell thread.
 #[path = "../../../../src/answers.rs"]
 mod engine;
-pub use engine::{context, local_model::StartSession, shown, Cancel, Chat, Consent, Exchange, Generation, Mark, Part, Plan, Role};
+pub use engine::{context, local_model::StartSession, shown, Cancel, Chat, Consent, Exchange, Generation, Mark, Part, Plan};
 use crate::jobs::{Link, Msg};
 use livepixel_platform::util::thread;
 

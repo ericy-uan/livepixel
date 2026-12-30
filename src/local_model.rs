@@ -1,6 +1,6 @@
 //! The Start window and each in-flight request hold a lease. Listing installed
 //! models, opening Settings, or reading an old conversation never acquires one.
-use super::{check_model, choose, connect, metadata, request, Cancel, Part, Role, Said, CONTEXT};
+use super::{check_model, choose, connect, metadata, request, Cancel, Part, Said, CONTEXT};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, AtomicU8, Ordering::SeqCst}};
 use std::time::Duration;
@@ -148,24 +148,22 @@ impl Drop for Load {
 // dismissal harmless even when Ollama hasn't finished starting yet.
 #[allow(dead_code)] // Only Start preloads. Conversations loads on explicit send.
 pub struct StartSession {
-    #[allow(dead_code)]
-    pub role: Role,
     _lease: Arc<Mutex<Option<Lease>>>,
 }
 impl StartSession {
     #[allow(dead_code)]
-    pub fn open(wanted: String, role: Role) -> Self {
+    pub fn open(wanted: String) -> Self {
         let lease = Arc::new(Mutex::new(None));
         let window = Arc::downgrade(&lease);
         let _ = std::thread::Builder::new().name("LivePixel Start model".into()).spawn(move || {
             let Ok(tags) = metadata("/api/tags", None) else { return };
-            let Ok(model) = choose(&tags, &wanted, role) else { return };
+            let Ok(model) = choose(&tags, &wanted) else { return };
             if check_model(&model).is_err() { return }
             if let Some(active) = window.upgrade() {
                 *active.lock().unwrap() = Lease::acquire(&model, &tags).ok();
             }
         });
-        Self { role, _lease: lease }
+        Self { _lease: lease }
     }
 }
 

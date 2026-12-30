@@ -841,10 +841,6 @@ impl App {
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
-                if self.st.cfg.bar.ask && (self.st.chat.open || self.st.results.is_empty()) && crate::agent::wants(self.st.draft(f)) {
-                    // The model for it can load while the rest is typed.
-                    self.model_for(crate::ask::Role::Task);
-                }
                 if !self.st.chat.open {
                     (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
                     self.later(Tick::Files, 120);

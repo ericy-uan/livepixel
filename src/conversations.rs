@@ -49,7 +49,7 @@ impl Bridge {
             let window = h.0 as isize;
             std::thread::Builder::new().name("LivePixel models".into()).spawn(move || {
                 let event = match crate::answers::installed_models() {
-                    Ok(models) => json!({"event":"models","tasks":crate::answers::for_tasks(&models),"models":models}),
+                    Ok(models) => json!({"event":"models","models":models}),
                     Err(e) => json!({"event":"models","error":e}),
                 };
                 if tx.send(event).is_ok() {

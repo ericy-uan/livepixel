@@ -188,7 +188,7 @@ function modelPicker(){
     const options=[['','Automatic'],...names.map(name=>[name,name])];
     if(current&&!names.includes(current))options.push([current,current+(localModels?.models?' (unavailable)':'')]);
     let note=localModels?.error||(names.length?'Used in Start and Conversations. Refresh after installing another model in Ollama.':'No local chat models found. Install a model in Ollama, then refresh.');
-    if(!current && names.length)note=names[0]+' answers questions.'+(localModels.tasks?' '+localModels.tasks+' plans what you ask Start to do on this PC.':'')+' Refresh after installing a model in Ollama.';
+    if(!current && names.length)note=names[0]+' answers questions and does what you ask Start to do. Refresh after installing a model in Ollama.';
     if(discovering||!localModels)note='Looking for installed models on this PC…';
     return row('Answer model',escapeText(note),'<div style="display:flex;gap:6px;align-items:center;max-width:52%">'+
         select('prefs.aiModel',current,options,'Answer model')+iconButton('refreshModels','e72c','Refresh models',discovering)+'</div>');
@@ -209,7 +209,7 @@ function start(){
     group(pref('searchFirst','Search-first layout')+pref('winKey','Open with either Windows key','Win+Q and Win+S open it too.'))+
     '<h2>Answers</h2>'+group(pref('askAi','Answer when nothing matches','Start asks after 1.5 seconds. Press Enter to send now. Closing Start clears the view and keeps replies in Conversations.')+
     '<div id="modelPicker" style="display:contents">'+modelPicker()+'</div>'+
-    pref('aiWeb','Live search','Send short topics to Wikipedia or Google News. World headlines use BBC News. Weather uses Open-Meteo. Start shows a globe before a search. Type “web:” to look up a topic. Date and time always come from Windows.'))+
+    pref('aiWeb','Live search','Search DuckDuckGo for short topics and read the pages it finds. Wikipedia helps out, and news comes from Google News. World headlines use BBC News. Weather uses Open-Meteo. Start shows a globe before a search. Type “web:” to look up a topic. Date and time always come from Windows.'))+
     '<h2>Favourite apps</h2>'+pins('favourites')+'<p class="muted">By default Start uses the first six pins.</p>';
 }
 function capture(){

@@ -1822,7 +1822,10 @@ impl App {
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.st.chat.leave();
                 if self.st.cfg.bar.ask {
-                    self.model_for(Default::default());
+                    let wanted = self.st.cfg.bar.ask_model.clone();
+                    // Let go of an old one first. Two may not fit into memory together.
+                    self.st.model_session = None;
+                    self.st.model_session = Some(crate::ask::StartSession::open(wanted));
                 }
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
@@ -2249,16 +2252,6 @@ impl App {
         self.st.model_session = None;
         self.clear_chat();
     }
-    /// Have the model for this ready, and let go of the other one. They may not fit into memory together.
-    pub fn model_for(&mut self, role: crate::ask::Role) {
-        let wanted = &self.st.cfg.bar.ask_model;
-        if self.st.model_session.as_ref().is_some_and(|s| s.role == role || !wanted.trim().is_empty()) {
-            return;
-        }
-        let wanted = wanted.clone();
-        self.st.model_session = None;
-        self.st.model_session = Some(crate::ask::StartSession::open(wanted, role));
-    }
     /// A plan has come. It is shown and starts at once. The worker waits for this, because Start has to
     /// be small and has to know that it may lose the keyboard before the first window opens.
     fn run_plan(&mut self) {
@@ -2302,14 +2295,12 @@ impl App {
         let (n, messages) = self.st.chat.ask(q);
         let job = self.st.chat.generation(self.st.cfg.bar.ask_model.clone(), messages, self.st.cfg.bar.ask_web);
         if crate::agent::wants(q) {
-            self.model_for(crate::ask::Role::Task);
             let consent = crate::ask::Consent::default();
             self.st.chat.task = Some(consent.clone());
             let engine = self.st.cfg.search.engine;
             let apps = self.st.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
             crate::ask::act(&self.link, n, job, crate::agent::Job { consent, apps, front: self.before, search: Box::new(move |q| engine.url(q)) });
         } else {
-            self.model_for(crate::ask::Role::Answer);
             crate::ask::start(&self.link, n, job);
         }
         self.dirty |= topic::SEARCH | topic::VIEW;

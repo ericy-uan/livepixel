@@ -107,10 +107,14 @@ If nothing matches what you type, Start asks a language model on this computer t
 Install [Ollama](https://ollama.com) and a model:
 
 ```
-ollama pull qwen3.5:2b
+ollama pull gemma4:e4b
 ```
 
-LivePixel only connects to `127.0.0.1` and refuses models that Ollama runs in the cloud. The model loads when Start opens and leaves the memory when it closes. Choose the model, or turn answers off, in **LivePixel Settings → Start menu**.
+It suits a graphics card with 8 GB. Without it, LivePixel uses the first of `qwen3.5:9b`, `gpt-oss:20b`, `gemma4:e2b`, `qwen3.5:4b` and `gemma3:4b` that is installed.
+
+The model only runs on this computer: LivePixel connects to it at `127.0.0.1` and refuses models that Ollama runs in the cloud. For news, weather and facts about particular things, such as a product with a model number, Start looks on the web, reads the pages it finds and links them under the answer. Ask *show me the source* to have the last answer checked. Only a few words of the question go to DuckDuckGo, Wikipedia, Google News or Open-Meteo. Questions that look private are never sent, and **Live search** in the settings turns all of this off.
+
+The model loads when Start opens and leaves the memory when it closes. Choose the model, or turn answers off, in **LivePixel Settings → Start menu**.
 
 ## Let Start do things for you
 
@@ -120,13 +124,7 @@ It can open apps, folders, documents, web pages and Windows settings, search the
 
 Some things are always left to you, whatever the plan or the text on the screen says: deleting, sending, buying and paying, passwords, command lines, programs that run as administrator, and games. These limits are part of LivePixel, not of what the model is told. They go by names and shortcuts and cannot foresee everything, so keep an eye on the plan and press Esc if it goes the wrong way.
 
-For this, the automatic setting uses a larger model if it is installed. `gemma4:e4b` is quick and suits a graphics card with 8 GB:
-
-```
-ollama pull gemma4:e4b
-```
-
-Otherwise it uses `qwen3.5:9b`, `gpt-oss:20b`, `gemma4:e2b`, `qwen3.5:4b` or `gemma3:4b`, in this order. To compare models on a simulated PC, run this in `desktop`:
+To compare models on a simulated PC, run this in `desktop`:
 
 ```
 $env:LIVEPIXEL_MODELS = "gemma4:e4b,qwen3.5:9b"

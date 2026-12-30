@@ -15,22 +15,14 @@ use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 11434;
-const RECOMMENDED: &str = "qwen3.5:2b";
+const RECOMMENDED: &str = "gemma4:e4b";
 const ROLE: &str = "You answer inside a small Start menu on Windows. If the text is a word or term, define it. If it is a question, answer it. \
 For a simple fact, give ONLY the requested fact in one short sentence. No tangents or unsolicited details. Use plain text without Markdown. For news, give at most three short dated headlines. Answer in the language of the question. \
-Use the supplied clock and evidence. Limit answers to 100 words unless asked for more. \
+Use the supplied clock and evidence. If you are not sure of a fact, say so instead of guessing. Limit answers to 100 words unless asked for more. \
 For arithmetic, use the previous numeric result for follow-up calculations. Double-check basic sums.";
-/// Models for work on the computer, best first, as measured with `agent::tests`. The first two get as
-/// much right, but the first plans three times as fast.
-const FOR_TASKS: [&str; 6] = ["gemma4:e4b", "qwen3.5:9b", "gpt-oss:20b", "gemma4:e2b", "qwen3.5:4b", "gemma3:4b"];
-/// What a model is wanted for when none is chosen in the settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Role {
-    #[default]
-    Answer,
-    #[allow(dead_code)] // Only Start works on the computer.
-    Task,
-}
+/// Best first, as measured with `agent::tests`. The first two get as much right, but the first is three
+/// times as fast. One model does everything, so that none has to be loaded in between.
+const BEST: [&str; 6] = [RECOMMENDED, "qwen3.5:9b", "gpt-oss:20b", "gemma4:e2b", "qwen3.5:4b", "gemma3:4b"];
 /// The same everywhere, or Ollama would load a model again for another size.
 const CONTEXT: u32 = 8192;
 /// How much of the conversation the model gets to see again.
@@ -391,7 +383,7 @@ impl Generation {
     /// Ask the model for tasks for an object of this form. `None` if it was stopped.
     pub fn form(&self, lease: &mut Option<local_model::Lease>, messages: &[Value], form: &Value, mut emit: impl FnMut(Part)) -> Said<Option<(Value, String)>> {
         let tags = metadata("/api/tags", None)?;
-        let model = choose(&tags, &self.model, Role::Task)?;
+        let model = choose(&tags, &self.model)?;
         if lease.is_none() {
             check_model(&model)?;
             emit(Part::Model(model.clone()));
@@ -536,7 +528,7 @@ fn model_names(list: &Value) -> Vec<String> {
             names.push(name.to_owned());
         }
     }
-    names.sort_by_key(|n| (n != RECOMMENDED, n.to_lowercase()));
+    names.sort_by_key(|n| (BEST.iter().position(|b| b == n).unwrap_or(BEST.len()), n.to_lowercase()));
     names.dedup();
     names
 }
@@ -559,18 +551,10 @@ pub fn installed_models() -> Said<Vec<String>> {
     Ok(models)
 }
 
-/// Which of these does the work on the computer when none is chosen.
-#[allow(dead_code)] // Settings tells it.
-pub fn for_tasks(models: &[String]) -> Option<&'static str> {
-    FOR_TASKS.into_iter().find(|m| models.iter().any(|n| n == m))
-}
-fn choose(list: &Value, wanted: &str, role: Role) -> Said<String> {
+fn choose(list: &Value, wanted: &str) -> Said<String> {
     let wanted = wanted.trim();
     let models = model_names(list);
     if wanted.is_empty() {
-        if let Some(m) = for_tasks(&models).filter(|_| role == Role::Task) {
-            return Ok(m.to_string());
-        }
         return models.into_iter().next().ok_or_else(|| format!("No local model is installed. Run: ollama pull {RECOMMENDED}"));
     }
     models.into_iter().find(|n| n == wanted || n.strip_suffix(":latest") == Some(wanted))
@@ -578,7 +562,7 @@ fn choose(list: &Value, wanted: &str, role: Role) -> Said<String> {
 }
 fn chat_request(model: &str, messages: Vec<Value>) -> Value {
     let mut ask = json!({"model": model, "messages": messages, "stream": true, "logprobs": true, "keep_alive": local_model::KEEP_ALIVE, "options": {"num_ctx": CONTEXT, "num_predict": 900}});
-    if model.starts_with("qwen3.5:") || model.starts_with("lfm3:") {
+    if ["gemma4:", "qwen3.5:", "lfm3:"].iter().any(|m| model.starts_with(m)) {
         // Start needs the first visible word quickly. Bound the cache on laptop GPUs.
         ask["think"] = json!(false);
         ask["options"] = json!({"num_ctx": CONTEXT, "num_predict": 640, "temperature": 0.0, "presence_penalty": 0.0});
@@ -602,7 +586,7 @@ fn metadata(path: &str, body: Option<&Value>) -> Said<Value> {
 }
 fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let tags = metadata("/api/tags", None)?;
-    let model = choose(&tags, wanted, Role::Answer)?;
+    let model = choose(&tags, wanted)?;
     // Check the resolved model too. A local-looking alias can refer to a cloud model.
     check_model(&model)?;
     emit(Part::Model(model.clone()));
@@ -713,39 +697,32 @@ mod tests {
     #[test]
     fn inference_is_local_only() {
         let list = json!({"models": [{"name": "gpt-oss:120b-cloud"}, {"name": "big:latest", "remote_host": "https://ollama.com"}, {"name": "nomic-embed-text:latest"}, {"name": "llama3.2:latest"}]});
-        assert_eq!(choose(&list, "", Role::Answer).unwrap(), "llama3.2:latest");
-        assert_eq!(choose(&list, "llama3.2", Role::Answer).unwrap(), "llama3.2:latest");
+        assert_eq!(choose(&list, "").unwrap(), "llama3.2:latest");
+        assert_eq!(choose(&list, "llama3.2").unwrap(), "llama3.2:latest");
         for bad in ["big", "gpt-oss:120b-cloud", "missing"] {
-            assert!(choose(&list, bad, Role::Answer).is_err());
+            assert!(choose(&list, bad).is_err());
         }
-        assert!(choose(&json!({"models": []}), "", Role::Answer).is_err());
+        assert!(choose(&json!({"models": []}), "").is_err());
     }
     #[test]
     fn the_picker_excludes_non_chat_and_remote_models_and_keeps_automatic_stable() {
         let list = json!({"models":[{"name":"gemma3:4b"},{"name":"remote","remote_model":"provider"},
             {"name":"Embed:latest"},{"name":"other:cloud"},{"name":RECOMMENDED},{"name":"gemma3:4b"}]});
         assert_eq!(model_names(&list), [RECOMMENDED, "gemma3:4b"]);
-        assert_eq!(choose(&list, "", Role::Answer).unwrap(), RECOMMENDED);
-        assert_eq!(choose(&list, "gemma3:4b", Role::Answer).unwrap(), "gemma3:4b");
-        assert!(choose(&list, "Embed:latest", Role::Answer).is_err());
+        assert_eq!(choose(&list, "").unwrap(), RECOMMENDED);
+        assert_eq!(choose(&list, "gemma3:4b").unwrap(), "gemma3:4b");
+        assert!(choose(&list, "Embed:latest").is_err());
     }
     #[test]
-    fn automatic_prefers_qwen_35_2b_and_preserves_manual_choices() {
-        let names = ["qwen3.5:4b", "gemma3:270m", "lfm3:1.7b", "gemma3:1b", "qwen3.5:2b", "gemma3:4b"];
-        let list = json!({"models": names.map(|name| json!({"name":name}))});
-        assert_eq!(choose(&list, "", Role::Answer).unwrap(), "qwen3.5:2b");
-        for model in names {
-            assert_eq!(choose(&list, model, Role::Answer).unwrap(), model);
-        }
-    }
-    #[test]
-    fn tasks_get_the_model_that_plans_best_unless_one_is_chosen() {
+    fn automatic_takes_the_best_installed_model_and_preserves_manual_choices() {
         let list = |names: &[&str]| json!({"models": names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>()});
-        let all = list(&[RECOMMENDED, "gemma3:4b", "qwen3.5:4b", FOR_TASKS[0]]);
-        assert_eq!(choose(&all, "", Role::Task).unwrap(), FOR_TASKS[0]);
-        assert_eq!(choose(&all, "", Role::Answer).unwrap(), RECOMMENDED);
-        assert_eq!(choose(&all, "gemma3:4b", Role::Task).unwrap(), "gemma3:4b");
-        assert_eq!(choose(&list(&[RECOMMENDED]), "", Role::Task).unwrap(), RECOMMENDED);
+        let names = ["another:7b", "qwen3.5:4b", "qwen3.5:2b", RECOMMENDED, "gemma3:4b"];
+        assert_eq!(choose(&list(&names), "").unwrap(), RECOMMENDED);
+        assert_eq!(choose(&list(&names[..3]), "").unwrap(), "qwen3.5:4b");
+        assert_eq!(choose(&list(&["qwen3.5:2b"]), "").unwrap(), "qwen3.5:2b");
+        for model in names {
+            assert_eq!(choose(&list(&names), model).unwrap(), model);
+        }
     }
     #[test]
     fn a_plan_begins_with_the_panel_and_stops_with_it() {
@@ -770,7 +747,7 @@ mod tests {
         assert!(cancel.stopped(), "nothing goes on behind a closed panel");
     }
     #[test]
-    fn start_gives_qwen_a_small_context_and_skips_thinking() {
+    fn start_uses_a_small_context_and_skips_thinking() {
         let ask = chat_request(RECOMMENDED, vec![json!({"role":"user","content":"你好"})]);
         assert_eq!(ask["think"], false);
         assert_eq!(ask["stream"], true);
@@ -781,10 +758,10 @@ mod tests {
         assert!(chat_request("gemma3:270m", vec![]).get("think").is_none());
         assert!(chat_request("llama3.2:latest", vec![]).get("think").is_none());
         assert!(!runs_here(&json!({"remote_model":"some-remote-model"})));
-        assert!(choose(&json!({"models":[{"name":"test:CLOUD"}]}), "", Role::Answer).is_err());
+        assert!(choose(&json!({"models":[{"name":"test:CLOUD"}]}), "").is_err());
     }
     #[test]
-    #[ignore = "needs the installed Ollama and qwen3.5:2b on this PC"]
+    #[ignore = "needs the installed Ollama and gemma4:e4b on this PC"]
     fn installed_model_answers_in_start() {
         let mut chat = Chat::default();
         for (question, expected) in [("What is 17 times 13? Give only the number.", "221"), ("Now add 9. Give only the number.", "230"), ("法国的首都是哪里？只写城市名。", "巴黎")] {
@@ -841,6 +818,26 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "needs local models, sends made-up questions to public information providers"]
+    fn compare_answers() {
+        let models = std::env::var("LIVEPIXEL_MODELS").unwrap_or(RECOMMENDED.into());
+        for model in models.split(',') {
+            let mut chat = Chat::default();
+            for q in ["does the wheeltec c58a contain an onboard imu", "show me the web source for this", "How much video memory does the RTX 5070 laptop have?",
+                "Who won Euro 2024?", "What is entropy?", "A bat and a ball cost 1.10 together. The bat costs 1 more than the ball. What does the ball cost?",
+                "Is 3.11 bigger than 3.9 as a number?", "轮趣科技C58A有陀螺仪吗？", "Who is the mayor of Blarnwick-on-Sea?"] {
+                let (n, messages) = chat.ask(q);
+                let since = Instant::now();
+                if let Err(e) = answer(&chat.cancel.clone(), model, messages, true, since, |part| { chat.hear(n, part); }) { eprintln!("{e}"); }
+                chat.hear(n, Part::Done);
+                // Nobody types faster than this.
+                std::thread::sleep(Duration::from_secs(12));
+                let e = chat.exchanges.last().unwrap();
+                eprintln!("[{model}] {q}\n    {}\n    {:.1} s | {} | {} {:?}", shown(&e.answer).replace('\n', " / "), since.elapsed().as_secs_f32() - 12.0, e.timing.label(false), e.references.note, e.references.sources.iter().map(|s| &s.url).collect::<Vec<_>>());
+            }
+        }
+    }
+    #[test]
     fn streamed_token_records_handle_hidden_thinking_batches_and_the_final_stop() {
         let mut m = Meter::default();
         let t = Duration::from_millis;
@@ -872,7 +869,7 @@ mod tests {
         assert_eq!(t.first_ms, Some(123));
     }
     #[test]
-    #[ignore = "requires installed local Qwen and Gemma models"]
+    #[ignore = "requires the installed local models"]
     fn real_stream_counters_advance_before_the_final_measurement() {
         for model in [RECOMMENDED, "gemma3:4b"] {
             let mut chat = Chat::default();
