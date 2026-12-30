@@ -20,8 +20,9 @@ const ROLE: &str = "You answer inside a small Start menu on Windows. If the text
 For a simple fact, give ONLY the requested fact in one short sentence. No tangents or unsolicited details. Use plain text without Markdown. For news, give at most three short dated headlines. Answer in the language of the question. \
 Use the supplied clock and evidence. Limit answers to 100 words unless asked for more. \
 For arithmetic, use the previous numeric result for follow-up calculations. Double-check basic sums.";
-/// Models for work on the computer, best first, as measured with `agent::tests`.
-const FOR_TASKS: [&str; 4] = ["qwen3.5:9b", "gpt-oss:20b", "qwen3.5:4b", "gemma3:4b"];
+/// Models for work on the computer, best first, as measured with `agent::tests`. The first two get as
+/// much right, but the first plans three times as fast.
+const FOR_TASKS: [&str; 6] = ["gemma4:e4b", "qwen3.5:9b", "gpt-oss:20b", "gemma4:e2b", "qwen3.5:4b", "gemma3:4b"];
 /// What a model is wanted for when none is chosen in the settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Role {

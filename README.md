@@ -120,16 +120,16 @@ It can open apps, folders, documents, web pages and Windows settings, search the
 
 Some things are always left to you, whatever the plan or the text on the screen says: deleting, sending, buying and paying, passwords, command lines, programs that run as administrator, and games. These limits are part of LivePixel, not of what the model is told. They go by names and shortcuts and cannot foresee everything, so keep an eye on the plan and press Esc if it goes the wrong way.
 
-For this, the automatic setting uses a larger model if it is installed. `qwen3.5:9b` needs a graphics card with about 8 GB:
+For this, the automatic setting uses a larger model if it is installed. `gemma4:e4b` is quick and suits a graphics card with 8 GB:
 
 ```
-ollama pull qwen3.5:9b
+ollama pull gemma4:e4b
 ```
 
-Otherwise it uses `gpt-oss:20b`, `qwen3.5:4b` or `gemma3:4b`, in this order. To compare models on a simulated PC, run this in `desktop`:
+Otherwise it uses `qwen3.5:9b`, `gpt-oss:20b`, `gemma4:e2b`, `qwen3.5:4b` or `gemma3:4b`, in this order. To compare models on a simulated PC, run this in `desktop`:
 
 ```
-$env:LIVEPIXEL_MODELS = "qwen3.5:9b,qwen3.5:4b"
+$env:LIVEPIXEL_MODELS = "gemma4:e4b,qwen3.5:9b"
 cargo test -p livepixel-shell measure -- --ignored --nocapture
 ```
 
