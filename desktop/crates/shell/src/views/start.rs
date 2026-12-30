@@ -201,6 +201,57 @@ fn loading_label(percent: u8) -> String {
     if percent == 0 { "Loading model   ·   0%".into() }
     else { format!("Loading model   ·   ≈{percent}%") }
 }
+/// An answer. Steps of the assistant get an icon in place of the sign they are saved with. Returns the
+/// height, and only measures without a colour.
+fn flow(ui: &Ui, said: &str, r: Rect, color: Option<livepixel_core::color::Color>) -> f32 {
+    const COLUMN: f32 = 24.0;
+    let c = ui.c;
+    let step = |l: &str| {
+        let mark = l.chars().next()?;
+        let text = l[mark.len_utf8()..].strip_prefix("  ")?;
+        let (icon, col) = match mark {
+            '✓' => ("check", c.text),
+            '✕' => ("close", c.warn),
+            '●' => ("arrow", c.text),
+            '○' => ("\u{ecca}", c.faint),
+            _ => return None,
+        };
+        Some((icon, col, text.to_string()))
+    };
+    let (mut y, mut words) = (0.0, String::new());
+    let say = |words: &mut String, y: &mut f32| {
+        let text = std::mem::take(words);
+        let text = text.trim_end();
+        if !text.is_empty() {
+            *y += if *y > 0.0 { 8.0 } else { 0.0 };
+            if let Some(color) = color {
+                ui.para(text, rect(r.x, r.y + *y, r.w, r.h), 14.0, color);
+            }
+            *y += ui.p.height(text, 14.0, 400, r.w);
+        }
+    };
+    for l in said.lines() {
+        let Some((icon, col, text)) = step(l) else {
+            if !words.is_empty() || !l.trim().is_empty() {
+                words.push_str(l);
+                words.push('\n');
+            }
+            continue;
+        };
+        let first = !words.trim().is_empty();
+        say(&mut words, &mut y);
+        y += if first { 9.0 } else if y > 0.0 { 5.0 } else { 0.0 };
+        let h = ui.p.height(&text, 14.0, 400, r.w - COLUMN);
+        if color.is_some() {
+            let line = ui.p.height("X", 14.0, 400, r.w);
+            ui.p.cool(icon, rect(r.x, r.y + y, 16.0, line), 16.0, col);
+            ui.para(&text, rect(r.x + COLUMN, r.y + y, r.w - COLUMN, r.h), 14.0, if icon == "\u{ecca}" { c.dim } else { c.text });
+        }
+        y += h;
+    }
+    say(&mut words, &mut y);
+    y
+}
 struct ExchangeLayout {
     said: String,
     question: Rect,
@@ -225,7 +276,7 @@ fn exchange(ui: &Ui, i: usize, w: f32, threaded: bool) -> ExchangeLayout {
     let aw = if threaded { (ui.p.measure(&said, 14.0, 400) + 2.0 * INSET + 2.0).max(min_width).min(w * 0.84) } else { limit };
     let qh = ui.p.height(&e.question, 14.0, 400, qw - 2.0 * INSET).ceil() + 22.0;
     let links = if refs.sources.is_empty() && refs.note.is_empty() { 0.0 } else { 32.0 };
-    let ah = ui.p.height(&said, 14.0, 400, aw - 2.0 * INSET).ceil() + 49.0 + links;
+    let ah = flow(ui, &said, rect(0.0, 0.0, aw - 2.0 * INSET, f32::MAX), None).ceil() + 49.0 + links;
     let question = rect(w - qw - 2.0, 2.0, qw, qh);
     let reply = rect(2.0, qh + if threaded { 10.0 } else { -5.0 }, aw, ah);
     ExchangeLayout { said, question, reply, height: reply.bottom() + 2.0, waiting }
@@ -258,7 +309,7 @@ fn talk(ui: &mut Ui) {
         }
         ui.para(&e.question, q.inset(INSET, 11.0), 14.0, if threaded { c.text } else { c.dim });
         let bad = e.failed.is_some() && e.answer.is_empty();
-        ui.para(&item.said, r.inset(INSET, 11.0), 14.0, if bad { c.warn } else { c.text });
+        flow(ui, &item.said, r.inset(INSET, 11.0), Some(if bad { c.warn } else { c.text }));
         let refs = &e.references;
         let mut sources = rect(r.x + INSET, r.bottom() - 60.0, r.w - 2.0 * INSET, 24.0);
         if !refs.note.is_empty() {

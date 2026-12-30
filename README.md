@@ -122,7 +122,9 @@ Ask for something to be done, such as *Open Calculator, work out 48 times 25 and
 
 It can open apps, folders, documents, web pages and Windows settings, search the web, type, press keys, click, scroll, arrange and close windows, and control sound and music. It works through the names of the controls in a window, so it cannot use programs that do not give their controls names, such as most games.
 
-Some things are always left to you, whatever the plan or the text on the screen says: deleting, sending, buying and paying, passwords, command lines, programs that run as administrator, and games. These limits are part of LivePixel, not of what the model is told. They go by names and shortcuts and cannot foresee everything, so keep an eye on the plan and press Esc if it goes the wrong way.
+It also deletes files, sends messages, buys, signs in with a password you give it and runs commands, **without asking first**. A small model can misread a request or fall for text on a page or in a message, and much of this cannot be taken back. It is told to do these things only when your own request asks for them, but nothing enforces that. Watch the plan and press Esc if it goes the wrong way. A password for signing in goes only into a password box and is not shown in the plan, but the request that you typed is kept in Conversations like everything else you ask.
+
+Programs that run as administrator, system tools such as the registry editor, games, and shutting down or signing out are left to you. These limits are part of LivePixel, not of what the model is told.
 
 To compare models on a simulated PC, run this in `desktop`:
 

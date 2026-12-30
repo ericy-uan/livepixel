@@ -97,3 +97,5 @@ body.chatMode[data-backdrop="solid"]{background:#232323}
 .chatLoad::-webkit-progress-value{background:linear-gradient(90deg,color-mix(in srgb,currentColor 50%,transparent),currentColor);border-radius:4px;transition:width 100ms ease-out}
 .chatReply:has(.chatLoad:not([hidden])) .chatStats{display:none}
 @media(prefers-reduced-motion:reduce){.chatLoad::-webkit-progress-value{transition:none}}
+.stepRow{display:flex;align-items:flex-start;gap:8px;padding:3px 0;white-space:normal}
+.stepRow i{font-size:14px;margin-top:2px}

@@ -1,9 +1,9 @@
 //! Eyes and hands for the assistant in Start: it reads the controls of a window through UI
 //! Automation and works them, opens things and presses keys.
 //!
-//! The limits are here and not in what the model is told, because a small model forgets, and the
-//! text on the screen is written by strangers. Nothing here deletes, buys, sends, types into a
-//! password box or a command line, or touches a program that runs as administrator.
+//! At the user's wish it also deletes, sends, buys, types passwords and runs commands, without asking.
+//! What stays out is here and not in what the model is told, because a small model forgets: programs that
+//! run as administrator, the tools that change Windows itself, games, and ending the session.
 use crate::util::{file_stem, hwnd, id, process_path};
 use crate::{apps, files, util, wins};
 use std::collections::HashSet;
@@ -23,9 +23,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Every action there is. A plan with another one is turned down.
-pub const TOOLS: [&str; 22] = [
+pub const TOOLS: [&str; 23] = [
     "open_app", "focus_window", "close_window", "open_folder", "open_file", "open_settings", "open_url", "search_web",
-    "type_text", "press", "click", "scroll", "volume", "media", "minimize", "maximize", "restore", "snap_left",
+    "type_text", "type_password", "press", "click", "scroll", "volume", "media", "minimize", "maximize", "restore", "snap_left",
     "snap_right", "show_desktop", "look", "wait",
 ];
 
@@ -42,34 +42,20 @@ type Said<T> = std::result::Result<T, String>;
 fn words(s: &str) -> Vec<String> {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
-/// Buttons that cannot be taken back.
-fn final_button(label: &str) -> bool {
-    const WORDS: [&str; 21] = [
-        "send", "delete", "remove", "uninstall", "buy", "pay", "purchase", "checkout", "order", "subscribe", "donate", "transfer",
-        "erase", "reset", "wipe", "publish", "post", "submit", "discard",
-        "empty", "overwrite",
-    ];
-    const HAN: [&str; 14] = ["不保存", "覆盖", "发送", "删除", "移除", "卸载", "购买", "支付", "付款", "下单", "转账", "发布", "提交", "清空"];
-    let plain = label.to_lowercase().replace('’', "'");
-    ["don't save", "shut down", "restart now", "sign out", "log out"].iter().any(|w| plain.contains(w))
-        || words(label).iter().any(|w| WORDS.contains(&w.as_str()))
-        || HAN.iter().any(|w| label.contains(w))
+/// Buttons that end everything that is open, or Windows as it is.
+fn ends_session(label: &str) -> bool {
+    let plain = label.to_lowercase();
+    ["shut down", "restart now", "sign out", "log out", "reset this pc", "reset pc", "关机", "注销", "重置此电脑"].iter().any(|w| plain.contains(w))
 }
-/// A yes to such a question is as final as a button that says it.
-fn final_answer<'a>(label: &str, question: impl IntoIterator<Item = &'a str>) -> bool {
-    const YES: [&str; 11] = ["yes", "ok", "okay", "confirm", "continue", "yes to all", "apply", "是", "确定", "确认", "继续"];
-    let about = |t: &str| final_button(t) || words(t).iter().any(|w| ["replace", "permanently", "lose", "lost", "erased", "deleted", "payment"].contains(&w.as_str())) || t.contains("替换");
-    YES.contains(&words(label).join(" ").as_str()) && question.into_iter().any(about)
+/// These change Windows itself, and mostly run as administrator.
+fn system_tool(exe: &str) -> bool {
+    ["regedit", "mmc", "taskmgr", "consent", "credentialuibroker"].contains(&file_stem(exe).to_lowercase().as_str())
 }
-/// Whatever is typed there is carried out, or changes Windows itself.
-fn command_line(exe: &str) -> bool {
-    const NAMES: [&str; 18] = [
-        "windowsterminal", "openconsole", "conhost", "cmd", "powershell", "powershell_ise", "pwsh", "wt", "wsl", "bash", "mintty",
-        "alacritty", "wezterm-gui", "regedit", "mmc", "taskmgr", "consent", "credentialuibroker",
-    ];
+fn terminal(exe: &str) -> bool {
+    const NAMES: [&str; 11] = ["windowsterminal", "openconsole", "conhost", "cmd", "powershell", "pwsh", "wsl", "bash", "mintty", "alacritty", "wezterm-gui"];
     NAMES.contains(&file_stem(exe).to_lowercase().as_str())
 }
-/// Enter sends a message there.
+/// Enter sends a message there, so a new line within one needs Shift.
 fn messenger(exe: &str, title: &str) -> bool {
     const EXES: [&str; 14] = [
         "whatsapp", "weixin", "wechat", "discord", "telegram", "slack", "teams", "ms-teams", "outlook", "olk", "messenger", "signal", "skype",
@@ -259,9 +245,6 @@ fn chord(s: &str) -> Said<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
         });
     }
     let k = key(last).ok_or_else(|| format!("There is no key {last}."))?;
-    if k == VK_DELETE {
-        return Err("Deleting is left to you.".into());
-    }
     if k == VK_F4 && held.contains(&VK_MENU) {
         return Err("Use close_window to close a window.".into());
     }
@@ -270,7 +253,7 @@ fn chord(s: &str) -> Said<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
 /// The shell's own keyboard hook lets these through, see `keys`.
 const OURS: usize = 0x534d_4f4f;
 fn stroke(k: VIRTUAL_KEY, up: bool) -> INPUT {
-    let extended = matches!(k, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_INSERT);
+    let extended = matches!(k, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_INSERT | VK_DELETE);
     let mut flags = if up { KEYEVENTF_KEYUP } else { Default::default() };
     if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
@@ -505,6 +488,7 @@ impl Hands {
                 self.browse(&url)
             }
             "type_text" => self.write(&s.value),
+            "type_password" => self.password(v),
             "press" => self.press(v),
             "click" => self.click(v),
             "scroll" => self.scroll(!v.to_lowercase().contains("up")),
@@ -569,16 +553,12 @@ impl Hands {
         }
         let f = self.grab()?;
         let exe = self.exe(self.target);
-        if command_line(&exe) {
-            return Err("Command lines and system tools are left to you.".into());
+        if system_tool(&exe) {
+            return Err("System tools are left to you.".into());
         }
-        if text.trim_end().contains('\n') && messenger(&exe, &wins::title(f)) {
-            return Err("A line break could send the message, which is left to you.".into());
-        }
-        if unsafe { self.uia.GetFocusedElement().and_then(|e| e.CurrentIsPassword()) }.is_ok_and(|p| p.as_bool()) {
-            return Err("Passwords are left to you.".into());
-        }
-        let text = if messenger(&exe, &wins::title(f)) { text.trim_end() } else { text };
+        // One message stays one message.
+        let chat = messenger(&exe, &wins::title(f));
+        let text = if chat { text.trim_end() } else { text };
         for part in text.replace("\r\n", "\n").chars().collect::<Vec<_>>().chunks(12) {
             // Whoever switches to another window in the meantime does not get the rest typed there.
             if (self.stopped)() {
@@ -588,6 +568,7 @@ impl Hands {
             let mut keys = vec![];
             for c in part {
                 match c {
+                    '\n' if chat => keys.extend([stroke(VK_SHIFT, false), stroke(VK_RETURN, false), stroke(VK_RETURN, true), stroke(VK_SHIFT, true)]),
                     '\n' => keys.extend([stroke(VK_RETURN, false), stroke(VK_RETURN, true)]),
                     '\t' => keys.extend([stroke(VK_TAB, false), stroke(VK_TAB, true)]),
                     c => keys.extend(c.encode_utf16(&mut [0; 2]).iter().flat_map(|u| [letter(*u, false), letter(*u, true)])),
@@ -599,24 +580,39 @@ impl Hands {
         self.rest(250)?;
         Ok(format!("Typed into {}", self.called()))
     }
+    /// Only into a box that hides what is typed, wherever the cursor was.
+    fn password(&self, text: &str) -> Said<String> {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return Err("There is no password to type.".into());
+        }
+        self.grab()?;
+        if system_tool(&self.exe(self.target)) {
+            return Err("System tools are left to you.".into());
+        }
+        let hidden = |e: &IUIAutomationElement| unsafe { e.CurrentIsPassword() }.is_ok_and(|p| p.as_bool());
+        let all = self.controls();
+        let Some(c) = all.iter().find(|c| c.enabled && hidden(&c.e)) else {
+            return Err("There is no password box here.".into());
+        };
+        let _ = unsafe { c.e.SetFocus() };
+        self.rest(200)?;
+        if !unsafe { self.uia.GetFocusedElement() }.is_ok_and(|e| hidden(&e)) {
+            return Err("The password box could not be reached.".into());
+        }
+        self.write(text)?;
+        Ok("Typed the password into its box".into())
+    }
     fn press(&self, v: &str) -> Said<String> {
         let (held, k) = chord(v)?;
-        let f = self.grab()?;
-        let exe = self.exe(self.target);
-        if command_line(&exe) {
-            return Err("Command lines and system tools are left to you.".into());
-        }
-        if k == VK_RETURN && messenger(&exe, &wins::title(f)) {
-            return Err("Enter could send the message, which is left to you.".into());
-        }
-        if k == VIRTUAL_KEY(b'D' as u16) && held.contains(&VK_CONTROL) && file_stem(&exe).eq_ignore_ascii_case("explorer") {
-            return Err("Deleting is left to you.".into());
+        self.grab()?;
+        if system_tool(&self.exe(self.target)) {
+            return Err("System tools are left to you.".into());
         }
         // Enter and Space press whatever has the focus.
         if matches!(k, VK_RETURN | VK_SPACE) {
             if let Ok(e) = unsafe { self.uia.GetFocusedElement() } {
                 let button = unsafe { e.CurrentControlType() }.is_ok_and(|t| t == UIA_ButtonControlTypeId || t == UIA_HyperlinkControlTypeId);
-                if button && unsafe { e.CurrentName() }.is_ok_and(|n| final_button(&n.to_string())) {
+                if button && unsafe { e.CurrentName() }.is_ok_and(|n| ends_session(&n.to_string())) {
                     return Err("That button is left to you.".into());
                 }
             }
@@ -704,6 +700,13 @@ impl Hands {
         }
         let mut out = format!("Window: {} ({})\n", self.called(), file_stem(&self.exe(self.target)));
         let (mut lines, mut texts, mut seen) = (0, 0, HashSet::new());
+        if terminal(&self.exe(self.target)) {
+            // What a command has said is one long text, and the end of it matters.
+            if let Some(t) = self.printed() {
+                let t = t.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+                out += &format!("It says:\n{}\n", t.chars().skip(t.chars().count().saturating_sub(2400)).collect::<String>());
+            }
+        }
         for c in self.controls() {
             let text = c.kind == "text";
             // The buttons of the frame are known without being listed.
@@ -731,18 +734,24 @@ impl Hands {
         }
         out
     }
+    fn printed(&self) -> Option<String> {
+        unsafe {
+            let has = self.uia.CreatePropertyCondition(UIA_IsTextPatternAvailablePropertyId, &VARIANT::from(true)).ok()?;
+            let e = self.uia.ElementFromHandle(hwnd(self.target)).ok()?.FindFirst(TreeScope_Subtree, &has).ok()?;
+            let seen = e.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?.GetVisibleRanges().ok()?;
+            let part = |i| seen.GetElement(i).and_then(|r| r.GetText(8000)).map(|t| t.to_string()).ok();
+            Some((0..seen.Length().ok()?).filter_map(part).collect::<Vec<_>>().join("\n"))
+        }
+    }
     fn click(&self, wanted: &str) -> Said<String> {
         // The model may repeat a whole line of the list.
         let label = wanted.split_once('"').and_then(|(_, r)| r.split_once('"')).map_or(wanted, |(l, _)| l).trim();
         if label.is_empty() {
             return Err("Nothing to click was named.".into());
         }
-        if final_button(label) {
-            return Err(format!("{label} is left to you."));
-        }
         self.grab()?;
-        if command_line(&self.exe(self.target)) {
-            return Err("Command lines and system tools are left to you.".into());
+        if system_tool(&self.exe(self.target)) {
+            return Err("System tools are left to you.".into());
         }
         let mut all = self.controls();
         // Controls before plain text with the same words.
@@ -752,11 +761,8 @@ impl Hands {
             return Err(format!("There is no control called {label}. There are: {}.", near.join(", ")));
         };
         let c = &all[i];
-        if final_button(&c.name) {
+        if ends_session(&c.name) {
             return Err(format!("{} is left to you.", short(&c.name, 60)));
-        }
-        if final_answer(&c.name, all.iter().filter(|c| c.kind == "text").map(|c| c.name.as_str()).chain([self.called().as_str()])) {
-            return Err("The answer to this question is left to you.".into());
         }
         if !c.enabled {
             return Err(format!("{} cannot be used right now.", short(&c.name, 60)));
@@ -919,26 +925,25 @@ fn media(v: &str) -> Said<String> {
 mod tests {
     use super::*;
     #[test]
-    fn what_cannot_be_taken_back_is_left_to_the_user() {
-        for l in ["Send", "Delete file", "Buy now", "Place order", "Pay £4.99", "Uninstall", "发送", "确认支付", "Submit", "Don’t save", "Empty Recycle Bin", "不保存"] {
-            assert!(final_button(l), "{l}");
+    fn only_windows_itself_is_left_to_the_user() {
+        for l in ["Shut down", "Restart now", "Sign out", "Reset this PC"] {
+            assert!(ends_session(l), "{l}");
         }
-        for l in ["Seven", "Settings", "Sender name", "Next", "Save", "Orders of magnitude", "Bold", "Postcode"] {
-            assert!(!final_button(l), "{l}");
+        for l in ["Send", "Delete file", "Buy now", "Uninstall", "Yes", "Don’t save", "Reset", "Restart video", "Sign in"] {
+            assert!(!ends_session(l), "{l}");
         }
-        assert!(final_answer("Yes", ["Do you want to replace it?"]) && final_answer("确定", ["是否删除此文件？"]));
-        assert!(!final_answer("OK", ["Your file was saved."]) && !final_answer("Next", ["Delete?"]));
-        for k in ["Delete", "Shift+Delete", "Win+R", "Alt+F4", "Ctrl+", "Hyper+X", ""] {
-            assert!(k == "Ctrl+" || chord(k).is_err(), "{k}");
+        for k in ["Win+R", "Alt+F4", "Hyper+X", ""] {
+            assert!(chord(k).is_err(), "{k}");
         }
+        assert_eq!(chord("Delete").unwrap(), (vec![], VK_DELETE));
         assert_eq!(chord("Ctrl+Shift+s").unwrap(), (vec![VK_CONTROL, VK_SHIFT], VIRTUAL_KEY(b'S' as u16)));
         assert_eq!(chord("enter").unwrap(), (vec![], VK_RETURN));
         assert_eq!(chord("F5").unwrap().1, VK_F5);
     }
     #[test]
-    fn command_lines_and_messengers_are_known() {
-        assert!(command_line(r"C:\Windows\System32\cmd.exe") && command_line(r"C:\x\WindowsTerminal.exe") && command_line("pwsh.exe"));
-        assert!(!command_line(r"C:\Windows\notepad.exe"));
+    fn terminals_tools_and_messengers_are_known() {
+        assert!(terminal(r"C:\Windows\System32\cmd.exe") && terminal(r"C:\x\WindowsTerminal.exe") && !terminal("notepad.exe"));
+        assert!(system_tool(r"C:\Windows\regedit.exe") && system_tool("Taskmgr.exe") && !system_tool("pwsh.exe"));
         assert!(messenger(r"C:\x\Discord.exe", "general") && messenger("chrome.exe", "Inbox (3) - Gmail - Google Chrome"));
         assert!(messenger("WhatsApp.Root.exe", "x"));
         assert!(!messenger("notepad.exe", "Untitled - Notepad"));

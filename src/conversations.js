@@ -76,13 +76,26 @@ const conversations=(()=>{
         updateTurn(entry,t);
         return entry;
     }
+    // Steps that Start carried out are saved with a sign in front. Show an icon instead.
+    const stepIcons={'✓':'check','✕':'close','●':'arrow','○':'ecca'};
+    function says(box,text){
+        if(!/^[✓✕●○]  /m.test(text)){box.textContent=text;return}
+        box.replaceChildren(...text.split('\n').map(line=>{
+            const row=document.createElement('div'), icon=line.slice(1,3)==='  '&&stepIcons[line[0]];
+            if(!icon){row.textContent=line||'\u00a0';return row}
+            row.className='stepRow';
+            row.innerHTML=ic(icon)+'<span></span>';
+            row.querySelector('span').textContent=line.slice(3);
+            return row;
+        }));
+    }
     function updateTurn(entry,t){
         const progress=entry.querySelector('.chatLoad');
         progress.hidden=!(t.pending&&Number.isFinite(t.loading)&&t.loading<100);
         if(!progress.hidden)progress.value=t.loading;
-        entry.querySelector('.answerText').textContent=progress.hidden?
+        says(entry.querySelector('.answerText'),progress.hidden?
             (t.answer||t.failed||(t.pending?timing(t.timing,true):'Stopped.')):
-            'Loading model   ·   '+(t.loading?'≈':'')+t.loading+'%';
+            'Loading model   ·   '+(t.loading?'≈':'')+t.loading+'%');
         entry.querySelector('.chatStats span').textContent=t.answer?(t.model?t.model+'   ·   ':'')+timing(t.timing,t.pending):'';
         entry.querySelector('.copyChat').hidden=!t.answer;
         const sources=entry.querySelector('.chatSources');
