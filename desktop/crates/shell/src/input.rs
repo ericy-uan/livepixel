@@ -792,7 +792,14 @@ impl App {
         self.dirty |= topic::EDIT;
         self.edited(f);
     }
-    /// The text of a field is different now.
+    /// Is the pointer over the open panel?
+    pub fn pointed_at_panel(&self) -> bool {
+        let (x, y) = self.pointer();
+        self.screens.iter().any(|s| {
+            let (x, y) = s.point(x - s.m.x, y - s.m.y);
+            matches!(s.hit(&self.st, x, y), Some((slot, _)) if slot == Slot::Pop || matches!(slot, Slot::Bar(i) if self.panel().and_then(crate::overlay::panel_owner) == Some(i)))
+        })
+    }
     pub fn clear_countdown(&mut self) {
         self.cancel(Tick::Ask);
         self.st.countdown = Default::default();
@@ -830,9 +837,14 @@ impl App {
             self.later(Tick::Ask, (left.as_millis() as u64).clamp(1, 16));
         }
     }
+    /// The text of a field is different now.
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
+                if self.st.cfg.bar.ask && (self.st.chat.open || self.st.results.is_empty()) && crate::agent::wants(self.st.draft(f)) {
+                    // The model for it can load while the rest is typed.
+                    self.model_for(crate::ask::Role::Task);
+                }
                 if !self.st.chat.open {
                     (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
                     self.later(Tick::Files, 120);
@@ -868,6 +880,7 @@ impl App {
         let searching = start && !chatting && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
+            VK_ESCAPE if start && self.st.chat.works() => return self.act(Act::ChatStop, self.keyboard()),
             VK_ESCAPE if chatting && self.st.draft(Field::Search).is_empty() => return self.act(Act::SearchAgain, self.keyboard()),
             VK_RETURN if self.focus.is_none() && !menu && start => {
                 if self.st.cfg.bar.ask && (chatting || self.st.results.is_empty() && crate::views::start::can_ask(&self.st)) {

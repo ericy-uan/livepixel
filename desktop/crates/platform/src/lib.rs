@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod diskuse;
 pub mod files;
 pub mod gpu;
+pub mod hands;
 pub mod heat;
 pub mod image;
 pub mod keys;

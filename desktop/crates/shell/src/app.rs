@@ -66,6 +66,8 @@ pub enum Tick {
     Files,
     /// The typing paused at something nobody knows.
     Ask,
+    /// The assistant is done, and what it opened should be seen.
+    Worked,
     Towns,
     Rescan,
     Weather,
@@ -646,6 +648,15 @@ impl App {
                 }
             }
             Tick::Ask => self.advance_countdown(),
+            Tick::Worked => {
+                if self.st.acting && self.st.chat.waiting.is_none() {
+                    if self.pointed_at_panel() {
+                        self.after(Tick::Worked, 1000);
+                    } else {
+                        self.close(false);
+                    }
+                }
+            }
             Tick::Towns => {
                 let q = self.st.draft(Field::Town).trim().to_string();
                 if q.chars().count() >= 2 {
@@ -737,6 +748,9 @@ impl App {
                     return;
                 }
                 self.active = on;
+                if on && self.st.acting && self.st.chat.waiting.is_none() {
+                    self.worked();
+                }
                 if self.tray_menu.is_some() {
                     self.tray_foreground(false);
                     return;
@@ -749,7 +763,10 @@ impl App {
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
                 // What is in the middle of the screen is a window of its own, and stays next to the others.
                 if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(in_the_middle) {
-                    self.close(false);
+                    // The assistant brings other windows to the front, and what it does has to stay in view.
+                    if !(self.st.acting && self.panel() == Some(&What::Start)) {
+                        self.close(false);
+                    }
                 } else if !on {
                     if here(&self.shown.menu) {
                         self.close_menu();
@@ -1167,8 +1184,19 @@ impl App {
             Msg::Answer(n, part) => {
                 if st.chat.hear(n, part) {
                     self.dirty |= topic::SEARCH;
-                    if st.chat.waiting.is_none() && !st.draft(Field::Search).is_empty() {
-                        self.restart_countdown();
+                    if st.acting {
+                        // There are other buttons then.
+                        self.dirty |= topic::VIEW;
+                    }
+                    if st.chat.asks() {
+                        return self.run_plan();
+                    }
+                    if st.chat.waiting.is_none() {
+                        if st.acting {
+                            self.worked();
+                        } else if !st.draft(Field::Search).is_empty() {
+                            self.restart_countdown();
+                        }
                     }
                 }
             }
@@ -1793,7 +1821,9 @@ impl App {
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.st.chat.leave();
-                self.st.model_session = self.st.cfg.bar.ask.then(|| crate::ask::StartSession::open(self.st.cfg.bar.ask_model.clone()));
+                if self.st.cfg.bar.ask {
+                    self.model_for(Default::default());
+                }
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
                 if self.st.cfg.search.recent {
@@ -2219,8 +2249,49 @@ impl App {
         self.st.model_session = None;
         self.clear_chat();
     }
+    /// Have the model for this ready, and let go of the other one. They may not fit into memory together.
+    pub fn model_for(&mut self, role: crate::ask::Role) {
+        let wanted = &self.st.cfg.bar.ask_model;
+        if self.st.model_session.as_ref().is_some_and(|s| s.role == role || !wanted.trim().is_empty()) {
+            return;
+        }
+        let wanted = wanted.clone();
+        self.st.model_session = None;
+        self.st.model_session = Some(crate::ask::StartSession::open(wanted, role));
+    }
+    /// A plan has come. It is shown and starts at once. The worker waits for this, because Start has to
+    /// be small and has to know that it may lose the keyboard before the first window opens.
+    fn run_plan(&mut self) {
+        let Some(go) = self.st.chat.task.clone() else { return };
+        self.clear_countdown();
+        self.st.drafts.insert(Field::Search, TextBox::default());
+        self.st.acting = true;
+        self.set_field(None);
+        self.focus = None;
+        go.give();
+        self.dirty |= topic::SEARCH | topic::EDIT | topic::VIEW;
+    }
+    /// The assistant has finished or was stopped. If the user is here, Start goes on as usual. Otherwise
+    /// it shows the result for a moment and leaves, without taking the keyboard from what was opened.
+    pub fn worked(&mut self) {
+        if !self.st.acting {
+            return;
+        }
+        let front = wins::foreground();
+        if self.screens.iter().any(|s| s.input == front) {
+            self.st.acting = false;
+            self.cancel(Tick::Worked);
+            self.set_field(Some(Field::Search));
+            self.dirty |= topic::VIEW | topic::EDIT;
+        } else {
+            let plain = self.st.chat.exchanges.last().is_some_and(|e| e.failed.is_none() && e.answer.starts_with("Done.") && !e.answer.contains('✕'));
+            self.later(Tick::Worked, if plain { 4000 } else { 14_000 });
+        }
+    }
     pub fn clear_chat(&mut self) {
         self.clear_countdown();
+        self.st.acting = false;
+        self.cancel(Tick::Worked);
         self.st.chat.leave();
         self.st.drafts.insert(Field::Search, TextBox::default());
         (self.st.results, self.st.selected) = (vec![], 0);
@@ -2230,7 +2301,17 @@ impl App {
         self.st.chat.stop();
         let (n, messages) = self.st.chat.ask(q);
         let job = self.st.chat.generation(self.st.cfg.bar.ask_model.clone(), messages, self.st.cfg.bar.ask_web);
-        crate::ask::start(&self.link, n, job);
+        if crate::agent::wants(q) {
+            self.model_for(crate::ask::Role::Task);
+            let consent = crate::ask::Consent::default();
+            self.st.chat.task = Some(consent.clone());
+            let engine = self.st.cfg.search.engine;
+            let apps = self.st.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+            crate::ask::act(&self.link, n, job, crate::agent::Job { consent, apps, front: self.before, search: Box::new(move |q| engine.url(q)) });
+        } else {
+            self.model_for(crate::ask::Role::Answer);
+            crate::ask::start(&self.link, n, job);
+        }
         self.dirty |= topic::SEARCH | topic::VIEW;
     }
 

@@ -328,7 +328,7 @@ impl Page {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
                     let was = self.body.take();
                     // Follow a streamed answer only while the reader is at the end.
-                    let follow = matches!(w, What::Start) && cx.st.chat.open && cx.st.chat.exchanges.len() > 1
+                    let follow = matches!(w, What::Start) && cx.st.chat.open && (cx.st.chat.exchanges.len() > 1 || cx.st.acting)
                         && (swap || was.as_ref().is_none_or(|b| b.limit() - b.scroll < 4.0));
                     let mut b = Body::new(cx, &self.root, area, total)?;
                     if swap {

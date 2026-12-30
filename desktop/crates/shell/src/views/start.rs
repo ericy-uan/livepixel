@@ -41,7 +41,21 @@ fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
 }
 
+/// Small enough to see what the assistant does.
+const ACTING: (f32, f32) = (470.0, 300.0);
+/// A conversation with bubbles. While the assistant works, only its task is shown.
+fn threaded(st: &State) -> bool {
+    st.chat.open && !st.acting && st.chat.exchanges.len() > 1
+}
+fn in_view(st: &State) -> std::ops::Range<usize> {
+    let n = st.chat.exchanges.len();
+    if st.acting { n.saturating_sub(1)..n } else { 0..n }
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
+    if st.acting {
+        return (ACTING.0.min(ctx.w - 24.0), ACTING.1.min(ctx.h - 24.0));
+    }
     if st.chat.open {
         let (width, height): (f32, f32) = if st.chat.exchanges.len() > 1 { (704.0, 570.0) } else { (640.0, 370.0) };
         return (width.min(ctx.w - 24.0), height.min(ctx.h - 24.0));
@@ -88,7 +102,10 @@ pub fn draw(ui: &mut Ui) {
         ui.p.fill(area, super::radius(&What::Start, area.h), shade.alpha(extra));
     }
     let mut a = area.inset(PAD, PAD);
-    let threaded = st.chat.open && st.chat.exchanges.len() > 1;
+    if st.acting {
+        return conversation(ui, a, false);
+    }
+    let threaded = threaded(st);
     let mut field = if threaded { a.cut_bottom(48.0) } else { a.cut_top(48.0) };
     let hint = if st.chat.open { "Ask a follow-up" } else if st.cfg.bar.ask { "Search apps and settings, or ask anything" } else { "Search apps and Windows settings" };
     if st.chat.open {
@@ -155,23 +172,26 @@ fn conversation(ui: &mut Ui, mut a: Rect, threaded: bool) {
     } else {
         a.cut_bottom(10.0);
     }
-    ui.button(controls.cut_left(98.0), Some(g::BACK), "Search", Kind::Normal, Act::SearchAgain);
-    controls.cut_left(10.0);
+    if !st.chat.works() {
+        ui.button(controls.cut_left(98.0), Some(g::BACK), "Search", Kind::Normal, Act::SearchAgain);
+        controls.cut_left(10.0);
+    }
     if st.chat.waiting.is_some() {
         let stop = ui.button(controls.cut_right(72.0), None, "Stop", Kind::Normal, Act::ChatStop);
         if let Some(turn) = st.chat.exchanges.last() {
             stop.detail = st.chat.loading.map(loading_label).unwrap_or_else(|| turn.timing.label(true));
         }
-    } else {
+    } else if !st.acting {
         ui.button(controls.cut_right(108.0), Some(g::ADD), "New chat", Kind::Normal, Act::ChatNew);
     }
     let model = st.chat.exchanges.last().map(|e| &e.model).filter(|m| !m.is_empty()).unwrap_or(&st.cfg.bar.ask_model);
     let ready = st.cfg.bar.ask_web && crate::ask::context::needs_web(st.draft(Field::Search));
-    let label = if ready { "Will check live sources".to_string() }
+    let label = if st.chat.works() { "Working   ·   Esc stops".to_owned() }
+        else if ready { "Will check live sources".to_string() }
         else if model.is_empty() { "On this PC".to_owned() }
         else { format!("{model}   ·   On this PC") };
     ui.center(&label, controls.inset(6.0, 0.0), 12.0, 500, c.dim);
-    let height = (0..st.chat.exchanges.len()).map(|i| exchange(ui, i, a.w, threaded).height + GAP).sum::<f32>();
+    let height = in_view(st).map(|i| exchange(ui, i, a.w, threaded).height + GAP).sum::<f32>();
     ui.out.body = Some((a, height.max(a.h)));
 }
 const GAP: f32 = 12.0;
@@ -191,7 +211,7 @@ fn exchange(ui: &Ui, i: usize, w: f32, threaded: bool) -> ExchangeLayout {
     let chat = &ui.st.chat;
     let e = &chat.exchanges[i];
     let waiting = chat.waiting.is_some() && i + 1 == chat.exchanges.len();
-    let mut said = crate::ask::shown(&e.answer);
+    let mut said = e.plan.as_ref().map_or_else(|| crate::ask::shown(&e.answer), |p| p.text());
     if let Some(why) = &e.failed {
         said = if said.is_empty() { why.clone() } else { format!("{said}\n\n{why}") };
     } else if said.is_empty() {
@@ -222,8 +242,9 @@ fn talk(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let area = ui.p.area();
     let mut y = area.y;
-    let threaded = st.chat.exchanges.len() > 1;
-    for (i, e) in st.chat.exchanges.iter().enumerate() {
+    let threaded = threaded(st);
+    for i in in_view(st) {
+        let e = &st.chat.exchanges[i];
         let item = exchange(ui, i, area.w, threaded);
         let q = item.question.offset(area.x, y);
         let r = item.reply.offset(area.x, y);
@@ -277,6 +298,8 @@ fn talk(ui: &mut Ui) {
                 let fill = rect(track.x, track.y, track.w * f32::from(percent) / 100.0, track.h);
                 ui.p.fill_gradient(fill, 3.0, &[(0.0, c.text.alpha(0.5)), (1.0, c.text.alpha(0.92))], true);
             }
+        } else if e.plan.is_some() {
+            ui.text(&e.timing.label(false), rect(r.x + INSET, r.bottom() - 30.0, r.w - 2.0 * INSET, 22.0), 11.5, 400, c.dim);
         } else if !crate::ask::shown(&e.answer).is_empty() {
             let line = rect(r.x + INSET, r.bottom() - 30.0, r.w - 61.0, 22.0);
             ui.text(&e.timing.label(item.waiting), line, 11.5, 400, c.dim);

@@ -433,6 +433,8 @@ pub struct State {
     pub model_session: Option<crate::ask::StartSession>,
     pub chat: crate::ask::Chat,
     pub countdown: crate::ask::Countdown,
+    /// The assistant works in other windows, or has just done so. Start is small then and stays.
+    pub acting: bool,
 
     // The interface itself.
     pub tab: Tab,
@@ -525,6 +527,7 @@ impl State {
             model_session: None,
             chat: Default::default(),
             countdown: Default::default(),
+            acting: false,
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,

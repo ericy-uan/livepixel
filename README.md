@@ -102,9 +102,36 @@ Captures are saved at once. To crop or discard them first, turn on **Review befo
 
 ## Start menu answers
 
-If nothing matches what you type, Start asks a language model on this computer to define the term or answer the question. It asks when you pause, or at once when you press Enter. Type again to follow up. **Last conversation** brings it back until LivePixel closes.
+If nothing matches what you type, Start asks a language model on this computer to define the term or answer the question. It asks 1.5 seconds after you stop typing, or at once when you press Enter. Type again to follow up. **LivePixel Settings → Conversations** keeps what was said, encrypted for your Windows account.
 
-Install [Ollama](https://ollama.com) and a model, for example `ollama pull llama3.2`. LivePixel only connects to `127.0.0.1` and refuses models that Ollama runs in the cloud. Choose the model, or turn answers off, in **LivePixel Settings → Start menu**.
+Install [Ollama](https://ollama.com) and a model:
+
+```
+ollama pull qwen3.5:2b
+```
+
+LivePixel only connects to `127.0.0.1` and refuses models that Ollama runs in the cloud. The model loads when Start opens and leaves the memory when it closes. Choose the model, or turn answers off, in **LivePixel Settings → Start menu**.
+
+## Let Start do things for you
+
+Ask for something to be done, such as *Open Calculator, work out 48 times 25 and tell me the result* or *Set the volume to 30 and pause the music*. Start shows a short plan and begins at once. It ticks off what is done, looks at the window when it needs to, and tries another way if a step fails. **Stop**, Esc or closing Start ends it. Because Start also sends 1.5 seconds after you stop typing, finish the sentence before you pause.
+
+It can open apps, folders, documents, web pages and Windows settings, search the web, type, press keys, click, scroll, arrange and close windows, and control sound and music. It works through the names of the controls in a window, so it cannot use programs that do not give their controls names, such as most games.
+
+Some things are always left to you, whatever the plan or the text on the screen says: deleting, sending, buying and paying, passwords, command lines, programs that run as administrator, and games. These limits are part of LivePixel, not of what the model is told. They go by names and shortcuts and cannot foresee everything, so keep an eye on the plan and press Esc if it goes the wrong way.
+
+For this, the automatic setting uses a larger model if it is installed. `qwen3.5:9b` needs a graphics card with about 8 GB:
+
+```
+ollama pull qwen3.5:9b
+```
+
+Otherwise it uses `gpt-oss:20b`, `qwen3.5:4b` or `gemma3:4b`, in this order. To compare models on a simulated PC, run this in `desktop`:
+
+```
+$env:LIVEPIXEL_MODELS = "qwen3.5:9b,qwen3.5:4b"
+cargo test -p livepixel-shell measure -- --ignored --nocapture
+```
 
 ## Windows shortcuts
 

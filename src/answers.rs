@@ -20,6 +20,18 @@ const ROLE: &str = "You answer inside a small Start menu on Windows. If the text
 For a simple fact, give ONLY the requested fact in one short sentence. No tangents or unsolicited details. Use plain text without Markdown. For news, give at most three short dated headlines. Answer in the language of the question. \
 Use the supplied clock and evidence. Limit answers to 100 words unless asked for more. \
 For arithmetic, use the previous numeric result for follow-up calculations. Double-check basic sums.";
+/// Models for work on the computer, best first, as measured with `agent::tests`.
+const FOR_TASKS: [&str; 4] = ["qwen3.5:9b", "gpt-oss:20b", "qwen3.5:4b", "gemma3:4b"];
+/// What a model is wanted for when none is chosen in the settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Role {
+    #[default]
+    Answer,
+    #[allow(dead_code)] // Only Start works on the computer.
+    Task,
+}
+/// The same everywhere, or Ollama would load a model again for another size.
+const CONTEXT: u32 = 8192;
 /// How much of the conversation the model gets to see again.
 const REMEMBERED: usize = 8;
 
@@ -108,6 +120,40 @@ impl Meter {
     }
 }
 
+/// What the assistant is going to do on the computer, and how far it is.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Next,
+    Now,
+    Done,
+    Failed,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub say: String,
+    pub steps: Vec<(String, Mark)>,
+    /// It is being carried out.
+    pub running: bool,
+}
+impl Plan {
+    /// As it is shown and kept: only what has really happened gets a tick.
+    pub fn text(&self) -> String {
+        let mut out = self.say.trim().to_string();
+        for (i, (step, mark)) in self.steps.iter().enumerate() {
+            out.push_str(if i == 0 && !out.is_empty() { "\n\n" } else if i > 0 { "\n" } else { "" });
+            out.push_str(&match mark {
+                _ if !self.running => format!("{}.  {step}", i + 1),
+                Mark::Next => format!("○  {step}"),
+                Mark::Now => format!("●  {step}"),
+                Mark::Done => format!("✓  {step}"),
+                Mark::Failed => format!("✕  {step}"),
+            });
+        }
+        out
+    }
+}
+
 /// One question and what came of it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -118,6 +164,8 @@ pub struct Exchange {
     pub timing: Timing,
     pub model: String,
     pub references: context::References,
+    #[serde(skip)]
+    pub plan: Option<Plan>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Chat {
@@ -129,8 +177,24 @@ pub struct Chat {
     /// The number of the answer that is on its way.
     pub waiting: Option<u64>,
     pub loading: Option<u8>,
+    /// The answer on its way may turn into work on the computer.
+    pub task: Option<Consent>,
+}
+/// Start is ready for a plan to begin.
+#[derive(Clone, Default, Debug)]
+pub struct Consent(Arc<AtomicBool>);
+#[allow(dead_code)]
+impl Consent {
+    pub fn give(&self) {
+        self.0.store(true, SeqCst);
+    }
+    pub fn given(&self) -> bool {
+        self.0.load(SeqCst)
+    }
 }
 pub enum Part {
+    #[allow(dead_code)]
+    Plan(Plan),
     Loading(u8),
     Model(String),
     References(context::References),
@@ -146,6 +210,10 @@ impl Chat {
     /// A hidden Start window retains no message text. Explicitly submitted
     /// answers continue in the worker and can be opened from LivePixel.
     pub fn leave(&mut self) {
+        // Nothing works on the computer without the panel that shows it and can stop it.
+        if self.task.is_some() && self.waiting.is_some() {
+            self.cancel.stop();
+        }
         *self = Self::default();
     }
     pub fn generation(&mut self, model: String, messages: Vec<Value>, online: bool) -> Generation {
@@ -170,6 +238,7 @@ impl Chat {
             self.exchanges.remove(0);
         }
         self.loading = None;
+        self.task = None;
         self.cancel = Cancel::default();
         let n = NEXT.fetch_add(1, SeqCst) + 1;
         (self.open, self.waiting) = (true, Some(n));
@@ -191,7 +260,28 @@ impl Chat {
         self.loading = None;
         if self.waiting.take().is_some() {
             self.cancel.stop();
+            // Say what has been done until then.
+            if let Some(e) = self.exchanges.last_mut() {
+                if let Some(mut p) = e.plan.take().filter(|p| p.running) {
+                    p.steps.retain(|s| matches!(s.1, Mark::Done | Mark::Failed));
+                    p.say = "Stopped.".into();
+                    e.answer = p.text();
+                }
+            }
         }
+    }
+    /// A plan that has not begun.
+    #[allow(dead_code)]
+    pub fn asks(&self) -> bool {
+        self.waiting.is_some() && self.plan().is_some_and(|p| !p.running)
+    }
+    #[allow(dead_code)]
+    pub fn works(&self) -> bool {
+        self.waiting.is_some() && self.plan().is_some_and(|p| p.running)
+    }
+    #[allow(dead_code)]
+    pub fn plan(&self) -> Option<&Plan> {
+        self.exchanges.last()?.plan.as_ref()
     }
     /// True if it changed anything.
     pub fn hear(&mut self, n: u64, part: Part) -> bool {
@@ -201,13 +291,21 @@ impl Chat {
         let Some(e) = self.exchanges.last_mut() else { return false };
         match part {
             Part::Loading(p) => self.loading = (p < 100).then_some(p),
+            Part::Plan(p) => e.plan = Some(p),
             Part::Model(name) => e.model = name,
             Part::References(r) => e.references = r,
-            Part::Text(t) => e.answer.push_str(&t),
+            Part::Text(t) => {
+                if e.plan.is_none() {
+                    // It turned out to be a question. Its answer may finish without the panel.
+                    self.task = None;
+                }
+                e.answer.push_str(&t);
+            }
             Part::Measured(m) => e.timing = m,
             Part::Done => {
                 self.waiting = None;
                 self.loading = None;
+                e.plan = None;
                 if shown(&e.answer).is_empty() {
                     e.failed = Some("The model returned no answer.".into());
                 }
@@ -215,6 +313,7 @@ impl Chat {
             Part::Failed(why) => {
                 self.waiting = None;
                 self.loading = None;
+                e.plan = None;
                 e.failed = Some(why);
             }
         }
@@ -256,7 +355,7 @@ impl Cancel {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
-    fn stopped(&self) -> bool {
+    pub fn stopped(&self) -> bool {
         self.stopped.load(SeqCst)
     }
 }
@@ -271,6 +370,54 @@ pub struct Generation {
     messages: Vec<Value>,
     cancel: Cancel,
     since: Instant,
+}
+#[allow(dead_code)] // For work on the computer, which only Start does.
+impl Generation {
+    pub fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+    pub fn question(&self) -> &str {
+        self.messages.last().and_then(|v| v["content"].as_str()).unwrap_or_default()
+    }
+    /// What was said before the question.
+    pub fn earlier(&self) -> &[Value] {
+        &self.messages[1.min(self.messages.len())..self.messages.len().saturating_sub(1).max(1.min(self.messages.len()))]
+    }
+    /// Save something other than an answer of the model, such as what was done.
+    pub fn keep(&self, turn: &Exchange) -> bool {
+        history::Store::local().and_then(|store| store.append(&self.id, turn, self.first)).is_ok()
+    }
+    /// Ask the model for tasks for an object of this form. `None` if it was stopped.
+    pub fn form(&self, lease: &mut Option<local_model::Lease>, messages: &[Value], form: &Value, mut emit: impl FnMut(Part)) -> Said<Option<(Value, String)>> {
+        let tags = metadata("/api/tags", None)?;
+        let model = choose(&tags, &self.model, Role::Task)?;
+        if lease.is_none() {
+            check_model(&model)?;
+            emit(Part::Model(model.clone()));
+            *lease = Some(local_model::Lease::acquire(&model, &tags)?);
+        }
+        lease.as_ref().unwrap().wait(&self.cancel, &mut emit)?;
+        if self.cancel.stopped() {
+            return Ok(None);
+        }
+        let (mut text, mut timing) = (String::new(), Timing::default());
+        converse(&self.cancel, task_request(&model, messages, form), Instant::now(), |part| match part {
+            Part::Text(t) => text.push_str(&t),
+            Part::Measured(m) => {
+                timing = m;
+                emit(Part::Measured(m));
+            }
+            _ => {}
+        })?;
+        if self.cancel.stopped() {
+            return Ok(None);
+        }
+        let text = text.rsplit("</think>").next().unwrap_or_default();
+        let from = text.find('{').unwrap_or(0);
+        let to = text.rfind('}').map_or(text.len(), |i| i + 1).max(from);
+        let v = serde_json::from_str(&text[from..to]).map_err(|_| "The model gave no usable plan. Try other words.".to_string())?;
+        Ok(Some((v, model)))
+    }
 }
 impl Generation {
     pub fn run(self, mut emit: impl FnMut(Part)) {
@@ -411,21 +558,40 @@ pub fn installed_models() -> Said<Vec<String>> {
     Ok(models)
 }
 
-fn choose(list: &Value, wanted: &str) -> Said<String> {
+/// Which of these does the work on the computer when none is chosen.
+#[allow(dead_code)] // Settings tells it.
+pub fn for_tasks(models: &[String]) -> Option<&'static str> {
+    FOR_TASKS.into_iter().find(|m| models.iter().any(|n| n == m))
+}
+fn choose(list: &Value, wanted: &str, role: Role) -> Said<String> {
     let wanted = wanted.trim();
     let models = model_names(list);
     if wanted.is_empty() {
+        if let Some(m) = for_tasks(&models).filter(|_| role == Role::Task) {
+            return Ok(m.to_string());
+        }
         return models.into_iter().next().ok_or_else(|| format!("No local model is installed. Run: ollama pull {RECOMMENDED}"));
     }
     models.into_iter().find(|n| n == wanted || n.strip_suffix(":latest") == Some(wanted))
         .ok_or_else(|| format!("{wanted} is unavailable. Choose an installed local chat model in LivePixel Settings."))
 }
 fn chat_request(model: &str, messages: Vec<Value>) -> Value {
-    let mut ask = json!({"model": model, "messages": messages, "stream": true, "logprobs": true, "keep_alive": local_model::KEEP_ALIVE, "options": {"num_ctx": 4096, "num_predict": 900}});
+    let mut ask = json!({"model": model, "messages": messages, "stream": true, "logprobs": true, "keep_alive": local_model::KEEP_ALIVE, "options": {"num_ctx": CONTEXT, "num_predict": 900}});
     if model.starts_with("qwen3.5:") || model.starts_with("lfm3:") {
         // Start needs the first visible word quickly. Bound the cache on laptop GPUs.
         ask["think"] = json!(false);
-        ask["options"] = json!({"num_ctx": 4096, "num_predict": 640, "temperature": 0.0, "presence_penalty": 0.0});
+        ask["options"] = json!({"num_ctx": CONTEXT, "num_predict": 640, "temperature": 0.0, "presence_penalty": 0.0});
+    }
+    ask
+}
+#[allow(dead_code)]
+fn task_request(model: &str, messages: &[Value], form: &Value) -> Value {
+    let mut ask = json!({"model": model, "messages": messages, "stream": true, "logprobs": true, "format": form, "keep_alive": local_model::KEEP_ALIVE,
+        "options": {"num_ctx": CONTEXT, "num_predict": 900, "temperature": 0.0, "presence_penalty": 0.0}});
+    if model.starts_with("gpt-oss") {
+        ask["think"] = json!("low");
+    } else if !model.starts_with("gemma3") {
+        ask["think"] = json!(false);
     }
     ask
 }
@@ -435,7 +601,7 @@ fn metadata(path: &str, body: Option<&Value>) -> Said<Value> {
 }
 fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let tags = metadata("/api/tags", None)?;
-    let model = choose(&tags, wanted)?;
+    let model = choose(&tags, wanted, Role::Answer)?;
     // Check the resolved model too. A local-looking alias can refer to a cloud model.
     check_model(&model)?;
     emit(Part::Model(model.clone()));
@@ -447,7 +613,10 @@ fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool,
     if cancel.stopped() { return Ok(()); }
     context::prepare(&mut messages, online, cancel, |refs| emit(Part::References(refs)));
     if cancel.stopped() { return Ok(()); }
-    let mut ask = chat_request(&model, messages);
+    converse(cancel, chat_request(&model, messages), since, emit)
+}
+/// One request to a model that is ready, up to its last word.
+fn converse(cancel: &Cancel, mut ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let mut meter = Meter::default();
     let open = |body: &Value| {
         let stream = wake()?;
@@ -543,30 +712,61 @@ mod tests {
     #[test]
     fn inference_is_local_only() {
         let list = json!({"models": [{"name": "gpt-oss:120b-cloud"}, {"name": "big:latest", "remote_host": "https://ollama.com"}, {"name": "nomic-embed-text:latest"}, {"name": "llama3.2:latest"}]});
-        assert_eq!(choose(&list, "").unwrap(), "llama3.2:latest");
-        assert_eq!(choose(&list, "llama3.2").unwrap(), "llama3.2:latest");
+        assert_eq!(choose(&list, "", Role::Answer).unwrap(), "llama3.2:latest");
+        assert_eq!(choose(&list, "llama3.2", Role::Answer).unwrap(), "llama3.2:latest");
         for bad in ["big", "gpt-oss:120b-cloud", "missing"] {
-            assert!(choose(&list, bad).is_err());
+            assert!(choose(&list, bad, Role::Answer).is_err());
         }
-        assert!(choose(&json!({"models": []}), "").is_err());
+        assert!(choose(&json!({"models": []}), "", Role::Answer).is_err());
     }
     #[test]
     fn the_picker_excludes_non_chat_and_remote_models_and_keeps_automatic_stable() {
         let list = json!({"models":[{"name":"gemma3:4b"},{"name":"remote","remote_model":"provider"},
             {"name":"Embed:latest"},{"name":"other:cloud"},{"name":RECOMMENDED},{"name":"gemma3:4b"}]});
         assert_eq!(model_names(&list), [RECOMMENDED, "gemma3:4b"]);
-        assert_eq!(choose(&list, "").unwrap(), RECOMMENDED);
-        assert_eq!(choose(&list, "gemma3:4b").unwrap(), "gemma3:4b");
-        assert!(choose(&list, "Embed:latest").is_err());
+        assert_eq!(choose(&list, "", Role::Answer).unwrap(), RECOMMENDED);
+        assert_eq!(choose(&list, "gemma3:4b", Role::Answer).unwrap(), "gemma3:4b");
+        assert!(choose(&list, "Embed:latest", Role::Answer).is_err());
     }
     #[test]
     fn automatic_prefers_qwen_35_2b_and_preserves_manual_choices() {
         let names = ["qwen3.5:4b", "gemma3:270m", "lfm3:1.7b", "gemma3:1b", "qwen3.5:2b", "gemma3:4b"];
         let list = json!({"models": names.map(|name| json!({"name":name}))});
-        assert_eq!(choose(&list, "").unwrap(), "qwen3.5:2b");
+        assert_eq!(choose(&list, "", Role::Answer).unwrap(), "qwen3.5:2b");
         for model in names {
-            assert_eq!(choose(&list, model).unwrap(), model);
+            assert_eq!(choose(&list, model, Role::Answer).unwrap(), model);
         }
+    }
+    #[test]
+    fn tasks_get_the_model_that_plans_best_unless_one_is_chosen() {
+        let list = |names: &[&str]| json!({"models": names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>()});
+        let all = list(&[RECOMMENDED, "gemma3:4b", "qwen3.5:4b", FOR_TASKS[0]]);
+        assert_eq!(choose(&all, "", Role::Task).unwrap(), FOR_TASKS[0]);
+        assert_eq!(choose(&all, "", Role::Answer).unwrap(), RECOMMENDED);
+        assert_eq!(choose(&all, "gemma3:4b", Role::Task).unwrap(), "gemma3:4b");
+        assert_eq!(choose(&list(&[RECOMMENDED]), "", Role::Task).unwrap(), RECOMMENDED);
+    }
+    #[test]
+    fn a_plan_begins_with_the_panel_and_stops_with_it() {
+        let mut c = Chat::default();
+        let (n, _) = c.ask("Open Notepad");
+        let consent = Consent::default();
+        c.task = Some(consent.clone());
+        let plan = |running, mark| Plan { say: "I will open Notepad.".into(), steps: vec![("Open Notepad".into(), mark), ("Type “hi”".into(), Mark::Next)], running };
+        assert!(c.hear(n, Part::Plan(plan(false, Mark::Next))));
+        assert!(c.asks() && !c.works() && !consent.given());
+        assert_eq!(c.plan().unwrap().text(), "I will open Notepad.\n\n1.  Open Notepad\n2.  Type “hi”");
+        assert!(c.hear(n, Part::Plan(plan(true, Mark::Done))));
+        assert!(c.works());
+        let cancel = c.cancel.clone();
+        c.stop();
+        assert!(cancel.stopped());
+        assert_eq!(c.exchanges[0].answer, "Stopped.\n\n✓  Open Notepad", "what was not done is not claimed");
+        let (_, _) = c.ask("Open Paint");
+        c.task = Some(Consent::default());
+        let cancel = c.cancel.clone();
+        c.leave();
+        assert!(cancel.stopped(), "nothing goes on behind a closed panel");
     }
     #[test]
     fn start_gives_qwen_a_small_context_and_skips_thinking() {
@@ -574,13 +774,13 @@ mod tests {
         assert_eq!(ask["think"], false);
         assert_eq!(ask["stream"], true);
         assert_eq!(ask["logprobs"], true);
-        assert_eq!(ask["options"]["num_ctx"], 4096);
+        assert_eq!(ask["options"]["num_ctx"], CONTEXT);
         assert_eq!(ask["messages"][0]["content"], "你好");
         assert_eq!(chat_request("lfm3:1.7b", vec![])["think"], false);
         assert!(chat_request("gemma3:270m", vec![]).get("think").is_none());
         assert!(chat_request("llama3.2:latest", vec![]).get("think").is_none());
         assert!(!runs_here(&json!({"remote_model":"some-remote-model"})));
-        assert!(choose(&json!({"models":[{"name":"test:CLOUD"}]}), "").is_err());
+        assert!(choose(&json!({"models":[{"name":"test:CLOUD"}]}), "", Role::Answer).is_err());
     }
     #[test]
     #[ignore = "needs the installed Ollama and qwen3.5:2b on this PC"]

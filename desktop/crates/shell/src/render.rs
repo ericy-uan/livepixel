@@ -136,6 +136,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.field = Some(Field::Search);
             What::Start
         }
+        // The assistant at work.
+        "acting" => {
+            use crate::ask::{Consent, Mark, Part, Plan};
+            let (n, _) = st.chat.ask("Open Calculator, work out 48 times 25 and tell me the result");
+            st.chat.task = Some(Consent::default());
+            st.chat.hear(n, Part::Model("qwen3.5:4b".into()));
+            let steps = vec![("Open Calculator".into(), Mark::Done), ("Type “48*25=”".into(), Mark::Now), ("Look at the window and go on from there".into(), Mark::Next)];
+            st.chat.hear(n, Part::Plan(Plan { say: "I will work this out in Calculator and read the result.".into(), steps, running: true }));
+            st.chat.hear(n, Part::Measured(crate::ask::Exchange::default().timing));
+            st.acting = true;
+            What::Start
+        }
         "code" => What::Code,
         "update" | "updating" | "updated" | "stuck" => {
             st.update = new_version(name != "updated");

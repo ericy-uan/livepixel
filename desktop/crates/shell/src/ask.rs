@@ -1,13 +1,18 @@
 //! Bridge from the shared, on-device answer engine to the Windows shell thread.
 #[path = "../../../../src/answers.rs"]
 mod engine;
-pub use engine::{context, local_model::StartSession, shown, Chat, Part};
+pub use engine::{context, local_model::StartSession, shown, Cancel, Chat, Consent, Exchange, Generation, Mark, Part, Plan, Role};
 use crate::jobs::{Link, Msg};
 use livepixel_platform::util::thread;
 
-pub fn start(link: &Link, n: u64, job: engine::Generation) {
+pub fn start(link: &Link, n: u64, job: Generation) {
     let link = link.clone();
     thread("answer", move || job.run(|part| link.send(Msg::Answer(n, part))));
+}
+/// The same for something to do on this computer.
+pub fn act(link: &Link, n: u64, job: Generation, task: crate::agent::Job) {
+    let link = link.clone();
+    thread("assistant", move || crate::agent::run(task, job, |part| link.send(Msg::Answer(n, part))));
 }
 
 use livepixel_motion::Spring;

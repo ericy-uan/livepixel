@@ -182,7 +182,8 @@ impl App {
             }
             Act::ChatStop => {
                 self.st.chat.stop();
-                self.dirty |= topic::SEARCH;
+                self.worked();
+                self.dirty |= topic::SEARCH | topic::VIEW;
             }
             Act::TimerStop => {
                 self.st.timer = None;
