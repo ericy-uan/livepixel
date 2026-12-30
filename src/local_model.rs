@@ -1,9 +1,12 @@
 //! The Start window and each in-flight request hold a lease. Listing installed
 //! models, opening Settings, or reading an old conversation never acquires one.
+#[path = "text_runner.rs"]
+pub(super) mod text_runner;
 use super::{check_model, choose, connect, metadata, request, Cancel, Part, Said, CONTEXT};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, AtomicU8, Ordering::SeqCst}};
+use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst}};
 use std::time::Duration;
+use text_runner::Runner;
 use windows::Win32::{
     Foundation::CloseHandle,
     System::{Diagnostics::ToolHelp::*, Threading::*},
@@ -23,6 +26,10 @@ struct Load {
     percent: AtomicU8,
     owned: AtomicBool,
     ready: Mutex<Option<Said<()>>>,
+    /// How many questions wait for it.
+    waiting: AtomicUsize,
+    /// Loaded without Ollama.
+    runner: Mutex<Option<Arc<Runner>>>,
 }
 
 pub struct Lease(Arc<Load>);
@@ -34,7 +41,11 @@ fn resident(model: &str) -> bool {
 }
 
 impl Lease {
-    pub(super) fn acquire(model: &str, tags: &Value) -> Said<Self> {
+    pub(super) fn runner(&self) -> Option<Arc<Runner>> {
+        self.0.runner.lock().unwrap().clone()
+    }
+    /// `info`: what Ollama says about the model.
+    pub(super) fn acquire(model: &str, tags: &Value, info: Value) -> Said<Self> {
         let size = tags["models"].as_array().and_then(|list| list.iter().find(|m| m["name"] == model))
             .and_then(|m| m["size"].as_u64()).unwrap_or(0);
         let entry = {
@@ -44,7 +55,7 @@ impl Lease {
             if let Some(e) = existing {
                 drop(pool);
                 // The server can evict a model while Start is idle. Recheck on send.
-                if e.ready.lock().unwrap().is_none() || resident(model) {
+                if e.ready.lock().unwrap().is_none() || e.there() {
                     return Ok(Self(e));
                 }
                 let mut status = e.ready.lock().unwrap();
@@ -66,13 +77,26 @@ impl Lease {
         };
         let worker = entry.clone();
         std::thread::Builder::new().name("LivePixel model".into()).spawn(move || {
-            let result = worker.load();
+            let result = worker.load(&info);
             *worker.ready.lock().unwrap() = Some(result);
+            // A question that waits already goes through the instructions itself.
+            let runner = worker.runner.lock().unwrap().clone();
+            if let Some(r) = runner.filter(|_| worker.waiting.load(SeqCst) == 0 && Arc::strong_count(&worker) > 1) {
+                r.prime();
+            }
         }).map_err(|_| "Could not start the model loader.")?;
         Ok(Self(entry))
     }
 
     pub(super) fn wait(&self, cancel: &Cancel, mut emit: impl FnMut(Part)) -> Said<()> {
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        self.0.waiting.fetch_add(1, SeqCst);
+        let _waiting = Waiting(&self.0.waiting);
         let mut last = None;
         loop {
             if cancel.stopped() { return Ok(()) }
@@ -93,9 +117,24 @@ impl Lease {
 }
 
 impl Load {
-    fn load(self: &Arc<Self>) -> Said<()> {
+    /// Still in memory. A runner can end and Ollama can let go of a model while Start is idle.
+    fn there(&self) -> bool {
+        match &*self.runner.lock().unwrap() {
+            Some(r) => r.alive(),
+            None => resident(&self.model),
+        }
+    }
+    fn load(self: &Arc<Self>, info: &Value) -> Said<()> {
         let _gate = TRANSITION.lock().unwrap();
         if Arc::strong_count(self) == 1 || resident(&self.model) { return Ok(()) }
+        // An old one that ended by itself is gone by now.
+        *self.runner.lock().unwrap() = None;
+        let wanted = || Arc::strong_count(self) > 1;
+        if let Some(r) = Runner::start(&self.model, info, wanted, |bytes, size| { self.percent.fetch_max(estimate(bytes, size), SeqCst); }) {
+            *self.runner.lock().unwrap() = Some(Arc::new(r));
+            return Ok(());
+        }
+        if !wanted() { return Ok(()) }
         self.owned.store(true, SeqCst);
         let before = runners();
         let body = json!({"model":self.model,"messages":[],"stream":false,"keep_alive":KEEP_ALIVE,
@@ -158,9 +197,9 @@ impl StartSession {
         let _ = std::thread::Builder::new().name("LivePixel Start model".into()).spawn(move || {
             let Ok(tags) = metadata("/api/tags", None) else { return };
             let Ok(model) = choose(&tags, &wanted) else { return };
-            if check_model(&model).is_err() { return }
+            let Ok(info) = check_model(&model) else { return };
             if let Some(active) = window.upgrade() {
-                *active.lock().unwrap() = Lease::acquire(&model, &tags).ok();
+                *active.lock().unwrap() = Lease::acquire(&model, &tags, info).ok();
             }
         });
         Self { _lease: lease }

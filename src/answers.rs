@@ -1,4 +1,4 @@
-//! Inference runs through Ollama on loopback. Cloud-backed models are refused.
+//! Inference runs through Ollama, or the runner that comes with it, on loopback. Cloud-backed models are refused.
 //! Optional information lookups use fixed public providers in a separate module.
 #[path = "local_model.rs"]
 pub mod local_model;
@@ -13,6 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, Arc, Mutex};
 use std::time::{Duration, Instant};
+use local_model::text_runner::{self, Runner};
 
 const PORT: u16 = 11434;
 const RECOMMENDED: &str = "gemma4:e4b";
@@ -385,16 +386,17 @@ impl Generation {
         let tags = metadata("/api/tags", None)?;
         let model = choose(&tags, &self.model)?;
         if lease.is_none() {
-            check_model(&model)?;
+            let info = check_model(&model)?;
             emit(Part::Model(model.clone()));
-            *lease = Some(local_model::Lease::acquire(&model, &tags)?);
+            *lease = Some(local_model::Lease::acquire(&model, &tags, info)?);
         }
-        lease.as_ref().unwrap().wait(&self.cancel, &mut emit)?;
+        let ready = lease.as_ref().unwrap();
+        ready.wait(&self.cancel, &mut emit)?;
         if self.cancel.stopped() {
             return Ok(None);
         }
         let (mut text, mut timing) = (String::new(), Timing::default());
-        converse(&self.cancel, task_request(&model, messages, form), Instant::now(), |part| match part {
+        converse(&self.cancel, ready.runner().as_deref(), task_request(&model, messages, form), Instant::now(), |part| match part {
             Part::Text(t) => text.push_str(&t),
             Part::Measured(m) => {
                 timing = m;
@@ -484,14 +486,18 @@ fn wake() -> Said<TcpStream> {
     Err("Ollama did not start in time. Try again in a moment.".into())
 }
 /// HTTP/1.0, so the answer comes as it is and ends with the connection.
-fn request(mut s: TcpStream, path: &str, body: Option<&Value>) -> Said<BufReader<TcpStream>> {
+fn request(s: TcpStream, path: &str, body: Option<&Value>) -> Said<BufReader<TcpStream>> {
+    request_with(s, path, body, "")
+}
+fn request_with(mut s: TcpStream, path: &str, body: Option<&Value>, key: &str) -> Said<BufReader<TcpStream>> {
     let gone = |_| GONE.to_string();
     // Loading a big model takes a while before the first word.
     s.set_read_timeout(Some(Duration::from_secs(180))).map_err(gone)?;
     let body = body.map(Value::to_string);
+    let key = if key.is_empty() { String::new() } else { format!("Authorization: Bearer {key}\r\n") };
     let head = match &body {
-        Some(b) => format!("POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len()),
-        None => format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\n\r\n"),
+        Some(b) => format!("POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\nContent-Type: application/json\r\n{key}Content-Length: {}\r\n\r\n", b.len()),
+        None => format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\n{key}\r\n"),
     };
     s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.unwrap_or_default().as_bytes())).map_err(gone)?;
     let mut r = BufReader::new(s);
@@ -509,7 +515,7 @@ fn request(mut s: TcpStream, path: &str, body: Option<&Value>) -> Said<BufReader
     }
     let mut why = String::new();
     let _ = r.take(4096).read_to_string(&mut why);
-    let why = serde_json::from_str::<Value>(&why).ok().and_then(|v| v["error"].as_str().map(str::to_string));
+    let why = serde_json::from_str::<Value>(&why).ok().and_then(|v| v["error"].as_str().or(v["error"]["message"].as_str()).map(str::to_string));
     Err(why.unwrap_or("Ollama refused the question.".into()))
 }
 fn runs_here(model: &Value) -> bool {
@@ -533,7 +539,8 @@ fn model_names(list: &Value) -> Vec<String> {
     names
 }
 
-fn check_model(model: &str) -> Said<()> {
+/// What Ollama knows about it, if it may be used.
+fn check_model(model: &str) -> Said<Value> {
     let info = metadata("/api/show", Some(&json!({"model": model})))?;
     if !info.is_object() || !runs_here(&info) {
         return Err(format!("Choose a local model in LivePixel Settings. {model} cannot run locally."));
@@ -541,7 +548,7 @@ fn check_model(model: &str) -> Said<()> {
     if info["capabilities"].as_array().is_some_and(|caps| !caps.iter().any(|s| s == "completion")) {
         return Err(format!("{model} cannot answer questions. Choose a chat model in LivePixel Settings."));
     }
-    Ok(())
+    Ok(info)
 }
 
 #[allow(dead_code)] // Only Settings enumerates the picker.
@@ -588,12 +595,12 @@ fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool,
     let tags = metadata("/api/tags", None)?;
     let model = choose(&tags, wanted)?;
     // Check the resolved model too. A local-looking alias can refer to a cloud model.
-    check_model(&model)?;
+    let info = check_model(&model)?;
     emit(Part::Model(model.clone()));
     if cancel.stopped() {
         return Ok(());
     }
-    let lease = local_model::Lease::acquire(&model, &tags)?;
+    let lease = local_model::Lease::acquire(&model, &tags, info)?;
     // Loading is already running. Start network I/O immediately if a public
     // lookup is needed, while keeping all UI callbacks on this worker.
     let earlier = messages.iter().rev().skip(1).find(|m| m["role"] == "user")
@@ -611,7 +618,7 @@ fn answer(cancel: &Cancel, wanted: &str, mut messages: Vec<Value>, online: bool,
         context::prepare(&mut messages, online, cancel, |refs| emit(Part::References(refs)));
     }
     if cancel.stopped() { return Ok(()); }
-    converse(cancel, chat_request(&model, messages), since, emit)
+    converse(cancel, lease.runner().as_deref(), chat_request(&model, messages), since, emit)
 }
 fn prepare_while_loading(
     prepare: impl FnOnce(std::sync::mpsc::Sender<Part>) + Send,
@@ -630,13 +637,19 @@ fn prepare_while_loading(
     })
 }
 /// One request to a model that is ready, up to its last word.
-fn converse(cancel: &Cancel, mut ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
+fn converse(cancel: &Cancel, runner: Option<&Runner>, mut ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let mut meter = Meter::default();
     let open = |body: &Value| {
-        let stream = wake()?;
+        let stream = match runner {
+            Some(r) => r.connect().map_err(|_| GONE)?,
+            None => wake()?,
+        };
         *cancel.socket.lock().unwrap() = Some(stream.try_clone().map_err(|_| GONE)?);
         if cancel.stopped() { return Err(GONE.to_owned()) }
-        request(stream, "/api/chat", Some(body))
+        match runner {
+            Some(r) => r.ask(stream, body),
+            None => request(stream, "/api/chat", Some(body)),
+        }
     };
     struct Reset<'a>(&'a Cancel);
     impl Drop for Reset<'_> {
@@ -667,7 +680,8 @@ fn converse(cancel: &Cancel, mut ask: Value, since: Instant, mut emit: impl FnMu
         if r.read_line(&mut line).map_err(|_| GONE)? == 0 {
             return Err(GONE.into());
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let v = if runner.is_some() { text_runner::reply(&line) } else { serde_json::from_str(&line).ok() };
+        let Some(v) = v else { continue };
         if let Some(e) = v["error"].as_str() {
             return Err(e.into());
         }
