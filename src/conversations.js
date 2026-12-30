@@ -78,14 +78,16 @@ const conversations=(()=>{
             const refs=sources.references=t.references;
             sources.replaceChildren();
             if(refs?.note)sources.textContent=refs.note;
-            for(const source of (refs?.sources||[]).slice(0,3)){
+            const links=(refs?.sources||[]).slice(0,3);
+            for(const [index,source] of links.entries()){
                 const b=document.createElement('button');
                 b.className='sourceLink';
                 b.title=source.label+' · '+source.title;
                 b.setAttribute('aria-label',b.title);
                 b.dataset.source=source.url;
                 b.innerHTML=ic('e774')+'<span></span>';
-                b.querySelector('span').textContent=source.label==='Wikipedia'?source.title:source.label;
+                const duplicate=links.some((other,i)=>i!==index&&other.label===source.label);
+                b.querySelector('span').textContent=source.label==='Wikipedia'?source.title:source.label+(duplicate?' · '+(index+1):'');
                 sources.append(b);
             }
         }

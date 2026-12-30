@@ -47,6 +47,11 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         return (width.min(ctx.w - 24.0), height.min(ctx.h - 24.0));
     }
     if searching(st) {
+        if st.results.is_empty() && can_ask(st) {
+            // Keep the search field aligned with the first reply. Do not reserve
+            // room for an app list once the launcher has no matches.
+            return (640.0f32.min(ctx.w - 24.0), 164.0f32.min(ctx.h - 24.0));
+        }
         let list = (st.results.len().min(ROWS) as f32 * ROW).max(CARD + 3.0 * LINE);
         // Enough for any of them, so that it stays as it is while going through the list.
         let list = st.results.iter().take(ROWS).map(|h| CARD + h.more.len() as f32 * LINE).fold(list, f32::max);
@@ -233,9 +238,17 @@ fn talk(ui: &mut Ui) {
         } else if !refs.sources.is_empty() {
             let count = refs.sources.len().min(3);
             let max = (sources.w + 6.0) / count as f32 - 6.0;
-            for source in refs.sources.iter().take(count) {
+            for (index, source) in refs.sources.iter().take(count).enumerate() {
                 if !crate::ask::context::safe_link(&source.url) { continue }
-                let name = if source.label == "Wikipedia" { &source.title } else { &source.label };
+                let numbered;
+                let name = if source.label == "Wikipedia" {
+                    &source.title
+                } else if refs.sources.iter().filter(|s| s.label == source.label).count() > 1 {
+                    numbered = format!("{} · {}", source.label, index + 1);
+                    &numbered
+                } else {
+                    &source.label
+                };
                 let width = (ui.p.measure(name, 11.0, 500) + 34.0).min(max);
                 let chip = sources.cut_left(width);
                 sources.cut_left(6.0);

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 const PORT: u16 = 11434;
 const RECOMMENDED: &str = "qwen3.5:4b";
 const ROLE: &str = "You answer inside a small Start menu on Windows. If the text is a word or term, define it. If it is a question, answer it. \
-Begin with the answer itself. Use plain text without Markdown and at most 120 words unless asked for more. Answer in the language of the question. \
-Use the supplied clock and evidence. Give direct answers without filler or unsolicited caveats. \
+For a simple fact, give ONLY the requested fact in one short sentence. No tangents or unsolicited details. Use plain text without Markdown. For news, give at most three short dated headlines. Answer in the language of the question. \
+Use the supplied clock and evidence. Limit answers to 100 words unless asked for more. \
 For arithmetic, use the previous numeric result for follow-up calculations. Double-check basic sums.";
 /// How much of the conversation the model gets to see again.
 const REMEMBERED: usize = 8;
