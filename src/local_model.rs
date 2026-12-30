@@ -4,7 +4,7 @@
 pub(super) mod text_runner;
 use super::{check_model, choose, connect, metadata, request, Cancel, Part, Said, CONTEXT};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst}};
+use std::sync::{Arc, Condvar, Mutex, Weak, atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst}};
 use std::time::Duration;
 use text_runner::Runner;
 use windows::Win32::{
@@ -26,6 +26,8 @@ struct Load {
     percent: AtomicU8,
     owned: AtomicBool,
     ready: Mutex<Option<Said<()>>>,
+    /// Told as soon as it is.
+    done: Condvar,
     /// How many questions wait for it.
     waiting: AtomicUsize,
     /// Loaded without Ollama.
@@ -79,6 +81,7 @@ impl Lease {
         std::thread::Builder::new().name("LivePixel model".into()).spawn(move || {
             let result = worker.load(&info);
             *worker.ready.lock().unwrap() = Some(result);
+            worker.done.notify_all();
             // A question that waits already goes through the instructions itself.
             let runner = worker.runner.lock().unwrap().clone();
             if let Some(r) = runner.filter(|_| worker.waiting.load(SeqCst) == 0 && Arc::strong_count(&worker) > 1) {
@@ -111,7 +114,7 @@ impl Lease {
                 last = Some(percent);
                 emit(Part::Loading(percent));
             }
-            std::thread::sleep(CHECK);
+            let _ = self.0.done.wait_timeout_while(self.0.ready.lock().unwrap(), CHECK, |r| r.is_none());
         }
     }
 }
