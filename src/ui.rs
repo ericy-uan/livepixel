@@ -523,6 +523,15 @@ impl Hit {
     pub fn slider(self) -> bool {
         matches!(self, Self::Volume | Self::Seek | Self::Row(_))
     }
+    /// What it changes around the page, and what on the page.
+    fn parts(self) -> [Self; 2] {
+        match self {
+            Self::Slot(_) | Self::Tab(_) => [self, Self::None],
+            // A button on the page, with its name above.
+            Self::Output => [self; 2],
+            _ => [Self::None, self],
+        }
+    }
 }
 pub struct View {
     pub hwnd: HWND,
@@ -558,6 +567,8 @@ pub struct View {
     rolled: f32,
     /// The bubble of the quick actions could not be made, so it is painted.
     still: bool,
+    /// The quick actions it was painted with.
+    slots: Vec<String>,
 }
 /// The glass on its way: opening lands softly and hardly swings, closing never does.
 fn journey(open: bool, m: &Model) -> Option<Spring> {
@@ -618,6 +629,7 @@ impl View {
             title: None,
             rolled: 0.,
             still: false,
+            slots: vec![],
         }
     }
     pub fn monitor(&self) -> windows::Win32::Graphics::Gdi::HMONITOR {
@@ -812,11 +824,13 @@ impl View {
         let elapsed = now.duration_since(m.track_time).as_secs_f32();
         let rolled = |t: Option<(f32, f32)>| t.map_or(0., |(full, wide)| (crate::draw::title_offset(full, wide, elapsed) * scale).round());
         let rolls = active && now.duration_since(self.last_draw).as_millis() >= 48 && rolled(self.title) != self.rolled;
-        // A title passing by leaves everything around it as it is.
-        let around = fresh || lit || self.hover != hover || self.stamp != m.revision;
-        let redraw = around || rolls;
+        // The page and what is around it change for different reasons, and most often only the page does.
+        let ([_, was_on], [_, on]) = (self.hover.parts(), hover.parts());
+        let news = self.stamp != m.revision;
+        let around = self.opened && (fresh || lit || self.hover.parts()[0] != hover.parts()[0] || (news && self.slots != m.ring.slots));
+        let within = fresh || lit || news || rolls || was_on != on;
         self.hover = hover;
-        if redraw {
+        if around || within {
             let was = self.goal;
             let resized = anew || was.is_none_or(|g| g.2 != goal.2);
             if resized {
@@ -840,10 +854,19 @@ impl View {
                 self.stage = Stage::new(&self.back)
             }
             let mut frame = None;
-            if self.opened && around {
+            if around {
                 let Some(c) = paint.surface(self.w, self.h, scale) else { return false };
                 self.frame(&c, m, self.still);
                 frame = Some(c.lit(self.glow));
+                self.slots.clone_from(&m.ring.slots)
+            }
+            if !within {
+                if let (Some(s), Some(px)) = (&self.stage, &frame) {
+                    if s.frame(px).is_err() {
+                        self.lost()
+                    }
+                }
+                return self.keep_going(now, dt, m);
             }
             let Some(c) = paint.surface(self.w, self.h, scale) else { return false };
             // The bars move on a layer of their own, so what they need is laid down here.
@@ -888,11 +911,7 @@ impl View {
                     s.paint(&paper)
                 };
                 if done.is_err() {
-                    // The graphics device went away: all of it is made again.
-                    if let Some(g) = crate::backing::gfx() {
-                        g.recover();
-                    }
-                    self.stage = None
+                    self.lost()
                 }
             }
             if anew && !self.opened {
@@ -903,6 +922,18 @@ impl View {
             self.stamp = m.revision;
             self.look = look;
         }
+        self.keep_going(now, dt, m)
+    }
+    /// The graphics device went away: all of it is made again.
+    fn lost(&mut self) {
+        if let Some(g) = crate::backing::gfx() {
+            g.recover();
+        }
+        self.stage = None
+    }
+    /// What moves without being painted. True while something does.
+    fn keep_going(&mut self, now: Instant, dt: f32, m: &Model) -> bool {
+        let scale = self.screen.scale;
         let mut dancing = false;
         if let Some(s) = &mut self.stage {
             let music = m.prefs.bars && !m.track.title.is_empty();
@@ -1932,6 +1963,93 @@ fn cost_of_painting() {
             time("a look at the news", 200, || m.poll(Instant::now(), false));
             time("the mixer's list", 5, || drop(mixer::rows()));
         }
+        GdiplusShutdown(token);
+        OleUninitialize();
+    }
+}
+/// What the island costs while it is there: run as in `main`, but outside the screen.
+#[test]
+#[ignore = "Runs the island for half a minute"]
+fn cost_of_showing() {
+    unsafe {
+        use crate::cost::cycles;
+        use windows::Win32::{Graphics::GdiPlus::*, System::Ole::*, UI::WindowsAndMessaging::*};
+        std::env::set_var("LIVEPIXEL_TEST", "1");
+        assert!(shell::register());
+        OleInitialize(None).unwrap();
+        let mut token = 0;
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        assert_eq!(GdiplusStartup(&mut token, &input, std::ptr::null_mut()).0, 0);
+        assert!(crate::backing::start(), "live glass");
+        {
+            let paint = Painter::new();
+            const FAR: i32 = -20_000;
+            let mut v = View::new(shell::window(FAR, FAR).unwrap(), shell::Screen { center: FAR, top: FAR, scale: 1.5 });
+            let mut m = Model::new();
+            m.prefs = livepixel::Prefs { close_delay: 0, ..Default::default() };
+            crate::glass::apply(&m.prefs);
+            // What goes on in this computer stays out of it, but for the readings.
+            let (_media, none) = std::sync::mpsc::channel();
+            m.sys.updates = none;
+            let (_one, none) = std::sync::mpsc::channel();
+            let (_other, nothing) = std::sync::mpsc::channel();
+            m.activity = [none, nothing];
+            let (out, inside) = (POINT { x: FAR - 5000, y: FAR }, POINT { x: FAR, y: FAR + 45 });
+            let mut run = |name: &str, ms: u64, page: Option<usize>, song: &str, at: &dyn Fn(f32) -> POINT| {
+                m.track = Track { title: song.into(), artist: if song.is_empty() { "" } else { "Example artist" }.into(), playing: !song.is_empty(), position: 74., duration: 207., seek: true, ..Default::default() };
+                m.revision += 1;
+                for (count, secs) in [(false, 0.8), (true, 2.4)] {
+                    let (start, before) = (Instant::now(), cycles());
+                    let (mut worst, mut ticks) = (0f32, 0);
+                    while start.elapsed().as_secs_f32() < secs {
+                        let mut msg = MSG::default();
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&msg);
+                        }
+                        let now = Instant::now();
+                        let t = start.elapsed().as_secs_f32();
+                        m.poll(now, false);
+                        if !song.is_empty() {
+                            m.levels = std::array::from_fn(|i| 0.5 + 0.5 * (t * 7. + i as f32).sin())
+                        }
+                        v.update(now, at(t), &m, &paint);
+                        if let Some(p) = page {
+                            v.page = p
+                        }
+                        if !v.shown {
+                            let _ = ShowWindow(v.hwnd, SW_SHOWNOACTIVATE);
+                            v.raise();
+                            v.shown = true;
+                        }
+                        worst = worst.max(now.elapsed().as_secs_f32() * 1000.);
+                        ticks += 1;
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    let after = cycles();
+                    if count {
+                        let each = |i: usize| (after[i] - before[i]) as f64 / 1e6 / start.elapsed().as_secs_f64();
+                        println!("{name:<44}{:>8.1} M cycles a second{:>8.1} in all, slowest of {ticks} steps {worst:.1} ms", each(0), each(1));
+                    }
+                }
+            };
+            println!();
+            let long = "A rather long title that does not fit into its place at all, remastered";
+            run("small, clock", 80, None, "", &|_| out);
+            run("small, short title", 30, None, "Blue hour", &|_| out);
+            run("small, long title", 30, None, long, &|_| out);
+            run("open, music, short title", 20, Some(MUSIC), "Blue hour", &|_| inside);
+            run("open, music, long title", 20, Some(MUSIC), long, &|_| inside);
+            run("open, timer", 20, Some(TIMER), "", &|_| inside);
+            run("open, system", 20, Some(SYSTEM), "", &|_| inside);
+            run("open, AI", 20, Some(AI), "", &|_| inside);
+            // From one quick action to the next, ten a second.
+            let seats: Vec<_> = (0..8).map(|i| band((i as f32 + 0.5) / 8.)).map(|(x, y, _, _)| POINT { x: FAR + ((x - WIDTH / 2.) * 1.5) as i32, y: FAR + (y * 1.5) as i32 }).collect();
+            run("open, system, along the quick actions", 15, Some(SYSTEM), "", &|t| seats[(t * 10.) as usize % 8]);
+            run("opening and closing every half second", 15, None, "Blue hour", &|t| if (t * 2.) as usize % 2 == 0 { inside } else { out });
+            v.hide();
+            let _ = DestroyWindow(v.hwnd);
+        }
+        crate::backing::finish();
         GdiplusShutdown(token);
         OleUninitialize();
     }

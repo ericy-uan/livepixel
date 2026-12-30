@@ -8,16 +8,17 @@ extern "system" {
     fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> i32;
 }
 
+/// What this thread has used so far, and the whole program.
+pub fn cycles() -> [u64; 2] {
+    let (mut own, mut all) = (0, 0);
+    unsafe {
+        QueryThreadCycleTime(GetCurrentThread(), &mut own);
+        QueryProcessCycleTime(GetCurrentProcess(), &mut all);
+    }
+    [own, all]
+}
 /// Runs `f` `n` times. Prints millions of cycles for one run, on this thread and in the whole program, and how long it took.
 pub fn time(name: &str, n: u32, mut f: impl FnMut()) -> f64 {
-    let cycles = || {
-        let (mut own, mut all) = (0, 0);
-        unsafe {
-            QueryThreadCycleTime(GetCurrentThread(), &mut own);
-            QueryProcessCycleTime(GetCurrentProcess(), &mut all);
-        }
-        [own, all]
-    };
     let (at, before) = (Instant::now(), cycles());
     (0..n).for_each(|_| f());
     let after = cycles();

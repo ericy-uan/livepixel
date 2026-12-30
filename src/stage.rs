@@ -189,6 +189,10 @@ impl Stage {
         }
         p.bodies.last().map_or(Ok(()), |b| repaint(&b.ink, &paper.body))
     }
+    /// Only what stays from page to page.
+    pub fn frame(&self, px: &Pixels) -> Result<()> {
+        self.pages.last().and_then(|p| p.frame.as_ref()).map_or(Ok(()), |f| repaint(f, px))
+    }
     /// Send the bubble to quick action `i` of `n`, or away.
     pub fn choose(&mut self, want: Option<(usize, usize)>, scale: f32, motion: Motion) -> Result<()> {
         let Some(p) = self.pages.last_mut().filter(|p| p.frame.is_some()) else { return Ok(()) };
