@@ -804,6 +804,25 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "timing only, run with --release --ignored --nocapture"]
+    fn profile_passage_ranking() {
+        use std::{hint::black_box, time::Instant};
+        for n in [300, 1800, 9000] {
+            let html = (0..n).map(|i| format!("<p>LivePixel v30 reference manual section {i:05}. Compare load numbers for a local assistant.</p>")).collect::<String>();
+            let mut runs = vec![];
+            for _ in 0..7 {
+                let start = Instant::now();
+                let result = passages(black_box(&html), black_box("livepixel v30 reference manual"));
+                runs.push(start.elapsed().as_micros());
+                assert!(result.contains("00000") && result.contains("00001"));
+                assert!(!result.contains("00011"));
+            }
+            runs.sort();
+            println!("{n} lines / {} B: median {} us, range {}..{}", html.len(), runs[3], runs[0], runs[6]);
+        }
+    }
+
+    #[test]
     fn long_repeated_passages_keep_the_best_matches_in_page_order() {
         let long = format!("C58A {}", "测".repeat(450));
         let html = format!("<p>An IMU is a sensor</p><p>{long}</p><p>{long}</p><p>Another C58A result</p>");
