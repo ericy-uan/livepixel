@@ -18,6 +18,8 @@ use windows::{
     },
 };
 
+const PAUSE: Duration = Duration::from_millis(1500);
+
 pub struct Notification {
     pub sender: String,
     pub app: String,
@@ -39,7 +41,17 @@ fn watch(tx: &mpsc::Sender<Option<Notification>>, stop: &AtomicBool) -> Result<(
     }
     let listener = Listener::Current()?;
     let mut last = None;
-    while !stop.load(Ordering::Relaxed) && listener.GetAccessStatus()? == Access::Allowed {
+    // Windows unpacks its whole list for every look, 50 ms of work with 70 notifications in it. So look
+    // only when something was written.
+    let mut watch = livepixel_platform::notify::Watch::default();
+    while !stop.load(Ordering::Relaxed) {
+        if !watch.due() {
+            thread::sleep(PAUSE);
+            continue;
+        }
+        if listener.GetAccessStatus()? != Access::Allowed {
+            break;
+        }
         let items = listener
             .GetNotificationsAsync(NotificationKinds::Toast)?
             .join()?;
@@ -97,7 +109,7 @@ fn watch(tx: &mpsc::Sender<Option<Notification>>, stop: &AtomicBool) -> Result<(
             }
         }
         last = Some(stamp);
-        thread::sleep(Duration::from_millis(1500));
+        thread::sleep(PAUSE);
     }
     Ok(())
 }
@@ -155,6 +167,22 @@ pub fn activate(note: &Notification) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
+    /// See `cost_of_logs`.
+    #[test]
+    #[ignore = "Times the notifications of this computer"]
+    fn cost_of_notifications() {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+        let listener = Listener::Current().unwrap();
+        let all = || listener.GetNotificationsAsync(NotificationKinds::Toast).unwrap().join().unwrap();
+        println!("{} notifications", all().Size().unwrap());
+        crate::cost::time("notifications: the list", 5, || drop(all()));
+        let mut watch = livepixel_platform::notify::Watch::default();
+        crate::cost::time("notifications: is there anything new", 30, || { watch.due(); });
+        crate::cost::time("notifications: and the time of each", 5, || {
+            (&all()).into_iter().for_each(|n| drop(n.CreationTime()));
+        });
+    }
     #[test]
     fn notification_uses_os_sender() {
         assert_eq!(

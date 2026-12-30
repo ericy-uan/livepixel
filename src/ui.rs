@@ -1862,6 +1862,80 @@ fn render_fixtures() {
         OleUninitialize();
     }
 }
+/// What painting costs: see `cost_of_logs`.
+#[test]
+#[ignore = "Times the painting"]
+fn cost_of_painting() {
+    let super_time = time;
+    unsafe {
+        use crate::cost::time;
+        use windows::Win32::{Graphics::GdiPlus::*, System::Ole::*};
+        OleInitialize(None).unwrap();
+        let mut token = 0;
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        assert_eq!(GdiplusStartup(&mut token, &input, std::ptr::null_mut()).0, 0);
+        {
+            let paint = Painter::new();
+            let mut m = Model::new();
+            m.stats.sample();
+            let begin = Instant::now();
+            m.monitor.pretend((0..=300u32).map(|i| monitor::Moment { at: begin + Duration::from_millis(200) * i, load: [Some(0.3 + 0.2 * (i as f32 * 0.35).sin()), Some(0.2)], heat: [Some(66.), Some(52. + 14. * i as f32 / 300.)] }).collect());
+            crate::glass::preview(false, true);
+            let screen = shell::Screen { center: 0, top: 0, scale: 1.5 };
+            let mut v = View::new(HWND::default(), screen);
+            {
+                let c = paint.surface(IDLE, 36., 1.5).unwrap();
+                time("one text", 200, || c.text("37%", 20., 18., 60., 12.5, BOLD, INK, true));
+                time("one text to the right", 200, || c.right("37%", 80., 18., 60., 12.5, BOLD, INK));
+                time("one icon", 200, || c.icon("cpu", 120., 18., 14., DIM));
+                time("one line", 200, || c.line(166., 11., 166., 25., 0x5522374c, 1.));
+                time("one bar", 200, || c.bar(200., 18., 60., 0.4, ACCENT, false));
+                time("one lens", 200, || c.lens(200., 3., 60., 30., 13.));
+                time("one mark", 200, || mark(&c, 0, 150., 18., 14., MINT));
+                time("the time", 200, || drop(super_time()));
+                time("the day", 200, || drop(day()));
+                time("inset", 50, || c.inset());
+                time("the slice under the pointer", 50, || drop(section(3, 8)));
+            }
+            for title in ["", "Blue hour in the city"] {
+                m.track = Track { title: title.into(), artist: "Example".into(), playing: true, duration: 200., ..Default::default() };
+                let name = if title.is_empty() { "clock" } else { "song" };
+                let (w, h) = m.compact_size();
+                time(&format!("small, {name}: an empty surface"), 50, || drop(paint.surface(w, h, 1.5)));
+                time(&format!("small, {name}: painted"), 50, || compact(&paint.surface(w, h, 1.5).unwrap(), &m, Instant::now()));
+                for glow in [0., 0.78] {
+                    time(&format!("small, {name}: painted, glow {glow}"), 50, || {
+                        let c = paint.surface(w, h, 1.5).unwrap();
+                        compact(&c, &m, Instant::now());
+                        drop(piece(c.lit(glow), [0., 0., w + 1., h + 1.], 1.5))
+                    });
+                }
+            }
+            time("open: an empty surface", 50, || drop(paint.surface(WIDTH, HEIGHT, 1.5)));
+            time("open: its picture without a glow", 50, || drop(paint.surface(WIDTH, HEIGHT, 1.5).unwrap().lit(0.)));
+            for glow in [0., 0.78] {
+                time(&format!("open: the frame, glow {glow}"), 30, || {
+                    let c = paint.surface(WIDTH, HEIGHT, 1.5).unwrap();
+                    v.frame(&c, &m, false);
+                    drop(c.lit(glow))
+                });
+            }
+            for (page, tab) in TABS.iter().enumerate() {
+                v.page = page;
+                time(&format!("open: {}", tab.1), 30, || {
+                    let c = paint.surface(WIDTH, HEIGHT, 1.5).unwrap();
+                    c.shift(MIDDLE[0], 0.);
+                    v.middle(&c, &m, Instant::now());
+                    drop(piece(c.lit(0.), MIDDLE, 1.5))
+                });
+            }
+            time("a look at the news", 200, || m.poll(Instant::now(), false));
+            time("the mixer's list", 5, || drop(mixer::rows()));
+        }
+        GdiplusShutdown(token);
+        OleUninitialize();
+    }
+}
 /// 64 × 64, more teal than orange.
 #[cfg(test)]
 fn two_coloured_bmp() -> Vec<u8> {

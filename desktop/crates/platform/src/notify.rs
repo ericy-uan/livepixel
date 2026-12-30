@@ -57,6 +57,16 @@ fn stamp() -> Option<(Stamp, Option<Stamp>)> {
     Some((of(db.clone())?, of(db.with_extension("db-wal"))))
 }
 
+/// Says when Windows' list is worth a look, for others who only wait for something new.
+#[derive(Default)]
+pub struct Watch(Looks<(Stamp, Option<Stamp>)>);
+impl Watch {
+    /// Asked once every turn, right before the look.
+    pub fn due(&mut self) -> bool {
+        self.0.due(stamp())
+    }
+}
+
 /// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
 /// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
 /// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those

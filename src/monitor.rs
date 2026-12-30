@@ -223,6 +223,38 @@ mod tests {
         assert!(m.trail().len() >= unseen.len() + 5);
     }
     #[test]
+    #[ignore = "Times the readings of this computer"]
+    fn cost_of_readings() {
+        use crate::cost::time;
+        time("name of the graphics card", 3, gpu::find);
+        let mut cards = gpu::Sampler::default();
+        cards.sample();
+        time("graphics load", 20, || { cards.sample(); });
+        let mut memory = gpu::Memory::default();
+        memory.sample();
+        time("graphics memory", 20, || { memory.sample(); });
+        let (mut cpu, mut card) = (heat::Cpu::default(), heat::Gpu::default());
+        cpu.sample();
+        time("processor temperature", 20, || { cpu.sample(); });
+        card.sample();
+        time("graphics temperature", 20, || { card.sample(); });
+        let mut rest = stats::Sampler::default();
+        time("network", 20, || drop(rest.sample(false, false)));
+        time("network and disks", 5, || {
+            rest = stats::Sampler::default();
+            rest.sample(true, true);
+        });
+        let mut u = Usage::default();
+        time("processor and memory", 20, || { u.sample(); });
+        for by in [stats::By::Cpu, stats::By::Memory, stats::By::Network] {
+            time(&format!("programs by {by:?}"), 5, || drop(match by {
+                stats::By::Network => rest.top_network(6),
+                stats::By::Memory => rest.top_memory(6, &Default::default()).0,
+                _ => rest.top(6, by, &Default::default()),
+            }));
+        }
+    }
+    #[test]
     #[ignore = "Reads this computer"]
     fn live() {
         let m = Monitor::new();

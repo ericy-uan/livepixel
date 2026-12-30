@@ -531,6 +531,36 @@ mod tests {
         }
         f
     }
+    /// What every part of a look costs: `cargo test --release -p livepixel cost_ -- --ignored --nocapture --test-threads 1`.
+    #[test]
+    #[ignore = "Times the logs of this computer"]
+    fn cost_of_logs() {
+        use crate::cost::time;
+        for (name, root, depth, wanted, line) in [
+            ("Claude", home("CLAUDE_CONFIG_DIR", ".claude").join("projects"), 5, claude_line as fn(&str) -> bool, claude as fn(&mut Log, &mut Ledger, &mut Vec<Notice>, &Value)),
+            ("Codex", home("CODEX_HOME", ".codex").join("sessions"), 3, codex_line, codex),
+        ] {
+            let mut books = Books::default();
+            let mut files = vec![];
+            time(&format!("{name}: list the logs"), 20, || {
+                files.clear();
+                logs(&root, depth, epoch().saturating_sub((DAYS + 1) * 86400), &mut files)
+            });
+            files.sort_by_key(|f| std::cmp::Reverse(f.0));
+            time(&format!("{name}: read all of them"), 1, || books.read(&files, wanted, line));
+            time(&format!("{name}: look again"), 30, || books.read(&files, wanted, line));
+            time(&format!("{name}: uses"), 20, || drop(std::hint::black_box(books.ledger.uses())));
+            time(&format!("{name}: sums"), 20, || {
+                books.ledger.changed = true;
+                books.sums(&mut 0, &mut Feed::default())
+            });
+            let read = || claude_history().and_then(|f| fs::read_to_string(f).ok()).map_or(vec![], |s| claude_samples(&s));
+            let samples = read();
+            time(&format!("{name}: readings of the app"), 20, || drop(read()));
+            time(&format!("{name}: plan"), 20, || drop(plan(&books.ledger.uses(), &books.notices, &samples, epoch())));
+            time(&format!("{name}: tasks"), 20, || drop(books.tasks(&files, |_| true)));
+        }
+    }
     #[test]
     #[ignore = "Local Codex integration"]
     fn local_feed() {

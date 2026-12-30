@@ -9,6 +9,8 @@ mod candidates;
 mod caret;
 mod clock;
 mod coolicons;
+#[cfg(test)]
+mod cost;
 mod desktop;
 mod draw;
 mod editor;
