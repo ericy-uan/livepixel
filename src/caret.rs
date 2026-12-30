@@ -123,13 +123,19 @@ unsafe fn automation(uia: &IUIAutomation) -> Option<RECT> {
     let r = e.CurrentBoundingRectangle().ok()?;
     (r.bottom - r.top < 90).then_some(r).and_then(sound)
 }
+/// Is this a field for a password? Its letters must not be read, shown or remembered.
+unsafe fn secret(uia: &IUIAutomation) -> bool {
+    uia.GetFocusedElement().and_then(|e| e.CurrentIsPassword()).is_ok_and(|p| p.as_bool())
+}
+/// Where the caret is, and whether a password belongs there.
+type Found = (Option<RECT>, bool);
 type Ask = (isize, u64);
 #[derive(Default)]
 pub struct Finder {
-    line: Option<(Sender<Ask>, Receiver<(u64, Option<RECT>)>)>,
+    line: Option<(Sender<Ask>, Receiver<(u64, Found)>)>,
     asked: u64,
 }
-fn worker() -> (Sender<Ask>, Receiver<(u64, Option<RECT>)>) {
+fn worker() -> (Sender<Ask>, Receiver<(u64, Found)>) {
     let (tx, asks) = channel::<Ask>();
     let (answers, rx) = channel();
     std::thread::spawn(move || unsafe {
@@ -142,8 +148,9 @@ fn worker() -> (Sender<Ask>, Receiver<(u64, Option<RECT>)>) {
             while let Ok(newer) = asks.try_recv() {
                 ask = newer
             }
-            let found = accessible(HWND(ask.0 as _)).or_else(|| uia.as_ref().and_then(|u| automation(u)));
-            if answers.send((ask.1, found)).is_err() {
+            let secret = uia.as_ref().is_some_and(|u| secret(u));
+            let found = accessible(HWND(ask.0 as _)).or_else(|| uia.as_ref().filter(|_| !secret).and_then(|u| automation(u)));
+            if answers.send((ask.1, (found, secret))).is_err() {
                 break;
             }
         }
@@ -151,25 +158,23 @@ fn worker() -> (Sender<Ask>, Receiver<(u64, Option<RECT>)>) {
     (tx, rx)
 }
 impl Finder {
-    /// The caret in desktop pixels.
-    pub unsafe fn find(&mut self, g: &GUITHREADINFO) -> Option<RECT> {
-        if let Some(r) = classic(g) {
-            return Some(r);
-        }
+    /// The caret in desktop pixels, and whether this is a field for a password.
+    pub unsafe fn find(&mut self, g: &GUITHREADINFO) -> Found {
+        let own = classic(g);
         self.asked += 1;
         let (tx, rx) = self.line.get_or_insert_with(worker);
         if tx.send((g.hwndFocus.0 as isize, self.asked)).is_err() {
             self.line = None;
-            return None;
+            return (own, false);
         }
         let since = std::time::Instant::now();
         // Late answers to earlier questions come first.
         while let Ok((n, found)) = rx.recv_timeout(PATIENCE.saturating_sub(since.elapsed())) {
             if n == self.asked {
-                return found;
+                return (own.or(found.0), found.1);
             }
         }
-        None
+        (own, false)
     }
 }
 #[cfg(test)]

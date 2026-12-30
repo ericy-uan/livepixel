@@ -7,12 +7,16 @@ pub struct Typing {
     /// Letters not turned into words yet, with ' between syllables where somebody typed one.
     pub letters: String,
     /// Words picked for the beginning, each with the letters it stands for.
-    picked: Vec<(Candidate, String)>,
+    picked: Vec<(Candidate, String, bool)>,
     pub choices: Vec<Candidate>,
     /// The marked choice.
     pub at: usize,
     pub size: usize,
+    /// Not letters in words, but words that may come next.
+    pub ahead: bool,
 }
+/// The words of one choice, and whether it was not the first suggestion.
+pub type Picked = (Vec<(String, Vec<u16>)>, bool);
 /// Everything needed to find words.
 pub struct Tools<'a> {
     pub dict: &'a Dictionary,
@@ -23,7 +27,7 @@ pub struct Tools<'a> {
 }
 impl Typing {
     pub fn is_empty(&self) -> bool {
-        self.letters.is_empty() && self.picked.is_empty()
+        self.letters.is_empty() && self.picked.is_empty() && !self.ahead
     }
     pub fn clear(&mut self) {
         let size = self.size;
@@ -88,7 +92,16 @@ impl Typing {
             }
         }
     }
+    /// Words that may come next, before a letter is typed.
+    pub fn offer(&mut self, words: Vec<String>) {
+        self.clear();
+        self.ahead = !words.is_empty();
+        self.choices = words.into_iter().map(|text| Candidate { text, ..Default::default() }).collect()
+    }
     pub fn letter(&mut self, c: char, t: &Tools) {
+        if self.ahead {
+            self.clear()
+        }
         if plain(&self.letters).0.len() < LETTERS {
             self.letters.push(c);
             self.refresh(t)
@@ -104,7 +117,7 @@ impl Typing {
     /// Takes back a letter. At the beginning of the letters, the last picked word becomes letters again.
     pub fn back(&mut self, t: &Tools) {
         if self.letters.pop().is_none() || self.letters.is_empty() {
-            if let Some((_, letters)) = self.picked.pop() {
+            if let Some((_, letters, _)) = self.picked.pop() {
                 self.letters = letters
             }
         }
@@ -117,8 +130,11 @@ impl Typing {
     }
     /// Take a word. When letters are left over they stay, and the choices are for them.
     /// Otherwise this is the finished text with the words in it.
-    pub fn choose(&mut self, i: usize, t: &Tools) -> Option<(String, Vec<(String, Vec<u16>)>)> {
+    pub fn choose(&mut self, i: usize, t: &Tools) -> Option<(String, Vec<Picked>)> {
         let c = self.choices.get(i)?.clone();
+        let unusual = i > 0 && self.choices[0].used == c.used;
+        // Rather this short word than the long one that was suggested.
+        let shorter = i > 0 && !unusual;
         let (mut seen, mut end) = (0, self.letters.len());
         for (i, l) in self.letters.char_indices() {
             if l != '\'' {
@@ -130,21 +146,22 @@ impl Typing {
             }
         }
         let rest = self.letters.split_off(end);
-        self.picked.push((c, std::mem::replace(&mut self.letters, rest)));
+        self.picked.push((c, std::mem::replace(&mut self.letters, rest), unusual || shorter));
         if !self.letters.is_empty() {
             self.refresh(t);
             return None;
         }
-        let words = self.picked.iter().flat_map(|p| {
-            if p.0.words.is_empty() {
-                vec![(p.0.text.clone(), vec![])]
-            } else {
-                p.0.words.clone()
-            }
+        let words = self.picked.iter().map(|p| {
+            let words = if p.0.words.is_empty() { vec![(p.0.text.clone(), vec![])] } else { p.0.words.clone() };
+            (words, p.2)
         });
         let out = (self.done(), words.collect());
         self.clear();
         Some(out)
+    }
+    /// The words picked and the marked one, for text that ends before all letters are words.
+    pub fn marked(&self) -> Option<&Candidate> {
+        self.choices.get(self.at)
     }
     pub fn turn(&mut self, forward: bool) {
         let page = if forward { (self.page() + 1).min(self.pages() - 1) } else { self.page().saturating_sub(1) };

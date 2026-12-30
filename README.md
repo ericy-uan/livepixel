@@ -64,6 +64,8 @@ Caps Lock switches between English and Simplified Chinese. Everything works offl
 - Type whole sentences. LivePixel splits the letters into syllables and joins the likeliest words: `jintiantianqizhenhao` becomes 今天天气真好.
 - First letters are enough, alone or mixed: `nh`, `zhongg`, `zgrmjfj`. A syllable at the end may be unfinished, and slips such as `zhogn` are understood.
 - Pick a word for the first syllables and the rest stays. Backspace turns a picked word back into letters.
+- It learns. A word you choose moves up, words you put together by hand become one word, and it notes which word followed which. This stays on this computer, in a file only your Windows account can read. Nothing is learned from password fields, and Pinyin is off in them.
+- It can suggest the next word after each one. Switch this on in the settings.
 - `'` separates syllables: `xi'an` is 西安, not 先.
 
 | Key | While typing Pinyin |
@@ -73,6 +75,7 @@ Caps Lock switches between English and Simplified Chinese. Everything works offl
 | ← → or Tab | Move the mark |
 | ↑ ↓, − =, Page Up, Page Down | Turn the page |
 | [ ] | Take only the first or the last character of the marked word |
+| Delete, or Ctrl + Shift + number | Never suggest this word again |
 | Enter | Keep the letters |
 | Esc | Cancel |
 

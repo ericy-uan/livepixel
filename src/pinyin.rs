@@ -1,10 +1,12 @@
-//! Local composition. English typing goes straight to Windows. Nothing typed is logged or learned.
-use crate::{draw::*, editor, glass::Shape, ime::{Dictionary, Mix}, memory::Memory, shell, shortcuts, typing::{Tools, Typing}};
+//! Local composition. English typing goes straight to Windows. Nothing typed is logged or sent anywhere.
+//! Chosen Chinese words are remembered on this computer, unless the setting is off or it is a password.
+use crate::{draw::*, editor, glass::Shape, ime::{Dictionary, Mix}, memory::{self, Memory}, shell, shortcuts, typing::{Tools, Typing}};
 use livepixel::Prefs;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 use windows::{
     core::w,
@@ -21,6 +23,8 @@ thread_local! {
     static ZH:Cell<bool>=const{Cell::new(false)};
     static PUNCT:Cell<bool>=const{Cell::new(true)};
     static COMPOSING:Cell<bool>=const{Cell::new(false)};
+    /// Words that may come next are on the screen. Only the digits and Esc belong to them.
+    static AHEAD:Cell<bool>=const{Cell::new(false)};
     static CAPS_DOWN:Cell<bool>=const{Cell::new(false)};
     static PENDING:RefCell<VecDeque<(HWND,HWND,Key)>>=const{RefCell::new(VecDeque::new())};
 }
@@ -41,6 +45,8 @@ enum Key {
     Mark,
     /// The first or the last character of the marked word only.
     Edge(bool),
+    /// Never suggest this one again. None: the marked one.
+    Forget(Option<usize>),
 }
 fn letter(v: u16, left: bool, right: bool) -> Key {
     let ch = v as u8 as char;
@@ -99,6 +105,16 @@ unsafe fn route(k: VIRTUAL_KEY) -> bool {
         }
         return true;
     }
+    let digit = (VK_1.0..=VK_9.0).contains(&k.0).then(|| (k.0 - VK_1.0) as usize);
+    if COMPOSING.get() && digit.is_some() && down(VK_CONTROL) && down(VK_SHIFT) && !down(VK_MENU) {
+        let Some(g) = context() else { return false };
+        PENDING.with_borrow_mut(|q| q.push_back((g.hwndActive, g.hwndFocus, Key::Forget(digit))));
+        return true;
+    }
+    if AHEAD.get() && ZH.get() && digit.is_none() && k != VK_ESCAPE && !(VK_A.0..=VK_Z.0).contains(&k.0) {
+        AHEAD.set(false);
+        PENDING.with_borrow_mut(|q| q.push_back((HWND::default(), HWND::default(), Key::Cancel)))
+    }
     if !ZH.get()
         || [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
             .into_iter()
@@ -112,8 +128,10 @@ unsafe fn route(k: VIRTUAL_KEY) -> bool {
         letter(k.0, l, r)
     } else if l || r {
         return false;
-    } else if COMPOSING.get() && (VK_1.0..=VK_9.0).contains(&k.0) {
-        Key::Select((k.0 - VK_1.0) as usize)
+    } else if let Some(i) = digit.filter(|_| COMPOSING.get() || AHEAD.get()) {
+        Key::Select(i)
+    } else if AHEAD.get() && k == VK_ESCAPE {
+        Key::Cancel
     } else if COMPOSING.get() && k == VK_OEM_7 {
         Key::Mark
     } else if COMPOSING.get() && (k == VK_OEM_4 || k == VK_OEM_6) {
@@ -130,7 +148,8 @@ unsafe fn route(k: VIRTUAL_KEY) -> bool {
             VK_PRIOR | VK_OEM_MINUS | VK_UP => Key::Page(false),
             VK_RIGHT | VK_TAB => Key::Step(true),
             VK_LEFT => Key::Step(false),
-            VK_HOME | VK_END | VK_DELETE => {
+            VK_DELETE => Key::Forget(None),
+            VK_HOME | VK_END => {
                 COMPOSING.set(false);
                 PENDING.with_borrow_mut(|q| {
                     q.push_back((HWND::default(), HWND::default(), Key::Cancel))
@@ -166,6 +185,10 @@ unsafe extern "system" fn keys(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     CallNextHookEx(None, n, wp, lp)
 }
+/// The key behind a Chinese punctuation mark.
+fn typed(c: char) -> Option<char> {
+    "，。；、【】’".chars().zip(",.;/[]'".chars()).find(|p| p.0 == c).map(|p| p.1)
+}
 fn send(text: &str) -> bool {
     let inputs: Vec<_> = text
         .encode_utf16()
@@ -189,6 +212,10 @@ pub struct Chinese {
     memory: Memory,
     mix: Mix,
     typing: Typing,
+    /// Letters of a password are passed on as they are.
+    secret: bool,
+    /// When the words that may come next go away.
+    until: Option<Instant>,
     focus: Option<(HWND, HWND)>,
     shape: Shape,
     back: crate::backing::Backing,
@@ -225,11 +252,26 @@ impl Chinese {
     fn load(&mut self) {
         if self.dict.is_none() {
             let ready = self.coming.take().and_then(|t| t.join().ok());
-            self.dict = Some(ready.unwrap_or_else(Dictionary::new))
+            let dict = ready.unwrap_or_else(Dictionary::new);
+            self.memory = Memory::load(&livepixel::local(memory::FILE), &dict);
+            self.dict = Some(dict)
         }
+    }
+    /// Words that may come after the one just sent.
+    fn ahead(&self) -> Vec<String> {
+        let (Some(dict), Some(word)) = (&self.dict, self.memory.last()) else { return vec![] };
+        let mut out = self.memory.next(word);
+        for w in dict.endings(word, 9) {
+            if !out.contains(&w) {
+                out.push(w)
+            }
+        }
+        out.truncate(9);
+        out
     }
     pub fn cancel(&mut self) {
         COMPOSING.set(false);
+        AHEAD.set(false);
         self.typing.clear();
         self.focus = None;
         self.anchor = None;
@@ -273,9 +315,6 @@ impl Chinese {
             };
             self.hwnd = h;
             let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
-        }
-        if self.anchor.is_none() {
-            self.anchor = self.caret.find(g);
         }
         // No caret anywhere: the foot of the field with the focus is still nearer than the mouse.
         let place = self.anchor.unwrap_or_else(|| {
@@ -395,12 +434,32 @@ impl Chinese {
                 self.cancel();
                 continue;
             };
+            if self.focus != Some((window, focus)) {
+                self.memory.stop()
+            }
             self.focus = Some((window, focus));
+            if self.anchor.is_none() {
+                (self.anchor, self.secret) = self.caret.find(&g)
+            }
+            if self.secret {
+                let plain = match key {
+                    Key::Letter(c) | Key::Literal(c) => Some(c),
+                    Key::Punctuation(c) => typed(c),
+                    _ => None,
+                };
+                self.cancel();
+                if let Some(c) = plain {
+                    send(&c.to_string());
+                }
+                continue;
+            }
             self.load();
             let dict = self.dict.as_ref().unwrap();
             let tools = Tools { dict, memory: &self.memory, mix: &self.mix, preferred: &prefs.preferred, ahead: prefs.match_prefix };
             let typing = &mut self.typing;
             let mut output = None;
+            // What to remember of it.
+            let mut learn = vec![];
             match key {
                 Key::Letter(ch) => typing.letter(ch, &tools),
                 Key::Mark => typing.mark(&tools),
@@ -409,9 +468,14 @@ impl Chinese {
                 Key::Step(forward) => typing.step(forward),
                 Key::Select(i) => {
                     let i = if i == usize::MAX { Some(typing.at) } else { typing.place(i) };
+                    let first = typing.choices.first().map(|c| c.text.clone());
                     if typing.choices.is_empty() {
                         output = Some(typing.raw())
-                    } else if let Some((text, _)) = i.and_then(|i| typing.choose(i, &tools)) {
+                    } else if let Some((text, words)) = i.and_then(|i| typing.choose(i, &tools)) {
+                        if words.len() == 1 && words[0].1 {
+                            self.memory.passed_over(&first.unwrap_or_default())
+                        }
+                        learn = words;
                         output = Some(text)
                     }
                 }
@@ -423,18 +487,53 @@ impl Chinese {
                 Key::Raw => output = Some(typing.raw()),
                 Key::Literal(ch) => output = Some(format!("{}{ch}", typing.raw())),
                 Key::Punctuation(ch) => {
-                    let word = typing.choices.get(typing.at).map(|c| c.text.clone());
-                    output = Some(match word {
-                        Some(word) => format!("{}{word}{ch}", typing.done()),
-                        None => format!("{}{ch}", typing.raw()),
-                    })
+                    // The marked word, with what is left of the letters, and the mark behind it.
+                    let mut text = typing.raw();
+                    while typing.marked().is_some() {
+                        if let Some((all, words)) = typing.choose(typing.at, &tools) {
+                            text = all;
+                            learn = words;
+                            break;
+                        }
+                    }
+                    self.typing.clear();
+                    text.push(ch);
+                    output = Some(text)
+                }
+                Key::Forget(i) => {
+                    let i = i.map_or(Some(typing.at), |i| typing.place(i));
+                    if let Some(word) = i.and_then(|i| typing.choices.get(i)).map(|c| c.text.clone()) {
+                        self.memory.forget(&word);
+                        let tools = Tools { dict, memory: &self.memory, mix: &self.mix, preferred: &prefs.preferred, ahead: prefs.match_prefix };
+                        typing.refresh(&tools)
+                    }
                 }
                 _ => {}
             }
             if let Some(output) = output.filter(|o| !o.is_empty()) {
+                let anchor = self.anchor;
                 self.cancel();
                 if GetForegroundWindow() == window && !send(&output) {
                     result = Some("Windows blocked input")
+                }
+                let ends = output.chars().last().is_some_and(|c| !c.is_alphanumeric());
+                if prefs.learn_words && !learn.is_empty() {
+                    self.memory.learn(&learn, self.dict.as_ref().unwrap())
+                } else if let Some((word, _)) = learn.last().and_then(|l| l.0.last()) {
+                    self.memory.sent(word)
+                }
+                if ends || learn.is_empty() {
+                    self.memory.stop()
+                } else if prefs.next_words {
+                    self.typing.offer(self.ahead());
+                    if !self.typing.is_empty() {
+                        AHEAD.set(true);
+                        self.focus = Some((window, focus));
+                        // The caret has moved on by the text just sent.
+                        self.anchor = anchor;
+                        self.until = Some(Instant::now() + Duration::from_secs(6));
+                        self.show(&g, brush)
+                    }
                 }
                 continue;
             }
@@ -442,8 +541,14 @@ impl Chinese {
                 self.cancel();
                 continue;
             }
-            COMPOSING.set(true);
+            COMPOSING.set(!self.typing.ahead);
             self.show(&g, brush)
+        }
+        if self.typing.ahead && self.until.is_some_and(|u| Instant::now() > u) {
+            self.cancel()
+        }
+        if let Some(dict) = &self.dict {
+            self.memory.save(dict, false)
         }
         result
     }
@@ -453,6 +558,9 @@ impl Drop for Chinese {
         unsafe {
             if let Some(h) = self.hook.take() {
                 let _ = UnhookWindowsHookEx(h);
+            }
+            if let Some(dict) = &self.dict {
+                self.memory.save(dict, true)
             }
             if !self.hwnd.is_invalid() {
                 let _ = DestroyWindow(self.hwnd);

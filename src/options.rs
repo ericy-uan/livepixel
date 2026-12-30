@@ -50,6 +50,10 @@ pub struct Prefs {
     pub pinyin: bool,
     pub chinese_punctuation: bool,
     pub match_prefix: bool,
+    /// Remember chosen words, on this computer only.
+    pub learn_words: bool,
+    /// Suggest the next word after one is sent.
+    pub next_words: bool,
     pub preferred: Vec<(String, String)>,
     pub bar_scale: u16,
     pub bar_gap: u16,
@@ -120,6 +124,8 @@ impl Default for Prefs {
             pinyin: true,
             chinese_punctuation: true,
             match_prefix: true,
+            learn_words: true,
+            next_words: false,
             preferred: Vec::new(),
             bar_scale: 100,
             bar_gap: 10,

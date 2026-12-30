@@ -538,6 +538,9 @@ impl Reader<'_> {
                 0,
                 0,
                 &mut |end, e, cost, cuts| {
+                    if self.memory.hides() && self.memory.is_hidden(&String::from_utf16_lossy(self.dict.units(e))) {
+                        return;
+                    }
                     let cost = cost + WORD - self.dict.entries[e].weight as i32;
                     let list = &mut edges[end];
                     // For the middle of a sentence the best few are enough.
@@ -621,7 +624,7 @@ impl Reader<'_> {
         let whole = &first[n];
         let best = whole.first().filter(|e| !matches!(e.word, Word::Plain(_))).map(|e| e.cost);
         let mut add = |c: Candidate| {
-            if seen.insert(c.text.clone()) {
+            if !self.memory.is_hidden(&c.text) && seen.insert(c.text.clone()) {
                 out.push(c)
             }
         };
