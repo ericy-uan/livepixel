@@ -188,6 +188,7 @@ function modelPicker(){
     const options=[['','Automatic'],...names.map(name=>[name,name])];
     if(current&&!names.includes(current))options.push([current,current+(localModels?.models?' (unavailable)':'')]);
     let note=localModels?.error||(names.length?'Used in Start and Conversations. Refresh after installing another model in Ollama.':'No local chat models found. Install a model in Ollama, then refresh.');
+    if(!current && names.length)note='Start and Conversations use '+names[0]+' for questions. Refresh after installing a model in Ollama.';
     if(discovering||!localModels)note='Looking for installed models on this PC…';
     return row('Answer model',escapeText(note),'<div style="display:flex;gap:6px;align-items:center;max-width:52%">'+
         select('prefs.aiModel',current,options,'Answer model')+iconButton('refreshModels','e72c','Refresh models',discovering)+'</div>');

@@ -13,7 +13,7 @@ use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 11434;
-const RECOMMENDED: &str = "qwen3.5:4b";
+const RECOMMENDED: &str = "qwen3.5:2b";
 const ROLE: &str = "You answer inside a small Start menu on Windows. If the text is a word or term, define it. If it is a question, answer it. \
 For a simple fact, give ONLY the requested fact in one short sentence. No tangents or unsolicited details. Use plain text without Markdown. For news, give at most three short dated headlines. Answer in the language of the question. \
 Use the supplied clock and evidence. Limit answers to 100 words unless asked for more. \
@@ -413,7 +413,7 @@ fn choose(list: &Value, wanted: &str) -> Said<String> {
 }
 fn chat_request(model: &str, messages: Vec<Value>) -> Value {
     let mut ask = json!({"model": model, "messages": messages, "stream": true, "logprobs": true, "keep_alive": "5m", "options": {"num_predict": 900}});
-    if model.starts_with("qwen3.5:") {
+    if model.starts_with("qwen3.5:") || model.starts_with("lfm3:") {
         // Start needs the first visible word quickly. Bound the cache on laptop GPUs.
         ask["think"] = json!(false);
         ask["options"] = json!({"num_ctx": 4096, "num_predict": 640, "temperature": 0.0, "presence_penalty": 0.0});
@@ -547,6 +547,15 @@ mod tests {
         assert!(choose(&list, "Embed:latest").is_err());
     }
     #[test]
+    fn automatic_prefers_qwen_35_2b_and_preserves_manual_choices() {
+        let names = ["qwen3.5:4b", "gemma3:270m", "lfm3:1.7b", "gemma3:1b", "qwen3.5:2b", "gemma3:4b"];
+        let list = json!({"models": names.map(|name| json!({"name":name}))});
+        assert_eq!(choose(&list, "").unwrap(), "qwen3.5:2b");
+        for model in names {
+            assert_eq!(choose(&list, model).unwrap(), model);
+        }
+    }
+    #[test]
     fn start_gives_qwen_a_small_context_and_skips_thinking() {
         let ask = chat_request(RECOMMENDED, vec![json!({"role":"user","content":"你好"})]);
         assert_eq!(ask["think"], false);
@@ -554,12 +563,14 @@ mod tests {
         assert_eq!(ask["logprobs"], true);
         assert_eq!(ask["options"]["num_ctx"], 4096);
         assert_eq!(ask["messages"][0]["content"], "你好");
+        assert_eq!(chat_request("lfm3:1.7b", vec![])["think"], false);
+        assert!(chat_request("gemma3:270m", vec![]).get("think").is_none());
         assert!(chat_request("llama3.2:latest", vec![]).get("think").is_none());
         assert!(!runs_here(&json!({"remote_model":"some-remote-model"})));
         assert!(choose(&json!({"models":[{"name":"test:CLOUD"}]}), "").is_err());
     }
     #[test]
-    #[ignore = "needs the installed Ollama and qwen3.5:4b on this PC"]
+    #[ignore = "needs the installed Ollama and qwen3.5:2b on this PC"]
     fn installed_model_answers_in_start() {
         let mut chat = Chat::default();
         for (question, expected) in [("What is 17 times 13? Give only the number.", "221"), ("Now add 9. Give only the number.", "230"), ("法国的首都是哪里？只写城市名。", "巴黎")] {
