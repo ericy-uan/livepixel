@@ -464,6 +464,7 @@ impl Generation {
 }
 type Said<T> = Result<T, String>;
 const GONE: &str = "Ollama stopped before the answer was complete.";
+const TOO_LONG: &str = "This is more text than the model can read at once. Shorten it and ask again.";
 
 fn connect() -> std::io::Result<TcpStream> {
     TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)), Duration::from_millis(600))
@@ -648,6 +649,11 @@ fn prepare_while_loading(
         Ok(())
     })
 }
+/// The reason a question was turned down. If it was too long, in plain words.
+fn plain(why: String) -> String {
+    let long = ["context size", "context length"].iter().any(|s| why.contains(s));
+    if long { TOO_LONG.into() } else { why }
+}
 /// One request to a model that is ready, up to its last word.
 fn converse(cancel: &Cancel, runner: Option<&Runner>, mut ask: Value, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let mut meter = Meter::default();
@@ -678,9 +684,9 @@ fn converse(cancel: &Cancel, runner: Option<&Runner>, mut ask: Value, since: Ins
         // before any output, and use the runner's final statistics there.
         Err(reason) if reason.to_lowercase().contains("logprob") && !cancel.stopped() => {
             ask.as_object_mut().unwrap().remove("logprobs");
-            open(&ask)?
+            open(&ask).map_err(plain)?
         }
-        result => result?,
+        result => result.map_err(plain)?,
     };
     let mut line = String::new();
     loop {
@@ -733,6 +739,13 @@ mod tests {
             _ => unreachable!(),
         }).unwrap();
         assert_eq!(updates, ["lookup", "45", "ready"]);
+    }
+    #[test]
+    fn a_question_that_is_too_long_is_explained() {
+        for why in ["request (10435 tokens) exceeds the available context size (8192 tokens), try increasing it", "the prompt is longer than the context length currently available to the model; shorten the prompt"] {
+            assert_eq!(plain(why.into()), TOO_LONG);
+        }
+        assert_eq!(plain(GONE.into()), GONE);
     }
     #[test]
     fn follow_ups_carry_the_conversation() {

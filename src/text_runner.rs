@@ -174,16 +174,34 @@ impl Runner {
     }
     /// Ask over a connection to it. Every line that comes back is for `reply`.
     pub fn ask(&self, s: TcpStream, ask: &Value) -> Said<BufReader<TcpStream>> {
-        let chat = question(ask);
+        let mut chat = question(ask);
+        self.shorten(&mut chat);
         if !ask["format"].is_object() {
             return request_with(s, "/v1/chat/completions", Some(&chat), &self.key);
         }
         // Asked for JSON as a chat, it lets the model spread it over many lines. That takes twice the
         // tokens and makes worse plans. So it only writes out the chat, and the form is asked for plainly.
-        let r = request_with(self.connect().map_err(|_| GONE)?, "/apply-template", Some(&chat), &self.key)?;
-        let v: Value = serde_json::from_reader(r.take(4 << 20)).map_err(|_| GONE)?;
-        let prompt = v["prompt"].as_str().ok_or(GONE)?;
-        request_with(s, "/completion", Some(&form(prompt, ask)), &self.key)
+        request_with(s, "/completion", Some(&form(&self.written(&chat)?, ask)), &self.key)
+    }
+    /// Something it knows without the model.
+    fn look_up(&self, path: &str, body: &Value) -> Said<Value> {
+        let r = request_with(self.connect().map_err(|_| GONE)?, path, Some(body), &self.key)?;
+        serde_json::from_reader(r.take(4 << 20)).map_err(|_| GONE.into())
+    }
+    /// The chat as the model reads it.
+    fn written(&self, chat: &Value) -> Said<String> {
+        Ok(self.look_up("/apply-template", chat)?["prompt"].as_str().ok_or(GONE)?.into())
+    }
+    fn count(&self, chat: &Value) -> Said<usize> {
+        let v = self.look_up("/tokenize", &json!({"content": self.written(chat)?, "add_special": true, "parse_special": true}))?;
+        Ok(v["tokens"].as_array().ok_or(GONE)?.len())
+    }
+    /// Leave out the oldest part of what the model cannot hold together with its answer. Ollama does the same,
+    /// and the runner by itself would answer nothing.
+    fn shorten(&self, chat: &mut Value) {
+        let room = (CONTEXT as usize).saturating_sub(chat["max_tokens"].as_u64().unwrap_or(0) as usize);
+        // No token is shorter than a byte, so most conversations need not be counted.
+        while most(chat) > room && self.count(chat).is_ok_and(|n| n > room) && forget(chat) {}
     }
     /// Go through the instructions that every question begins with, so that the first one need not wait for it.
     pub fn prime(&self) {
@@ -205,6 +223,23 @@ impl Drop for Runner {
     }
 }
 
+/// More tokens than this it cannot be.
+fn most(chat: &Value) -> usize {
+    // Each message has a frame of a few tokens.
+    chat["messages"].as_array().map_or(0, |all| all.iter().map(|m| m["content"].as_str().map_or(0, str::len) + 20).sum())
+}
+/// Leave out the oldest question with its answer, but neither the instructions nor what is asked now.
+fn forget(chat: &mut Value) -> bool {
+    let Some(all) = chat["messages"].as_array_mut() else { return false };
+    let from = all.iter().take_while(|m| m["role"] == "system").count();
+    let last = all.len().saturating_sub(1);
+    if from >= last {
+        return false;
+    }
+    let to = (from + 1..last).find(|&i| all[i]["role"] == "user").unwrap_or(last);
+    all.drain(from..to);
+    true
+}
 /// What is asked of Ollama, as the runner itself wants to hear it.
 fn question(ask: &Value) -> Value {
     let o = &ask["options"];
@@ -258,6 +293,19 @@ mod tests {
         }
         assert!(Runner::start("another:7b", &info, || true, |_, _| {}).is_none());
         assert!(Runner::start(RECOMMENDED, &info, || true, |_, _| {}).is_none(), "missing files are left to Ollama");
+    }
+    #[test]
+    fn the_oldest_part_of_a_long_conversation_goes_first() {
+        let say = |role: &str, text: &str| json!({"role": role, "content": text});
+        let left = |chat: &Value| chat["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let mut chat = json!({"messages": [say("system", "s"), say("user", "1"), say("assistant", "one"), say("user", "2"), say("user", "3"), say("assistant", "three"), say("user", "now")]});
+        assert_eq!(most(&chat), 7 * 20 + 15);
+        for wanted in [["s", "2", "3", "three", "now"].as_slice(), &["s", "3", "three", "now"], &["s", "now"]] {
+            assert!(forget(&mut chat));
+            assert_eq!(left(&chat), wanted);
+        }
+        assert!(!forget(&mut chat) && left(&chat) == ["s", "now"]);
+        assert!(!forget(&mut json!({"messages": []})) && !forget(&mut json!({})));
     }
     #[test]
     fn the_same_question_and_answer_as_with_ollama() {
