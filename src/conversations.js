@@ -71,7 +71,7 @@ const conversations=(()=>{
     }
     function updateTurn(entry,t){
         entry.querySelector('.answerText').textContent=t.answer||t.failed||(t.pending?'Thinking…':'Stopped.');
-        entry.querySelector('.chatStats span').textContent=t.answer?timing(t.timing,t.pending):'';
+        entry.querySelector('.chatStats span').textContent=t.answer?(t.model?t.model+'   ·   ':'')+timing(t.timing,t.pending):'';
         entry.querySelector('.copyChat').hidden=!t.answer;
     }
     function timeline(){
@@ -154,6 +154,7 @@ const conversations=(()=>{
         if(m.run!==state.run||!m.run||m.thread!==state.id)return;
         const turn=state.turns.at(-1);
         if(m.text)turn.answer+=m.text;
+        if(m.model)turn.model=m.model;
         if(m.timing)turn.timing=m.timing;
         if(active()){
             const log=$('conversationLog');

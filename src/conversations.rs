@@ -22,6 +22,10 @@ impl Bridge {
     pub fn take(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
         for event in self.rx.try_iter() {
+            if event["event"] == "models" {
+                events.push(event);
+                continue;
+            }
             if self.running.as_ref().is_some_and(|(id, _)| event["run"] == *id) {
                 if event["done"] == true {
                     self.running.take();
@@ -33,6 +37,22 @@ impl Bridge {
     }
 
     pub fn handle(&mut self, h: HWND, req: &Value) -> Result<Value, String> {
+        if req["action"] == "models" {
+            let tx = self.tx.clone();
+            let window = h.0 as isize;
+            std::thread::Builder::new().name("LivePixel models".into()).spawn(move || {
+                let event = match crate::answers::installed_models() {
+                    Ok(models) => json!({"event":"models","models":models}),
+                    Err(e) => json!({"event":"models","error":e}),
+                };
+                if tx.send(event).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(window as *mut _)), EVENT, WPARAM(2), LPARAM(0));
+                    }
+                }
+            }).map_err(|_| "Could not list local models.")?;
+            return Ok(Value::Null);
+        }
         let store = Store::local().map_err(|_| "The conversations folder is unavailable.")?;
         let id = req["thread"].as_str().unwrap_or_default();
         match req["action"].as_str().unwrap_or_default() {
@@ -81,6 +101,7 @@ impl Bridge {
                     job.run(|part| {
                         let mut message = json!({"event":"answer","thread":thread,"run":token});
                         match part {
+                            Part::Model(name) => message["model"] = json!(name),
                             Part::Text(s) => message["text"] = json!(s),
                             Part::Measured(m) => message["timing"] = json!(m),
                             Part::Done => message["done"] = json!(true),

@@ -71,6 +71,7 @@ pub struct Chat {
     pub waiting: Option<u64>,
 }
 pub enum Part {
+    Model(String),
     Text(String),
     Measured(Timing),
     Done,
@@ -134,6 +135,7 @@ impl Chat {
         }
         let Some(e) = self.exchanges.last_mut() else { return false };
         match part {
+            Part::Model(name) => e.model = name,
             Part::Text(t) => e.answer.push_str(&t),
             Part::Measured(m) => e.timing = m,
             Part::Done => {
@@ -209,6 +211,7 @@ impl Generation {
         };
         let reply = answer(&self.cancel, &self.model, self.messages, self.since, |part| {
             match &part {
+                Part::Model(name) => turn.model = name.clone(),
                 Part::Text(t) => turn.answer.push_str(t),
                 Part::Measured(t) => turn.timing = *t,
                 _ => {}
@@ -301,26 +304,50 @@ fn request(mut s: TcpStream, path: &str, body: Option<&Value>) -> Said<BufReader
 fn runs_here(model: &Value) -> bool {
     ["remote_host", "remote_model"].iter().all(|&k| model[k].is_null() || model[k] == "")
 }
-/// The model to use out of what is installed. Never one that runs somewhere else.
+/// Tags can include embedding weights or remote shortcuts. The picker and
+/// automatic routing share this filter. Recheck the resolved model on every call.
+fn model_names(list: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    for m in list["models"].as_array().into_iter().flatten() {
+        let Some(name) = m["name"].as_str() else { continue };
+        let lower = name.to_ascii_lowercase();
+        if !name.is_empty() && runs_here(m) && !lower.ends_with("cloud")
+            && !["embed", "bge-", "minilm", "rerank"].iter().any(|w| lower.contains(w))
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_by_key(|n| (n != RECOMMENDED, n.to_lowercase()));
+    names.dedup();
+    names
+}
+
+fn check_model(model: &str) -> Said<()> {
+    let info = metadata("/api/show", Some(&json!({"model": model})))?;
+    if !info.is_object() || !runs_here(&info) {
+        return Err(format!("Choose a local model in LivePixel Settings. {model} cannot run locally."));
+    }
+    if info["capabilities"].as_array().is_some_and(|caps| !caps.iter().any(|s| s == "completion")) {
+        return Err(format!("{model} cannot answer questions. Choose a chat model in LivePixel Settings."));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)] // Only Settings enumerates the picker.
+pub fn installed_models() -> Said<Vec<String>> {
+    let mut models = model_names(&metadata("/api/tags", None)?);
+    models.retain(|m| check_model(m).is_ok());
+    Ok(models)
+}
+
 fn choose(list: &Value, wanted: &str) -> Said<String> {
     let wanted = wanted.trim();
-    let name = |m: &Value| m["name"].as_str().unwrap_or_default().to_string();
-    let here = |m: &&Value| {
-        let n = name(m);
-        !n.is_empty() && !n.to_ascii_lowercase().ends_with("cloud") && runs_here(m)
-    };
-    let all = list["models"].as_array().cloned().unwrap_or_default();
-    if !wanted.is_empty() {
-        let Some(m) = all.iter().find(|m| name(m) == wanted || name(m).strip_suffix(":latest") == Some(wanted)) else {
-            return Err(format!("{wanted} is not installed. Run: ollama pull {wanted}"));
-        };
-        return if here(&m) { Ok(name(m)) } else { Err(format!("{wanted} does not run on this computer. Choose a local model in LivePixel Settings.")) };
+    let models = model_names(list);
+    if wanted.is_empty() {
+        return models.into_iter().next().ok_or_else(|| format!("No local model is installed. Run: ollama pull {RECOMMENDED}"));
     }
-    all.iter()
-        .filter(here)
-        .map(name)
-        .find(|n| !["embed", "bge-", "minilm", "rerank"].iter().any(|w| n.contains(w)))
-        .ok_or_else(|| format!("No local model is installed. Run: ollama pull {RECOMMENDED}"))
+    models.into_iter().find(|n| n == wanted || n.strip_suffix(":latest") == Some(wanted))
+        .ok_or_else(|| format!("{wanted} is unavailable. Choose an installed local chat model in LivePixel Settings."))
 }
 fn chat_request(model: &str, messages: Vec<Value>) -> Value {
     let mut ask = json!({"model": model, "messages": messages, "stream": true, "keep_alive": "5m", "options": {"num_predict": 900}});
@@ -338,13 +365,8 @@ fn metadata(path: &str, body: Option<&Value>) -> Said<Value> {
 fn answer(cancel: &Cancel, wanted: &str, messages: Vec<Value>, since: Instant, mut emit: impl FnMut(Part)) -> Said<()> {
     let model = choose(&metadata("/api/tags", None)?, wanted)?;
     // Check the resolved model too. A local-looking alias can refer to a cloud model.
-    let info = metadata("/api/show", Some(&json!({"model": model})))?;
-    if !info.is_object() || !runs_here(&info) {
-        return Err(format!("Choose a local model in LivePixel Settings. {model} cannot run locally."));
-    }
-    if info["capabilities"].as_array().is_some_and(|caps| !caps.iter().any(|s| s == "completion")) {
-        return Err(format!("{model} cannot answer questions. Choose a chat model in LivePixel Settings."));
-    }
+    check_model(&model)?;
+    emit(Part::Model(model.clone()));
     if cancel.stopped() {
         return Ok(());
     }
@@ -433,7 +455,7 @@ mod tests {
         assert!(job.cancel.stopped());
     }
     #[test]
-    fn nothing_leaves_the_computer() {
+    fn inference_is_local_only() {
         let list = json!({"models": [{"name": "gpt-oss:120b-cloud"}, {"name": "big:latest", "remote_host": "https://ollama.com"}, {"name": "nomic-embed-text:latest"}, {"name": "llama3.2:latest"}]});
         assert_eq!(choose(&list, "").unwrap(), "llama3.2:latest");
         assert_eq!(choose(&list, "llama3.2").unwrap(), "llama3.2:latest");
@@ -441,6 +463,15 @@ mod tests {
             assert!(choose(&list, bad).is_err());
         }
         assert!(choose(&json!({"models": []}), "").is_err());
+    }
+    #[test]
+    fn the_picker_excludes_non_chat_and_remote_models_and_keeps_automatic_stable() {
+        let list = json!({"models":[{"name":"gemma3:4b"},{"name":"remote","remote_model":"provider"},
+            {"name":"Embed:latest"},{"name":"other:cloud"},{"name":RECOMMENDED},{"name":"gemma3:4b"}]});
+        assert_eq!(model_names(&list), [RECOMMENDED, "gemma3:4b"]);
+        assert_eq!(choose(&list, "").unwrap(), RECOMMENDED);
+        assert_eq!(choose(&list, "gemma3:4b").unwrap(), "gemma3:4b");
+        assert!(choose(&list, "Embed:latest").is_err());
     }
     #[test]
     fn start_gives_qwen_a_small_context_and_skips_thinking() {

@@ -23,6 +23,7 @@ window.chrome.webview.addEventListener("message",e=>{
     const m=e.data;
     if(m.event==='activated'){conversations.activate();return}
     if(m.event==='answer'){conversations.message(m);return}
+    if(m.event==='models'){showModels(m);return}
     if(m.event==='changed'){
         if(dirty)status('These settings were changed elsewhere. Discard your changes to see the current ones.',true);
         else load().catch(problem);
@@ -70,6 +71,7 @@ function render(reset=false){
     if(page==='conversations')conversations.render();
     else if(page==='band'||page==='wheel'||page==='keys')actionsPage();
     else $('view').innerHTML=({appearance,system,taskbar,start,capture,language,exclusions,sections,spiral,windows:windowsKeys})[page]();
+    if(page==='start'&&!localModels)discoverModels();
     $('scroll').scrollTop=y;
     updateStyle();
 }
@@ -180,11 +182,32 @@ function taskbar(){
     '<h2>Pinned apps</h2>'+pins('pinned');
 }
 // @CHAT_JS@
+let localModels=null,discovering=false;
+function modelPicker(){
+    const current=config.prefs.aiModel||'', names=localModels?.models||[];
+    const options=[['','Automatic'],...names.map(name=>[name,name])];
+    if(current&&!names.includes(current))options.push([current,current+(localModels?.models?' (unavailable)':'')]);
+    let note=localModels?.error||(names.length?'Used in Start and Conversations. Refresh after installing another model in Ollama.':'No local chat models found. Install a model in Ollama, then refresh.');
+    if(discovering||!localModels)note='Looking for installed models on this PC…';
+    return row('Answer model',escapeText(note),'<div style="display:flex;gap:6px;align-items:center;max-width:52%">'+
+        select('prefs.aiModel',current,options,'Answer model')+iconButton('refreshModels','e72c','Refresh models',discovering)+'</div>');
+}
+function showModels(result){
+    discovering=false;localModels=result;
+    if(page==='start'&&$('modelPicker'))$('modelPicker').innerHTML=modelPicker();
+}
+function discoverModels(){
+    if(discovering)return;
+    discovering=true;
+    $('modelPicker').innerHTML=modelPicker();
+    send('conversations',{action:'models'}).catch(e=>showModels({error:e.message}));
+}
 function start(){
     const p=config.prefs;
     return header('Start menu','')+
     group(pref('searchFirst','Search-first layout')+pref('winKey','Open with either Windows key','Win+Q and Win+S open it too.'))+
-    '<h2>Answers</h2>'+group(pref('askAi','Answer when nothing matches','Press Enter or pause to ask Ollama on this PC. Closing Start clears the view. Read saved replies and follow up in Conversations.')+row('Model','Leave empty to use the first one installed.',field('prefs.aiModel',p.aiModel,'For example qwen3.5:4b','maxlength="80" style="max-width:220px"')))+
+    '<h2>Answers</h2>'+group(pref('askAi','Answer when nothing matches','Start asks after 1.5 seconds. Press Enter to send now. Closing Start clears the view and keeps replies in Conversations.')+
+    '<div id="modelPicker" style="display:contents">'+modelPicker()+'</div>')+
     '<h2>Favourite apps</h2>'+pins('favourites')+'<p class="muted">By default Start uses the first six pins.</p>';
 }
 function capture(){
@@ -479,6 +502,7 @@ function valid(){
 }
 async function command(button){
     const [k,a,b]=button.dataset.do.split(':'),n=+a,i=chosen[page],list=config[page];
+    if(k==='refreshModels'){discoverModels();return}
     if(k==='addExclude'){config.prefs.exclusions.push(['radial','']);changed();render();document.querySelector('[data-bind="prefs.exclusions.'+(config.prefs.exclusions.length-1)+'.1"]').focus();return}
     if(k==='delExclude'){config.prefs.exclusions.splice(n,1);changed();render();return}
     if(k==='excludeFile'){const path=await send('browse',{folder:false});if(path){config.prefs.exclusions[n][1]=path.split(/[\\/]/).pop();changed();render()}return}
