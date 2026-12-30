@@ -55,11 +55,20 @@ fn job(child: &Child) -> Option<OwnedHandle> {
     }
 }
 
+/// Ends when it is dropped.
+struct Ahead(Arc<AtomicBool>);
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
 /// Have Windows fetch the file with several threads, ahead of the one thread of the runner.
-fn read_ahead(path: PathBuf, over: Arc<AtomicBool>) {
+fn read_ahead(path: PathBuf) -> Ahead {
     const PART: u64 = 8 << 20;
+    let ahead = Ahead(Default::default());
+    let over = ahead.0.clone();
     let _ = std::thread::Builder::new().name("LivePixel read ahead".into()).spawn(move || {
-        let Ok(file) = File::open(path) else { return };
+        let Ok(file) = File::open(&path) else { return };
         let len = file.metadata().map_or(0, |m| m.len());
         let mut some = vec![0; PART as usize];
         // Faster than most disks: it is in memory already.
@@ -74,6 +83,8 @@ fn read_ahead(path: PathBuf, over: Arc<AtomicBool>) {
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
+                    // Windows lets one read at a time through an open file, so everyone opens it.
+                    let Ok(file) = File::open(&path) else { return };
                     let mut part = vec![0; PART as usize];
                     while !over.load(SeqCst) {
                         let at = next.fetch_add(PART, SeqCst);
@@ -85,6 +96,7 @@ fn read_ahead(path: PathBuf, over: Arc<AtomicBool>) {
             }
         });
     });
+    ahead
 }
 
 impl Runner {
@@ -106,6 +118,8 @@ impl Runner {
         if ![&exe, &cuda.join("ggml-cuda.dll"), &driver, &weights].iter().all(|p| p.is_file()) {
             return None;
         }
+        let size = weights.metadata().map_or(0, |m| m.len());
+        let _ahead = read_ahead(weights.clone());
         if let Some(mut old) = LAST.lock().unwrap().take() {
             let _ = old.wait();
         }
@@ -133,9 +147,6 @@ impl Runner {
             return None;
         };
         let runner = Self { child: Mutex::new(Some(child)), port, key, _job: job };
-        let size = weights.metadata().map_or(0, |m| m.len());
-        let over = Arc::new(AtomicBool::new(false));
-        read_ahead(weights, over.clone());
         let since = Instant::now();
         let ready = loop {
             if !wanted() || !runner.alive() || since.elapsed() > PATIENCE {
@@ -148,7 +159,6 @@ impl Runner {
             }
             std::thread::sleep(Duration::from_millis(30));
         };
-        over.store(true, SeqCst);
         ready.then_some(runner)
     }
     pub fn alive(&self) -> bool {
