@@ -8,6 +8,7 @@ pub mod audio;
 pub mod clipboard;
 pub mod diskuse;
 pub mod files;
+pub mod folders;
 pub mod gpu;
 pub mod hands;
 pub mod heat;
