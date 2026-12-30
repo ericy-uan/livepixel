@@ -496,9 +496,7 @@ impl Hands {
             "media" => media(v),
             "minimize" | "maximize" | "restore" | "snap_left" | "snap_right" => {
                 if !v.is_empty() {
-                    if let Ok(h) = self.find_window(v) {
-                        self.target = h;
-                    }
+                    self.target = self.find_window(v)?;
                 }
                 self.arrange(&s.tool)
             }
@@ -980,6 +978,15 @@ mod tests {
         assert_eq!(place(&SETTINGS, "Wi-Fi"), Some("ms-settings:network-wifi"));
         assert_eq!(place(&SETTINGS, "night light"), Some("ms-settings:nightlight"));
         assert_eq!(place(&SETTINGS, "default apps"), Some("ms-settings:defaultapps"));
+    }
+    #[test]
+    fn a_window_that_is_not_there_does_not_move_another() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let mut h = Hands::new(vec![], 0, Box::new(|q| q.into()), Arc::new(|| false)).unwrap();
+        for tool in ["minimize", "maximize", "restore", "snap_left", "snap_right"] {
+            let e = h.act(&Step { tool: tool.into(), value: "zqx no such window 71".into() }).unwrap_err();
+            assert!(e.starts_with("No open window is called"), "{e}");
+        }
     }
     #[test]
     fn volume_goes_where_it_was_asked_to() {
