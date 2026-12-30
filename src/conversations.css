@@ -75,3 +75,19 @@ body.chatMode[data-backdrop="solid"]{background:#232323}
 #chatPage .sourceLink:hover{background:#ffffff20}
 .sourceLink span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sourceLink i{font-size:12px;flex-shrink:0}
+
+#chatPage #chatDelete{
+    position:relative;isolation:isolate;touch-action:none;user-select:none;overflow:visible;
+    width:35px;height:35px;padding:0;border-radius:50%;
+}
+#chatDelete .holdProgress{
+    position:absolute;inset:-1px;width:calc(100% + 2px);height:calc(100% + 2px);
+    pointer-events:none;transform:rotate(-90deg);overflow:visible;opacity:0;
+}
+#chatDelete .holdProgress circle{
+    fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;
+    stroke-dasharray:1;stroke-dashoffset:var(--remaining,1);
+}
+#chatPage #chatDelete.holding{background:#ffffff25;box-shadow:inset 0 0 0 1px var(--line)}
+#chatDelete.holding .holdProgress{opacity:1}
+#chatDelete.holding i{transform:scale(.86)}

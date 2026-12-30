@@ -217,12 +217,92 @@ const conversations=(()=>{
             $('conversationInput').focus();
             controls();
         }
-        if(b.id==='chatDelete'&&state.id){
-            if(!await confirmation('Delete this conversation?','This removes the saved messages from this PC.','Delete'))return;
-            await call('delete',{thread:state.id});
-            await open('');
-            await refresh();
+    }
+    async function removeThread(thread){
+        if(thread!==state.id||inProgress()||!active())return;
+        state.busy=true;
+        state.sequence++;
+        controls();
+        try{
+            await call('delete',{thread});
+        }finally{
+            state.busy=false;
+            controls();
         }
+        state.list=state.list.filter(t=>t.id!==thread);
+        await open('');
+        await refresh();
+    }
+
+    // A click or assistive Invoke alone can never remove a conversation. Tie
+    // the hold to the original thread and cancel when the target disappears.
+    function bindDelete(button){
+        const duration=800;
+        let hold=null;
+        function cancel(){
+            if(!hold)return;
+            const current=hold;
+            hold=null;
+            cancelAnimationFrame(current.frame);
+            current.listeners.abort();
+            if(current.pointer!==undefined&&button.hasPointerCapture(current.pointer))
+                button.releasePointerCapture(current.pointer);
+            button.classList.remove('holding');
+            button.style.removeProperty('--remaining');
+        }
+        function tick(){
+            if(!hold)return;
+            if(!active()||!button.isConnected||button.disabled||state.id!==hold.thread||
+               inProgress()||document.hidden||!document.hasFocus())return cancel();
+            const elapsed=performance.now()-hold.start;
+            button.style.setProperty('--remaining',Math.max(0,1-elapsed/duration));
+            if(elapsed<duration){
+                hold.frame=requestAnimationFrame(tick);
+                return;
+            }
+            const thread=hold.thread;
+            cancel();
+            removeThread(thread).catch(failed);
+        }
+        function begin(pointer,key){
+            if(hold||button.disabled||!state.id||!active()||inProgress())return;
+            button.focus({preventScroll:true});
+            if(pointer!==undefined)button.setPointerCapture(pointer);
+            const listeners=new AbortController();
+            const opts={signal:listeners.signal};
+            hold={pointer,key,listeners,thread:state.id,start:performance.now()};
+            window.addEventListener('blur',cancel,opts);
+            document.addEventListener('visibilitychange',cancel,opts);
+            window.addEventListener('keydown',e=>{
+                if(e.key==='Escape'){e.preventDefault();cancel()}
+                else if(e.key!==hold?.key)cancel();
+            },{capture:true,signal:listeners.signal});
+            button.classList.add('holding');
+            hold.frame=requestAnimationFrame(tick);
+        }
+        button.onpointerdown=e=>{
+            if(e.button!==0||!e.isPrimary||e.ctrlKey||e.altKey||e.metaKey)return;
+            e.preventDefault();
+            begin(e.pointerId);
+        };
+        button.onpointermove=e=>{
+            if(e.pointerId!==hold?.pointer)return;
+            const r=button.getBoundingClientRect();
+            if(!(e.buttons&1)||e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom)cancel();
+        };
+        button.onpointerup=button.onpointercancel=button.onlostpointercapture=button.onpointerleave=e=>{
+            if(e.pointerId===hold?.pointer)cancel();
+        };
+        button.onkeydown=e=>{
+            if(![' ','Enter'].includes(e.key)||e.ctrlKey||e.altKey||e.metaKey)return;
+            e.preventDefault();
+            if(!e.repeat)begin(undefined,e.key);
+        };
+        button.onkeyup=e=>{
+            if(e.key===hold?.key){e.preventDefault();cancel()}
+        };
+        button.onblur=cancel;
+        button.oncontextmenu=e=>{e.preventDefault();cancel()};
     }
     function render(){
         $('view').innerHTML='<div id="chatPage"><div class="chatHeader"><h1>Conversations</h1>'+
@@ -231,12 +311,13 @@ const conversations=(()=>{
             '<div class="chatColumns"><div class="chatHistory"><label>'+ic('search')+
             '<input id="conversationFilter" aria-label="Search conversations" placeholder="Search conversations" autocomplete="off" spellcheck="false"></label>'+
             '<div id="conversationList"></div></div><div class="chatWindow">'+
-            '<div class="chatTitleRow"><h2 id="chatTitle"></h2><button aria-label="Delete conversation" title="Delete conversation" id="chatDelete">'+ic('trash')+'</button></div>'+
+            '<div class="chatTitleRow"><h2 id="chatTitle"></h2><button type="button" aria-label="Hold to delete conversation" title="Hold for 0.8 seconds to delete" id="chatDelete">'+ic('trash')+'<svg class="holdProgress" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="16.5" pathLength="1"/></svg></button></div>'+
             '<div id="conversationLog" role="log" aria-label="Messages" aria-live="off"></div>'+
             '<div id="conversationNotice" role="status"></div><div class="chatComposer">'+
             '<textarea rows="1" maxlength="6000" autocomplete="off" spellcheck="false" id="conversationInput"></textarea>'+
             '<button id="chatSend" aria-label="Send message"></button></div></div></div></div>';
         const input=$('conversationInput');
+        bindDelete($('chatDelete'));
         input.value=state.draft;
         $('conversationFilter').value=state.filter;
         $('conversationFilter').oninput=e=>{state.filter=e.target.value;list()};
