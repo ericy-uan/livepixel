@@ -447,27 +447,34 @@ fn text_of(html: &str) -> String {
 }
 /// The lines of a page that say most about a topic, in their order.
 fn passages(html: &str, topic: &str) -> String {
-    let wanted: Vec<_> = topic.split_whitespace().filter(|w| w.chars().count() > 1).collect();
+    let wanted: Vec<_> = topic.split_whitespace().filter(|w| w.chars().count() > 1)
+        .map(|w| (w, if product(w) { 3usize } else { 1 })).collect();
     let text = text_of(html);
-    let mut lines: Vec<(usize, usize, String)> = vec![];
-    for (i, line) in text.lines().map(str::trim).filter(|l| l.chars().count() > 12).enumerate() {
+    // Rank borrowed slices. A page can have tens of thousands of matching
+    // lines. Checking each against the whole result list made this quadratic.
+    let mut seen = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for (i, line) in text.lines().map(str::trim).enumerate() {
+        if line.chars().nth(12).is_none() { continue; }
         let small = line.to_lowercase();
-        // The exact name counts most.
-        let score = wanted.iter().filter(|w| small.contains(**w)).map(|w| if product(w) { 3 } else { 1 }).sum();
-        if score > 0 && !lines.iter().any(|l| l.2 == line) {
-            lines.push((score, i, line.chars().take(320).collect()));
+        let score: usize = wanted.iter().filter(|(word, _)| small.contains(*word)).map(|(_, points)| points).sum();
+        if score > 0 && seen.insert(line) {
+            lines.push((std::cmp::Reverse(score), i, line));
         }
     }
-    lines.sort_by_key(|l| (std::cmp::Reverse(l.0), l.1));
+    lines.sort_unstable_by_key(|l| (l.0, l.1));
     let mut room = 900usize;
-    lines.retain(|l| {
-        let n = l.2.chars().count();
-        let fits = n <= room;
-        room -= if fits { n } else { 0 };
-        fits
-    });
-    lines.sort_by_key(|l| l.1);
-    lines.into_iter().map(|l| l.2).collect::<Vec<_>>().join(" … ")
+    let mut selected = Vec::new();
+    for (_, i, line) in lines {
+        if room <= 12 { break; }
+        let n = line.chars().take(320).count();
+        if n <= room {
+            room -= n;
+            selected.push((i, line.chars().take(n).collect::<String>()));
+        }
+    }
+    selected.sort_unstable_by_key(|l| l.0);
+    selected.into_iter().map(|l| l.1).collect::<Vec<_>>().join(" … ")
 }
 
 /// Prefer extracts. When the Action API is unavailable, use the independently
@@ -780,6 +787,16 @@ mod tests {
         for q in ["hunter22", "what is h2o", "what happens on the 25th", "explain entropy", "my pin is 4821", "sum of 5000 and 7000", "how much does it cost", "what is open source"] {
             assert!(!needs_web(q, None), "{q}");
         }
+    }
+    #[test]
+    fn long_repeated_passages_keep_the_best_matches_in_page_order() {
+        let long = format!("C58A {}", "测".repeat(450));
+        let html = format!("<p>An IMU is a sensor</p><p>{long}</p><p>{long}</p><p>Another C58A result</p>");
+        assert_eq!(passages(&html, "imu c58a"), format!("An IMU is a sensor … C58A {} … Another C58A result", "测".repeat(315)));
+        let many = (0..10_000).map(|i| format!("<p>Basic IMU reading {i}</p>")).collect::<String>();
+        let chosen = passages(&(many + "<p>Exact C58A model reference</p>"), "imu c58a");
+        assert!(chosen.starts_with("Basic IMU reading 0 … Basic IMU reading 1 …"));
+        assert!(chosen.ends_with("Exact C58A model reference"));
     }
     #[test]
     fn a_search_page_gives_results_and_a_page_gives_what_fits() {
