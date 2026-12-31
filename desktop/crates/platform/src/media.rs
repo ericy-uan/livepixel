@@ -1,7 +1,7 @@
 //! What is playing, from whichever app plays it.
 use crate::image::{self, Pixels};
 use crate::Post;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -157,6 +157,9 @@ const TICKS: f64 = 1e7;
 
 /// Players answer from their own program. One that hangs must not keep the others waiting for good.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// One that did not answer is asked again after this, and each further time after twice as long: nobody else is heard
+/// while it is waited for.
+const AGAIN: Duration = Duration::from_secs(1);
 /// What a player answers, if it does so in time.
 pub fn answer<T: RuntimeType>(asked: IAsyncOperation<T>) -> Result<T> {
     within(PATIENCE, asked)
@@ -173,17 +176,18 @@ fn within<T: RuntimeType>(patience: Duration, asked: IAsyncOperation<T>) -> Resu
     asked.GetResults()
 }
 
-fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
-    let s = answer(r.OpenReadAsync().ok()?).ok()?;
-    let n = s.Size().ok()?;
+/// Nothing if it cannot be shown, and an error if it did not come.
+fn cover(r: &IRandomAccessStreamReference) -> Result<Option<Pixels>> {
+    let s = answer(r.OpenReadAsync()?)?;
+    let n = s.Size()?;
     if n == 0 || n > 20_000_000 {
-        return None;
+        return Ok(None);
     }
-    let rd = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
-    answer(rd.LoadAsync(n as u32).ok()?).ok()?;
+    let rd = DataReader::CreateDataReader(&s.GetInputStreamAt(0)?)?;
+    answer(rd.LoadAsync(n as u32)?)?;
     let mut b = vec![0u8; n as usize];
-    rd.ReadBytes(&mut b).ok()?;
-    image::decode(&b, 400).ok()
+    rd.ReadBytes(&mut b)?;
+    Ok(image::decode(&b, 400).ok())
 }
 
 /// Listens to one player for as long as it is kept.
@@ -284,6 +288,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut picked: Option<String> = None;
         let mut song = (String::new(), String::new(), None);
         let mut last: Option<Track> = None;
+        // When to ask once more for a title or a cover that did not come. The player tells nobody when it can answer.
+        let (mut owed, mut pause) = (None, AGAIN);
         let mut cmd = Cmd::Sessions;
         let mut transports = Vec::new();
         let mut players = Vec::new();
@@ -324,7 +330,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 if !same {
                     watch = chosen.and_then(|c| Watch::new(c, &own, Cmd::Song, Cmd::Changed).ok());
                     // Not under the title of another one, if this one does not tell its own.
-                    song = Default::default();
+                    (song, pause) = (Default::default(), AGAIN);
                     cmd = Cmd::Song;
                 }
             }
@@ -338,27 +344,38 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     _ => Ok(()),
                 };
                 if cmd == Cmd::Song {
-                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(answer) {
+                    let told = s.TryGetMediaPropertiesAsync().and_then(answer).and_then(|p| {
                         let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
                         let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-                        let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
-                        if !keep {
-                            song = (title, artist, new.map(Arc::new));
+                        if song.0 != title || song.1 != artist {
+                            song = (title, artist, None);
                         }
+                        let new = p.Thumbnail().ok().map_or(Ok(None), |t| cover(&t))?;
+                        // Keep the same picture object when nothing changed, so nothing is redrawn.
+                        if song.2.as_deref() != new.as_ref() {
+                            song.2 = new.map(Arc::new);
+                        }
+                        Ok(())
+                    });
+                    owed = told.is_err().then(|| Instant::now() + pause);
+                    if owed.is_none() {
+                        pause = AGAIN;
                     }
                 }
             } else {
-                song = Default::default();
+                (song, owed) = Default::default();
             }
             let now = watch.as_ref().and_then(|w| read(&w.session, &song, all.len()).ok()).filter(|t| !t.title.is_empty());
             if now != last {
                 last = now.clone();
                 post(now);
             }
-            cmd = match rx.recv() {
+            cmd = match rx.recv_timeout(owed.map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()))) {
                 Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => {
+                    pause *= 2;
+                    Cmd::Song
+                }
                 Err(_) => break,
             };
             // Players announce every change several times over.

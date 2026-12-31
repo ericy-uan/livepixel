@@ -337,7 +337,7 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
         let (mut all, mut song, mut look) = (true, true, true);
         let mut sessions: Vec<Watch> = vec![];
         let mut shown: Option<Session> = None;
-        let (mut tried, mut tries, mut asked) = (None, 0, begun);
+        let (mut tried, mut tries, mut asked, mut pause) = (None, 0, begun, AGAIN);
         while begun.elapsed().as_secs() < 300 {
             if all {
                 let list = players.manager.GetSessions().into_iter().flatten();
@@ -352,13 +352,16 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
             todo.clear();
             if all || song || look {
                 // Another player, or one that did not tell its title. That one is not asked at every word of any player.
-                song |= best != shown && (best != tried || asked.elapsed() >= ROUND);
+                song |= best != shown && (best != tried || asked.elapsed() >= ROUND.max(pause));
+                let before = Instant::now();
                 let track = match &best {
                     Some(s) if song || best == shown => read_track(s, &old, song).unwrap_or_default(),
                     // Nothing to show of a player whose title is not known.
                     _ => Track::default(),
                 };
                 if song {
+                    // One that takes long to answer is left alone for longer each time: nobody else is heard meanwhile.
+                    pause = if before.elapsed() < AGAIN { AGAIN } else { pause * 2 };
                     asked = Instant::now()
                 }
                 // Without a title it was not read, and the next time has to try again.
@@ -372,16 +375,16 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
                 }
             }
             if tried != best {
-                (tried, tries) = (best, 0)
+                (tried, tries, pause) = (best, 0, AGAIN)
             }
             let lacks = tried.is_some() && (shown.is_none() || old.art.is_none()) && tries < TRIES;
-            let first = queue.recv_timeout(if lacks { AGAIN.saturating_sub(asked.elapsed()) } else { ROUND });
+            let first = queue.recv_timeout(if lacks { ROUND.min(pause.saturating_sub(asked.elapsed())) } else { ROUND });
             // Players tell every change several times over.
             if !matches!(first, Err(_) | Ok(Note::Do(_))) {
                 sleep(Duration::from_millis(40))
             }
             // Some players tell more often than that how far they are.
-            (all, song, look) = (false, lacks && asked.elapsed() >= AGAIN, first.is_err());
+            (all, song, look) = (false, lacks && asked.elapsed() >= pause, first.is_err());
             tries += song as u32;
             for n in first.into_iter().chain(queue.try_iter()) {
                 match n {
