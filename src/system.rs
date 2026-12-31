@@ -280,6 +280,8 @@ fn audio(end: &IAudioEndpointVolume, todo: &[Command]) -> Result<Audio> {
 }
 /// Windows tells what changes. This catches what it may forget, such as a sound service that was started anew.
 const ROUND: Duration = Duration::from_secs(10);
+/// A title or a cover may come after the news of it. It is asked for again so many times, a second apart.
+const TRIES: u32 = 10;
 /// Tells of the volume, and changes it. Nothing in the queue means that it is another one now.
 fn sound(queue: Receiver<Option<Command>>, own: Sender<Option<Command>>, out: Sender<Update>) {
     let Ok(mut output) = Output::new(move || { let _ = own.send(None); }) else { return };
@@ -335,6 +337,7 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
         let (mut all, mut song, mut look) = (true, true, true);
         let mut sessions: Vec<Watch> = vec![];
         let mut shown: Option<Session> = None;
+        let (mut tried, mut tries) = (None, 0);
         while begun.elapsed().as_secs() < 300 {
             if all {
                 let list = players.manager.GetSessions().into_iter().flatten();
@@ -351,7 +354,7 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
                 song |= best != shown;
                 let track = best.as_ref().and_then(|s| read_track(s, &old, song).ok()).unwrap_or_default();
                 // Without a title it was not read, and the next time has to try again.
-                shown = best.filter(|_| !track.title.is_empty());
+                shown = best.clone().filter(|_| !track.title.is_empty());
                 if old != track {
                     if out.send(Update::Media(track.clone())).is_err() {
                         return;
@@ -360,16 +363,21 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
                     old = track
                 }
             }
-            let first = queue.recv_timeout(ROUND);
+            if tried != best {
+                (tried, tries) = (best, 0)
+            }
+            let lacks = tried.is_some() && (shown.is_none() || old.art.is_none()) && tries < TRIES;
+            let first = queue.recv_timeout(if lacks { Duration::from_secs(1) } else { ROUND });
             // Players tell every change several times over.
             if !matches!(first, Err(_) | Ok(Note::Do(_))) {
                 sleep(Duration::from_millis(40))
             }
-            (all, song, look) = (false, false, first.is_err());
+            (all, song, look) = (false, lacks && first.is_err(), first.is_err());
+            tries += song as u32;
             for n in first.into_iter().chain(queue.try_iter()) {
                 match n {
-                    Note::Players => all = true,
-                    Note::Song => song = true,
+                    Note::Players => (all, tries) = (true, 0),
+                    Note::Song => (song, tries) = (true, 0),
                     Note::Other => look = true,
                     Note::Do(c) => todo.push(c),
                 }
