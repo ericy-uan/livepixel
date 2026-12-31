@@ -14,6 +14,8 @@ use windows::{
 pub const BARS: usize = 13;
 /// Samples looked at together: about 43 ms.
 const N: usize = 2048;
+/// Sound has no imaginary part, so two samples share a number, and there is half as much to work out.
+const M: usize = N / 2;
 const LOW: f32 = 45.;
 const HIGH: f32 = 14000.;
 /// Between two looks.
@@ -51,9 +53,74 @@ fn matches(source: &str, process: &str) -> bool {
         || process == "chrome" && source.contains("chrome")
         || process == "music.ui" && source.contains("zunemusic")
 }
+/// How strong each frequency is.
+struct Spectrum {
+    window: Vec<f32>,
+    /// Half a circle in 1, 2, 4 … `M` steps, one after the other: cosine and minus sine.
+    turns: Vec<(f32, f32)>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+impl Spectrum {
+    fn new() -> Self {
+        let turn = |i: usize| {
+            let steps = 1 << i.max(1).ilog2();
+            let a = -PI * i.saturating_sub(steps) as f32 / steps as f32;
+            (a.cos(), a.sin())
+        };
+        Self {
+            window: (0..N)
+                .map(|i| 0.5 - 0.5 * (2. * PI * i as f32 / N as f32).cos())
+                .collect(),
+            turns: (0..2 * M).map(turn).collect(),
+            re: vec![0.; M],
+            im: vec![0.; M],
+        }
+    }
+    /// The fast Fourier transform of `N` samples.
+    fn read(&mut self, samples: &VecDeque<f32>) {
+        let mut s = samples.iter().zip(&self.window).map(|(s, w)| s * w);
+        for k in 0..M {
+            let at = ((k as u32).reverse_bits() >> (32 - M.ilog2())) as usize;
+            (self.re[at], self.im[at]) = (s.next().unwrap_or(0.), s.next().unwrap_or(0.))
+        }
+        let mut half = 1;
+        while half < M {
+            let turns = &self.turns[half..2 * half];
+            for (re, im) in self.re.chunks_exact_mut(2 * half).zip(self.im.chunks_exact_mut(2 * half)) {
+                let ((ar, br), (ai, bi)) = (re.split_at_mut(half), im.split_at_mut(half));
+                for ((((ar, ai), br), bi), (c, s)) in ar.iter_mut().zip(ai).zip(br).zip(bi).zip(turns) {
+                    let (xr, xi) = (*br * c - *bi * s, *br * s + *bi * c);
+                    (*br, *bi) = (*ar - xr, *ai - xi);
+                    (*ar, *ai) = (*ar + xr, *ai + xi)
+                }
+            }
+            half *= 2
+        }
+    }
+    /// The square of how strong frequency `k` is, from 1 to `M` - 1.
+    fn power(&self, k: usize) -> f32 {
+        // What the even and the odd samples have in them, taken apart again and put together.
+        let (a, b, c, d) = (self.re[k], self.im[k], self.re[M - k], self.im[M - k]);
+        let (even, odd, (tc, ts)) = ((a + c, b - d), (b + d, c - a), self.turns[M + k]);
+        let (x, y) = (even.0 + tc * odd.0 - ts * odd.1, even.1 + tc * odd.1 + ts * odd.0);
+        (x * x + y * y) / 4.
+    }
+}
+/// The part of the spectrum that belongs to a bar, and how much it is raised.
+fn band(i: usize, rate: f32) -> (usize, usize, f32) {
+    let edge = |k: usize| LOW * (HIGH / LOW).powf(k as f32 / BARS as f32);
+    let bin = |f: f32| (f * N as f32 / rate).round() as usize;
+    let from = bin(edge(i)).clamp(1, M - 1);
+    // Music gets quieter towards the treble; this evens it out.
+    (from, bin(edge(i + 1)).clamp(from + 1, M), 3.4 * (edge(i) / 200.).log2().max(0.))
+}
 /// Turns samples into the heights of the bars.
 struct Bars {
-    window: Vec<f32>,
+    spectrum: Spectrum,
+    /// The bands at this rate.
+    rate: f32,
+    bands: [(usize, usize, f32); BARS],
     /// Slowly falling loudness of the loudest bar, so quiet songs fill the space too.
     top: f32,
     /// How loud the music has been on the whole lately.
@@ -65,9 +132,9 @@ struct Bars {
 impl Bars {
     fn new() -> Self {
         Self {
-            window: (0..N)
-                .map(|i| 0.5 - 0.5 * (2. * PI * i as f32 / N as f32).cos())
-                .collect(),
+            spectrum: Spectrum::new(),
+            rate: 0.,
+            bands: [(1, 2, 0.); BARS],
             top: SILENCE,
             usually: SILENCE,
             usual: [0.4; BARS],
@@ -75,18 +142,13 @@ impl Bars {
         }
     }
     fn look(&mut self, samples: &VecDeque<f32>, rate: f32) -> [f32; BARS] {
-        let mut re: Vec<f32> = samples.iter().zip(&self.window).map(|(s, w)| s * w).collect();
-        re.resize(N, 0.);
-        let mut im = vec![0.; N];
-        fft(&mut re, &mut im);
-        let loud: [f32; BARS] = std::array::from_fn(|i| {
-            let edge = |k: usize| LOW * (HIGH / LOW).powf(k as f32 / BARS as f32);
-            let bin = |f: f32| (f * N as f32 / rate).round() as usize;
-            let from = bin(edge(i)).clamp(1, N / 2 - 1);
-            let to = bin(edge(i + 1)).clamp(from + 1, N / 2);
-            let peak = (from..to).map(|k| re[k].hypot(im[k])).fold(0., f32::max) * 4. / N as f32;
-            // Music gets quieter towards the treble; this evens it out.
-            let tilt = 3.4 * (edge(i) / 200.).log2().max(0.);
+        if self.rate != rate {
+            self.rate = rate;
+            self.bands = std::array::from_fn(|i| band(i, rate))
+        }
+        self.spectrum.read(samples);
+        let loud = self.bands.map(|(from, to, tilt)| {
+            let peak = (from..to).map(|k| self.spectrum.power(k)).fold(0., f32::max).sqrt() * 4. / N as f32;
             20. * peak.max(1e-6).log10() + if peak > 2.5e-4 { tilt } else { 0. }
         });
         let peak = loud.iter().copied().fold(f32::MIN, f32::max);
@@ -126,38 +188,7 @@ impl Bars {
         self.levels
     }
 }
-/// In place; the length is a power of two.
-fn fft(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let (step_im, step_re) = (-2. * PI / len as f32).sin_cos();
-        for start in (0..n).step_by(len) {
-            let (mut wr, mut wi) = (1f32, 0f32);
-            for k in start..start + len / 2 {
-                let m = k + len / 2;
-                let (xr, xi) = (re[m] * wr - im[m] * wi, re[m] * wi + im[m] * wr);
-                (re[m], im[m]) = (re[k] - xr, im[k] - xi);
-                (re[k], im[k]) = (re[k] + xr, im[k] + xi);
-                (wr, wi) = (wr * step_re - wi * step_im, wr * step_im + wi * step_re);
-            }
-        }
-        len *= 2;
-    }
-}
+
 /// Whether this app is playing on this output.
 unsafe fn plays(device: &IMMDevice, source: &str) -> Result<bool> {
     let m: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
@@ -364,6 +395,37 @@ mod tests {
     fn settled(s: &VecDeque<f32>) -> [f32; BARS] {
         let mut b = Bars::new();
         (0..12).map(|_| b.look(s, 48000.)).last().unwrap()
+    }
+    /// Noise, always the same.
+    fn noise() -> VecDeque<f32> {
+        let mut seed = 1u32;
+        (0..N)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                seed as f32 / u32::MAX as f32 - 0.5
+            })
+            .collect()
+    }
+    #[test]
+    fn the_spectrum_is_what_it_is_by_definition() {
+        let (sound, mut s) = (noise(), Spectrum::new());
+        s.read(&sound);
+        for k in [1, 2, 3, 5, 64, 100, 511, 512, 513, 777, 1000, M - 1] {
+            let (mut re, mut im) = (0f64, 0f64);
+            for (i, v) in sound.iter().enumerate() {
+                let a = -std::f64::consts::TAU * (i * k % N) as f64 / N as f64;
+                let v = *v as f64 * s.window[i] as f64;
+                (re, im) = (re + v * a.cos(), im + v * a.sin())
+            }
+            let (is, fast) = (re.hypot(im), s.power(k).sqrt() as f64);
+            assert!((is - fast).abs() < 2e-3, "{k}: {is} {fast}");
+        }
+    }
+    #[test]
+    #[ignore = "Measures, on a computer with nothing else to do"]
+    fn cost_of_the_bars() {
+        let (sound, mut b) = (noise(), Bars::new());
+        crate::cost::time("the bars: one look at the music", 300, || { std::hint::black_box(b.look(&sound, 48000.)); });
     }
     #[test]
     fn each_bar_is_its_own_part_of_the_sound() {
