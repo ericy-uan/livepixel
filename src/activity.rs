@@ -245,6 +245,8 @@ struct Log {
 }
 /// How one AI keeps its logs.
 struct Kind {
+    /// It keeps them open while a session is, so Windows tells late that something was written.
+    open: bool,
     /// Where they are, and how many folders further down at most.
     folders: Vec<(PathBuf, usize)>,
     wanted: fn(&str) -> bool,
@@ -266,8 +268,10 @@ struct Books {
 }
 /// Longer than this is not counted.
 const DAYS: u64 = 30;
-/// A log that grew in the last half hour may grow again unnoticed: Codex keeps its own open.
+/// A log that grew in the last half hour may grow again unnoticed.
 const LIVELY: u64 = 1800;
+/// So do the newest of the last day where they are kept open, however long they have been silent.
+const NEWEST: usize = 5;
 /// All logs written to lately, the newest first. `depth` folders below are looked into.
 fn logs(root: &Path, depth: usize, since: u64, list: &mut Vec<(u64, PathBuf)>) {
     for e in fs::read_dir(root).into_iter().flatten().flatten() {
@@ -288,8 +292,15 @@ impl Books {
     /// Read what is new in the files that were `written`, or in all there are. False if that is nothing.
     fn read(&mut self, kind: &Kind, written: Option<&[PathBuf]>) -> bool {
         let now = epoch();
+        let mut news = false;
         if let Some(list) = written {
             for path in list.iter().filter(|p| p.extension().is_some_and(|x| x == "jsonl")) {
+                if !path.exists() {
+                    // Taken away or moved, which is told in the same way.
+                    self.files.retain(|f| f.1 != *path);
+                    news |= self.logs.remove(path).is_some();
+                    continue;
+                }
                 match self.files.iter_mut().find(|f| f.1 == *path) {
                     Some(f) => f.0 = now,
                     None => self.files.push((now, path.clone())),
@@ -304,9 +315,9 @@ impl Books {
             self.logs.retain(|k, _| there.contains(k));
         }
         self.files.sort_by_key(|f| std::cmp::Reverse(f.0));
-        let mut news = false;
-        for (_, path) in &self.files {
-            if written.is_some_and(|w| !w.contains(path) && !self.logs.get(path).is_some_and(|l| l.lively(now))) {
+        for (i, (time, path)) in self.files.iter().enumerate() {
+            let near = kind.open && i < NEWEST && time + 86400 > now;
+            if written.is_some_and(|w| !near && !w.contains(path) && !self.logs.get(path).is_some_and(|l| l.lively(now))) {
                 continue;
             }
             let log = self.logs.entry(path.clone()).or_default();
@@ -322,9 +333,10 @@ impl Books {
         }
         news
     }
-    fn lively(&self) -> bool {
+    /// Whether one of them may grow unnoticed.
+    fn lively(&self, kind: &Kind) -> bool {
         let now = epoch();
-        self.logs.values().any(|l| l.lively(now))
+        self.logs.values().any(|l| l.lively(now)) || (kind.open && self.files.first().is_some_and(|f| f.0 + 86400 > now))
     }
     /// The sums, if there is anything new in them.
     fn sums(&mut self, day: &mut u64, feed: &mut Feed) {
@@ -532,7 +544,7 @@ fn feed(kind: Kind, mut sum: impl FnMut(&mut Books, &mut Feed, &mut u64) + Send 
                 }
             }
             thread::sleep(STEP);
-            let rest = if books.lively() { Duration::ZERO } else { ROUND.saturating_sub(round.elapsed()) };
+            let rest = if books.lively(&kind) { Duration::ZERO } else { ROUND.saturating_sub(round.elapsed()) };
             let first = written.recv_timeout(rest).ok();
             // One `None` among them, and everything has to be looked at.
             let new: Option<Vec<_>> = first.into_iter().chain(written.try_iter()).collect();
@@ -544,7 +556,7 @@ fn feed(kind: Kind, mut sum: impl FnMut(&mut Books, &mut Feed, &mut u64) + Send 
 /// The sessions of Claude Code on this computer, with the helpers they called in.
 pub fn watch_claude() -> Receiver<Feed> {
     let root = home("CLAUDE_CONFIG_DIR", ".claude").join("projects");
-    feed(Kind { folders: vec![(root.clone(), 5)], wanted: claude_line, line: claude }, move |books, now, day| {
+    feed(Kind { open: false, folders: vec![(root.clone(), 5)], wanted: claude_line, line: claude }, move |books, now, day| {
         // The logs of helpers lie deeper than those of the sessions.
         now.tasks = books.tasks(|p| p.parent().and_then(Path::parent) == Some(&*root));
         books.sums(day, now);
@@ -560,7 +572,7 @@ pub fn watch_claude() -> Receiver<Feed> {
 pub fn watch() -> Receiver<Feed> {
     let root = home("CODEX_HOME", ".codex");
     let folders = ["sessions", "archived_sessions"].map(|f| (root.join(f), 3)).into();
-    feed(Kind { folders, wanted: codex_line, line: codex }, |books, now, day| {
+    feed(Kind { open: true, folders, wanted: codex_line, line: codex }, |books, now, day| {
         now.tasks = books.tasks(|_| true);
         books.sums(day, now);
         // Every task has seen its own reading; the last one counts.
@@ -594,8 +606,8 @@ mod tests {
     fn cost_of_logs() {
         use crate::cost::time;
         for (name, kind) in [
-            ("Claude", Kind { folders: vec![(home("CLAUDE_CONFIG_DIR", ".claude").join("projects"), 5)], wanted: claude_line, line: claude }),
-            ("Codex", Kind { folders: vec![(home("CODEX_HOME", ".codex").join("sessions"), 3)], wanted: codex_line, line: codex }),
+            ("Claude", Kind { open: false, folders: vec![(home("CLAUDE_CONFIG_DIR", ".claude").join("projects"), 5)], wanted: claude_line, line: claude }),
+            ("Codex", Kind { open: true, folders: vec![(home("CODEX_HOME", ".codex").join("sessions"), 3)], wanted: codex_line, line: codex }),
         ] {
             let mut books = Books::default();
             time(&format!("{name}: read all logs"), 1, || { books.read(&kind, None); });
@@ -654,7 +666,7 @@ mod tests {
         fs::write(dir.join("project/two.jsonl"), answer("a", opus) + &answer("b", "")).unwrap();
         fs::write(dir.join("project/session/subagents/three.jsonl"), answer("c", opus) + "{unfinished").unwrap();
         let mut books = Books::default();
-        let kind = Kind { folders: vec![(dir.clone(), 5)], wanted: claude_line, line: claude };
+        let kind = Kind { open: false, folders: vec![(dir.clone(), 5)], wanted: claude_line, line: claude };
         let look = |books: &mut Books, written: Option<&[PathBuf]>, tasks| {
             let news = books.read(&kind, written);
             assert_eq!(books.tasks(|p| p.parent().and_then(Path::parent) == Some(&*dir)).len(), tasks);
@@ -662,20 +674,48 @@ mod tests {
         };
         assert_eq!(look(&mut books, None, 2), (true, 3_000_000));
         let sum = books.ledger.since(0);
-        assert_eq!((sum.cost, sum.more, books.lively()), (12., false, false));
+        assert_eq!((sum.cost, sum.more, books.lively(&kind)), (12., false, false));
         use std::io::Write;
         let two = dir.join("project/two.jsonl");
         let more = |id: &str| fs::OpenOptions::new().append(true).open(&two).unwrap().write_all(answer(id, opus).as_bytes()).unwrap();
         more("d");
         assert_eq!((look(&mut books, None, 2), look(&mut books, None, 2)), ((true, 4_000_000), (false, 4_000_000)));
         // It may grow again without a word, so it is looked at although another one was named. A folder is no log.
-        assert!(books.lively());
+        assert!(books.lively(&kind));
         more("e");
         assert_eq!(look(&mut books, Some(&[dir.join("project")]), 2), (true, 5_000_000));
         // One that was not there before.
         let three = dir.join("project/three.jsonl");
         fs::write(&three, answer("f", opus)).unwrap();
-        assert_eq!(look(&mut books, Some(&[three.clone(), three]), 3), (true, 6_000_000));
+        assert_eq!(look(&mut books, Some(&[three.clone(), three.clone()]), 3), (true, 6_000_000));
+        // One that was taken away is gone at once. What it had cost stays.
+        fs::remove_file(&three).unwrap();
+        assert_eq!(look(&mut books, Some(&[three.clone()]), 2), (true, 6_000_000));
+        assert_eq!(look(&mut books, Some(&[three]), 2), (false, 6_000_000));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_log_that_is_kept_open_is_looked_at_without_a_word() {
+        let dir = std::env::temp_dir().join(format!("livepixel-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let line = |s: &str| format!(r#"{{"type":"event_msg","timestamp":"2026-12-28T10:05:05.0Z","payload":{{"type":"{s}"}}}}"#) + "\n";
+        for i in 0..NEWEST + 2 {
+            fs::write(dir.join(format!("{i}.jsonl")), line("task_complete")).unwrap()
+        }
+        for (open, seen) in [(true, NEWEST), (false, 0)] {
+            let kind = Kind { open, folders: vec![(dir.clone(), 3)], wanted: codex_line, line: codex };
+            let mut books = Books::default();
+            books.read(&kind, None);
+            // Written before anybody looked, so none of them has grown since.
+            assert_eq!((books.lively(&kind), books.read(&kind, Some(&[]))), (open, false));
+            for (_, path) in books.files.clone() {
+                use std::io::Write;
+                fs::OpenOptions::new().append(true).open(path).unwrap().write_all(line("task_started").as_bytes()).unwrap()
+            }
+            assert_eq!(books.read(&kind, Some(&[])), open);
+            assert_eq!(books.logs.values().filter(|l| l.grew > 0).count(), seen);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
