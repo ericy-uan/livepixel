@@ -5,8 +5,8 @@ use crate::util::{hwnd, id, text};
 use crate::Post;
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -487,7 +487,12 @@ struct Turns(AtomicU32);
 impl Turns {
     /// Start or stop. The number it goes by from now on, or nothing if that is how it was.
     fn set(&self, on: bool) -> Option<u32> {
-        self.0.try_update(SeqCst, SeqCst, |t| (t % 2 == !on as u32).then_some(t + 1)).ok().map(|t| t + 1)
+        let now = self.0.load(SeqCst);
+        if (now % 2 == 1) == on {
+            return None;
+        }
+        // Whoever is faster has done the same.
+        self.0.compare_exchange(now, now + 1, SeqCst, SeqCst).ok().map(|t| t + 1)
     }
     fn is(&self, turn: u32) -> bool {
         self.0.load(SeqCst) == turn
@@ -498,18 +503,31 @@ impl Turns {
     }
 }
 static TURNS: Turns = Turns(AtomicU32::new(0));
+/// Ends a turn when it goes, also when there was no thread to be had for it.
+struct Over(u32);
+impl Drop for Over {
+    fn drop(&mut self) {
+        TURNS.over(self.0)
+    }
+}
+/// Only one collects at a time. It holds this from before its window is there until that is gone.
+static ONE: Mutex<()> = Mutex::new(());
 
 /// Start collecting icons, and do not wait for it. Programs are asked to send theirs again.
 pub fn start(post: Post<Event>) {
     let Some(turn) = TURNS.set(true) else { return };
+    let over = Over(turn);
     crate::util::thread("tray", move || {
         // Better after Explorer has put its taskbar away, for what is asked of that goes to whoever is in front. But not
         // at any price.
         crate::taskbar::finish(Duration::from_millis(300));
+        // The one before may still be waiting for an answer from Explorer.
+        let one = ONE.lock();
         if TURNS.is(turn) {
-            collect(post, turn);
-            TURNS.over(turn);
+            collect(post, turn)
         }
+        drop(over);
+        drop(one)
     });
 }
 fn collect(post: Post<Event>, turn: u32) {
@@ -553,12 +571,13 @@ pub fn stop() {
         unsafe {
             let _ = PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-        for _ in 0..100 {
-            if WINDOW.load(Relaxed) == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
+    }
+    // Until its window is gone, also one that is just being made. What is asked of Explorer next must not go there.
+    for _ in 0..100 {
+        if !matches!(ONE.try_lock(), Err(TryLockError::WouldBlock)) {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
