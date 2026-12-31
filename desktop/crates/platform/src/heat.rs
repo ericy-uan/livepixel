@@ -13,19 +13,31 @@ fn sane(v: f64) -> Option<f32> {
 
 /// How long one zone speaks for all of them.
 const CHOICE: Duration = Duration::from_secs(5);
+/// So often in a row they must say something else to have a sensor each. Once may be chance: they are read one after
+/// the other.
+const OWN: u32 = 3;
 
 /// The warmest thermal zone Windows knows, which on a computer with one is the processor's.
 ///
 /// For each zone Windows goes and asks the firmware, which costs the computer far more than this thread sees, and often
-/// several of them share one sensor. So most of the time only the zone that counts is asked.
+/// several of them share one sensor. Then most of the time only one of them is asked.
 #[derive(Default)]
 pub struct Cpu {
     all: Option<Query>,
     failed: Option<Instant>,
     one: Option<(String, Query)>,
     chosen: Option<Instant>,
+    /// How often in a row they did not say the same.
+    apart: u32,
     buf: Vec<u64>,
     name: String,
+}
+/// Whether one may speak for all of them. Those that have a sensor each never do.
+fn alike(apart: &mut u32, all: &[(String, f32)], warmest: f32) -> bool {
+    if *apart < OWN {
+        *apart = if all.iter().all(|z| z.1 > warmest - 0.5) { 0 } else { *apart + 1 };
+    }
+    *apart == 0
 }
 impl Cpu {
     pub fn sample(&mut self) -> Option<f32> {
@@ -50,13 +62,12 @@ impl Cpu {
     fn choose(&mut self) -> Option<f32> {
         let all = zones(self.all.as_ref()?, &mut self.buf, &mut self.name);
         let warmest = all.iter().map(|z| z.1).reduce(f32::max)?;
-        self.chosen = Some(Instant::now());
-        let first = |name: &str| all.iter().find(|z| z.0 == name && z.1 > warmest - 0.5).map(|z| z.1);
-        if let Some(t) = self.one.as_ref().and_then(|o| first(&o.0)) {
-            return Some(t);
+        self.chosen = alike(&mut self.apart, &all, warmest).then(Instant::now);
+        if self.chosen.is_none() || self.one.as_ref().is_some_and(|o| all.iter().any(|z| z.0 == o.0)) {
+            return Some(warmest);
         }
-        // Of those that say the same, the one that says it fastest.
-        let timed = all.iter().filter(|z| first(&z.0).is_some()).filter_map(|z| {
+        // The one that says it fastest.
+        let timed = all.iter().filter_map(|z| {
             let q = open(PCWSTR(HSTRING::from(format!(r"\Thermal Zone Information({})\High Precision Temperature", z.0)).as_ptr()))?;
             let asked = Instant::now();
             let there = !zones(&q, &mut self.buf, &mut self.name).is_empty();
@@ -122,19 +133,22 @@ extern "system" {
 #[derive(Default)]
 pub struct Gpu {
     adapter: Option<u32>,
-    failed: Option<Instant>,
+    card: Option<LUID>,
+    looked: Option<Instant>,
 }
 impl Gpu {
     pub fn sample(&mut self) -> Option<f32> {
-        if self.adapter.is_none() {
-            if self.failed.is_some_and(|at| at.elapsed() < RETRY) {
-                return None;
+        if self.looked.is_none_or(|at| at.elapsed() >= RETRY) {
+            self.looked = Some(Instant::now());
+            let card = main_card();
+            if self.adapter.is_none() || self.card != card {
+                self.close();
+                self.card = card;
+                self.adapter = card.and_then(|luid| {
+                    let mut o = OpenAdapter { luid, adapter: 0 };
+                    (unsafe { D3DKMTOpenAdapterFromLuid(&mut o) } >= 0).then_some(o.adapter)
+                });
             }
-            self.adapter = main_card().and_then(|luid| {
-                let mut o = OpenAdapter { luid, adapter: 0 };
-                (unsafe { D3DKMTOpenAdapterFromLuid(&mut o) } >= 0).then_some(o.adapter)
-            });
-            self.failed = self.adapter.is_none().then(Instant::now);
         }
         let mut data = PerfData::default();
         let mut q = Query2 { adapter: self.adapter?, kind: ADAPTER_PERFDATA, data: (&mut data as *mut PerfData).cast(), size: size_of::<PerfData>() as u32 };
@@ -142,7 +156,7 @@ impl Gpu {
         if !ok {
             // The card was reset or taken out: look for it again later.
             self.close();
-            self.failed = Some(Instant::now());
+            self.looked = Some(Instant::now());
         }
         if ok { sane(data.temperature as f64 / 10.0) } else { None }
     }
@@ -168,6 +182,20 @@ mod tests {
         assert_eq!(sane(-273.15), None);
         assert_eq!(sane(6000.0), None);
         assert_eq!(sane(71.0), Some(71.0));
+    }
+
+    #[test]
+    fn one_zone_speaks_for_all_only_if_they_say_the_same() {
+        let zones = |a: f32, b: f32| [("one".to_string(), a), ("two".to_string(), b)];
+        let mut apart = 0;
+        let mut ask = |a: f32, b: f32| alike(&mut apart, &zones(a, b), a.max(b));
+        assert!(ask(60.0, 60.0));
+        // One reading fell between two values.
+        assert!(!ask(60.0, 61.0) && ask(61.0, 61.0));
+        for _ in 0..OWN {
+            assert!(!ask(50.0, 45.0));
+        }
+        assert!(!ask(50.0, 50.0), "two sensors that just meet");
     }
 
     /// Prints what this computer says: `cargo test -p livepixel-platform heat -- --ignored --nocapture`.
