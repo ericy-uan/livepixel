@@ -2,6 +2,7 @@
 use std::{
     collections::HashMap,
     fs,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     thread,
@@ -14,7 +15,7 @@ use windows::{
 /// Between two looks at a file that may still be written.
 const GROWING: Duration = Duration::from_millis(600);
 /// Nobody goes on with a file that has not grown for so long.
-const GIVEN_UP: Duration = Duration::from_secs(120);
+const GIVEN_UP: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 120 });
 /// Looked at that often even if Windows says nothing, in case it cannot tell of some folder.
 const ANYWAY: Duration = Duration::from_secs(30);
 /// The same for a folder that is not there or not to be read, or of which Windows never tells.
@@ -70,20 +71,28 @@ fn files(folder: &Path) -> Option<Files> {
     }
     Some(all)
 }
+/// Which folder it is, whatever its name: its number, and that of its drive. When it was made does not tell that. Two of
+/// them can be made at the same moment, and on some network drives the time changes with every new file.
+fn which(folder: &Path) -> Option<[u32; 3]> {
+    let folder = fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(folder).ok()?;
+    let mut all = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(folder.as_raw_handle()), &mut all) }.ok()?;
+    Some([all.dwVolumeSerialNumber, all.nFileIndexHigh, all.nFileIndexLow])
+}
 /// A folder with captures, and what is known of it.
 struct Watched {
     path: PathBuf,
     bell: Option<Bell>,
     known: Files,
-    /// When the folder itself was made. There may be another one under its name, such as on the next stick.
-    born: Option<SystemTime>,
+    /// There may be another one under its name, such as on the next stick.
+    which: Option<[u32; 3]>,
     /// When it was read, or since when it was not to be read.
     seen: SystemTime,
 }
 impl Watched {
     /// What is in it now is not new.
     fn new(path: PathBuf) -> Self {
-        let mut all = Self { path, bell: None, known: Files::new(), born: None, seen: SystemTime::now() };
+        let mut all = Self { path, bell: None, known: Files::new(), which: None, seen: SystemTime::now() };
         all.look(true);
         all
     }
@@ -95,17 +104,17 @@ impl Watched {
             self.bell = Bell::new(&self.path)
         }
         let now = SystemTime::now() - TICK;
-        let born = fs::metadata(&self.path).and_then(|m| m.created()).ok();
+        let which = which(&self.path);
         let Some(all) = files(&self.path) else {
             // Try again soon. Its files stay known, so that they are not new when it is back.
             self.bell = None;
             return vec![];
         };
         // Another one brings its files along. Of those, only what was made in the meantime is new.
-        let other = born.is_none() || born != self.born;
+        let other = which.is_none() || which != self.which;
         let new = |(path, made): &(&PathBuf, &Option<SystemTime>)| !self.known.contains_key(*path) && (!other || **made >= Some(self.seen));
         let new = all.iter().filter(new).map(|(path, _)| path.clone()).collect();
-        (self.known, self.born, self.seen) = (all, born, now);
+        (self.known, self.which, self.seen) = (all, which, now);
         new
     }
 }
@@ -187,6 +196,11 @@ pub fn watch() -> Receiver<String> {
                     }
                     return false;
                 }
+                // Gone along with its folder. When that is back, it is new once more.
+                if let Some(dir) = dirs.iter_mut().find(|d| now == 0 && path.parent() == Some(&d.path) && !d.path.exists()) {
+                    dir.known.remove(path);
+                    return false;
+                }
                 if now != *size {
                     (*size, *since) = (now, last_look)
                 }
@@ -199,8 +213,9 @@ pub fn watch() -> Receiver<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::FileTimesExt;
     #[test]
-    #[ignore = "Waits for the look that comes anyway, half a minute"]
+    #[ignore = "Waits for the look that comes anyway, a minute"]
     fn a_folder_that_was_moved_away_and_made_anew_is_followed() {
         let home = std::env::temp_dir().join(format!("livepixel-moved-{}", std::process::id()));
         let there = home.join("Captures");
@@ -237,6 +252,17 @@ mod tests {
             fs::rename(there.join("part"), &whole).unwrap();
             assert_eq!(new.recv_timeout(Duration::from_secs(3)).map(PathBuf::from).as_ref(), Ok(&whole));
         }
+        // Its drive is pulled out right after it was written, and stays away for longer than anybody waits for a file.
+        for soon in [0, 200, 900] {
+            fs::write(there.join(format!("last {soon}.png")), "picture").unwrap();
+            thread::sleep(Duration::from_millis(soon));
+            fs::rename(&there, home.join("Later")).unwrap();
+            thread::sleep(GIVEN_UP + GROWING * 3);
+            fs::rename(home.join("Later"), &there).unwrap();
+            let told = new.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(told.ends_with(&format!("last {soon}.png")), "{told}");
+            assert!(new.recv_timeout(GROWING * 3).is_err(), "and only once");
+        }
         let _ = fs::remove_dir_all(&home);
     }
     /// A folder of its own for a test, gone with it.
@@ -260,6 +286,10 @@ mod tests {
         let put = |dir: &Path, name: &str| fs::write(dir.join(name), "picture").unwrap();
         // Two things made right after each other can have the same time.
         let moment = || thread::sleep(TICK * 2);
+        let dated = |dir: &Path, made: SystemTime| {
+            let dir = fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(dir).unwrap();
+            dir.set_times(fs::FileTimes::new().set_created(made)).unwrap()
+        };
         fs::create_dir(&away).unwrap();
         put(&away, "old.png");
         moment();
@@ -297,10 +327,22 @@ mod tests {
         put(&there, "first.png");
         assert_eq!(look(), ["first.png"]);
         assert!(look().is_empty());
-        // Another folder in its place, with files of its own.
+        // On some network drives the folder looks as if it was made anew with every file.
+        for name in ["short.mp4", "long.mp4"] {
+            put(&home.0, name);
+            moment();
+            assert!(look().is_empty());
+            moment();
+            fs::rename(home.0.join(name), there.join(name)).unwrap();
+            dated(&there, SystemTime::now());
+            assert_eq!(look(), [name]);
+        }
+        // Another folder in its place, with files of its own. It was made at the same time.
         moment();
         fs::create_dir(&away).unwrap();
         put(&away, "another.png");
+        let made = fs::metadata(&there).unwrap().created().unwrap();
+        dated(&away, made);
         moment();
         assert!(look().is_empty());
         fs::rename(&there, home.0.join("Before")).unwrap();
