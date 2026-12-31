@@ -813,8 +813,9 @@ impl View {
             let since = now.duration_since(t).as_secs_f32();
             since > 1.2 && (since > 5. || livepixel_platform::util::idle_seconds() as f32 <= since)
         });
-        // Open it covers what it would have to look at, and on the way back it is still too large.
-        if !(opening || (!self.opened && !fresh && due)) {
+        // Open it covers what it would have to look at, and so does the glass while it still gets smaller.
+        let there = || self.back.glass().is_none_or(|g| g.settled(now));
+        if !(opening || (!self.opened && !fresh && due && there())) {
             return false;
         }
         let k = self.screen.scale;
