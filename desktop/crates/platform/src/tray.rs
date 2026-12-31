@@ -5,8 +5,9 @@ use crate::util::{hwnd, id, text};
 use crate::Post;
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -481,12 +482,38 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     }
 }
 
-/// Start collecting icons. Programs are asked to send theirs again.
-pub fn start(post: Post<Event>) {
-    if WINDOW.load(Relaxed) != 0 {
-        return;
+/// Goes up whenever collecting starts or stops: odd as long as somebody wants the icons.
+struct Turns(AtomicU32);
+impl Turns {
+    /// Start or stop. The number it goes by from now on, or nothing if that is how it was.
+    fn set(&self, on: bool) -> Option<u32> {
+        self.0.try_update(SeqCst, SeqCst, |t| (t % 2 == !on as u32).then_some(t + 1)).ok().map(|t| t + 1)
     }
-    crate::util::thread("tray", move || unsafe {
+    fn is(&self, turn: u32) -> bool {
+        self.0.load(SeqCst) == turn
+    }
+    /// It came to an end by itself. Whoever has stopped or started it since then knows better.
+    fn over(&self, turn: u32) {
+        let _ = self.0.compare_exchange(turn, turn + 1, SeqCst, SeqCst);
+    }
+}
+static TURNS: Turns = Turns(AtomicU32::new(0));
+
+/// Start collecting icons, and do not wait for it. Programs are asked to send theirs again.
+pub fn start(post: Post<Event>) {
+    let Some(turn) = TURNS.set(true) else { return };
+    crate::util::thread("tray", move || {
+        // Better after Explorer has put its taskbar away, for what is asked of that goes to whoever is in front. But not
+        // at any price.
+        crate::taskbar::finish(Duration::from_millis(300));
+        if TURNS.is(turn) {
+            collect(post, turn);
+            TURNS.over(turn);
+        }
+    });
+}
+fn collect(post: Post<Event>, turn: u32) {
+    unsafe {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
@@ -503,19 +530,25 @@ pub fn start(post: Post<Event>) {
             }
         });
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        WINDOW.store(id(h), Relaxed);
+        WINDOW.store(id(h), SeqCst);
+        if !TURNS.is(turn) {
+            // Stopped a moment before there was a window to close.
+            let _ = DestroyWindow(h);
+        }
         SetTimer(Some(h), RAISE, 2000, None);
         let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
         }
-        WINDOW.store(0, Relaxed);
-        let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
-    });
+        WINDOW.store(0, SeqCst);
+    }
 }
 pub fn stop() {
-    let h = WINDOW.load(Relaxed);
+    if TURNS.set(false).is_none() {
+        return;
+    }
+    let h = WINDOW.load(SeqCst);
     if h != 0 {
         unsafe {
             let _ = PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -524,7 +557,7 @@ pub fn stop() {
             if WINDOW.load(Relaxed) == 0 {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
@@ -606,6 +639,21 @@ mod tests {
             b[8 + 24 + i * 2..][..2].copy_from_slice(&u.to_le_bytes());
         }
         b
+    }
+    #[test]
+    fn nobody_collects_twice_or_after_being_stopped() {
+        let t = Turns(AtomicU32::new(0));
+        assert_eq!(t.set(false), None, "nothing to stop");
+        let first = t.set(true).unwrap();
+        assert!(t.is(first));
+        assert_eq!(t.set(true), None, "one is enough");
+        assert!(t.set(false).is_some());
+        assert!(!t.is(first), "it has to go");
+        let second = t.set(true).unwrap();
+        t.over(first);
+        assert!(t.is(second), "the first one has no say any more");
+        t.over(second);
+        assert!(t.set(false).is_none() && t.set(true).is_some(), "one that ended by itself can be started again");
     }
     #[test]
     fn life_of_an_icon() {

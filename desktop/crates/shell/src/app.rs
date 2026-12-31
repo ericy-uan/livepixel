@@ -1437,10 +1437,9 @@ impl App {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
+            // Explorer may take a while to answer. Nothing here waits for that, or the bar would come so much later.
             taskbar::hide();
             self.after(Tick::Cover, 500);
-            // Better before there is a tray host of ours in between, but not at any price.
-            taskbar::finish(Duration::from_millis(300));
             tray::start(self.link.post(Msg::Tray));
         } else if on {
             tray::stop();
