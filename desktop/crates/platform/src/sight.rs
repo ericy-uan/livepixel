@@ -4,7 +4,7 @@ use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
-use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -15,9 +15,11 @@ struct Sight {
 thread_local!(static NOW: Cell<Sight> = const { Cell::new(Sight { locked: false, dark: false }) });
 
 /// From now on Windows tells this window, which passes its messages on to [`told`].
+///
+/// The display is the one of this session. Seen from elsewhere the computer's own may well be off.
 pub fn tell(h: HWND) {
     unsafe {
-        let _ = RegisterPowerSettingNotification(h.into(), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        let _ = RegisterPowerSettingNotification(h.into(), &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
         let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
     }
 }
@@ -31,10 +33,11 @@ pub unsafe fn told(m: u32, w: WPARAM, l: LPARAM) -> Option<bool> {
     let mut now = was;
     match (m, w.0 as u32) {
         (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => now.locked = true,
-        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => now.locked = false,
+        // Whoever has just signed in sees something.
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => now = Sight::default(),
         (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) => {
             let s = &*(l.0 as *const POWERBROADCAST_SETTING);
-            if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+            if s.PowerSetting == GUID_SESSION_DISPLAY_STATUS {
                 // 1 is on, 2 is dimmed.
                 now.dark = s.Data[0] == 0;
             }
@@ -50,7 +53,7 @@ pub unsafe fn told(m: u32, w: WPARAM, l: LPARAM) -> Option<bool> {
 mod tests {
     use super::*;
     fn display(on: u8) -> Option<bool> {
-        let s = POWERBROADCAST_SETTING { PowerSetting: GUID_CONSOLE_DISPLAY_STATE, DataLength: 4, Data: [on] };
+        let s = POWERBROADCAST_SETTING { PowerSetting: GUID_SESSION_DISPLAY_STATUS, DataLength: 4, Data: [on] };
         unsafe { told(WM_POWERBROADCAST, WPARAM(PBT_POWERSETTINGCHANGE as usize), LPARAM(&raw const s as isize)) }
     }
     fn session(what: u32) -> Option<bool> {
@@ -65,5 +68,7 @@ mod tests {
         assert_eq!(session(WTS_SESSION_UNLOCK), Some(true));
         assert_eq!((display(2), display(0), display(1)), (None, Some(false), Some(true)));
         assert_eq!(unsafe { told(WM_POWERBROADCAST, WPARAM(PBT_APMRESUMEAUTOMATIC as usize), LPARAM(0)) }, None);
+        // Signing in counts, whatever was said about the display.
+        assert_eq!((session(WTS_SESSION_LOCK), display(0), session(WTS_SESSION_UNLOCK)), (Some(false), None, Some(true)));
     }
 }
