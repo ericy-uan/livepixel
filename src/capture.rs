@@ -1,6 +1,6 @@
 //! Track accepted media only. OpenCapture owns its shortcut, review workflow and clipboard.
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
@@ -13,13 +13,12 @@ use windows::{
 };
 /// Between two looks at a file that may still be written.
 const GROWING: Duration = Duration::from_millis(600);
+/// Nobody goes on with a file that has not grown for so long.
+const GIVEN_UP: Duration = Duration::from_secs(120);
 /// Looked at that often even if Windows says nothing, in case it cannot tell of some folder.
 const ANYWAY: Duration = Duration::from_secs(30);
-/// The same while one of the folders is not there.
+/// The same for a folder that is not there, or of which Windows never tells.
 const MISSING: Duration = Duration::from_secs(2);
-/// A folder notes when it was changed. Two changes in a row can leave the same time behind, on some drives for two
-/// seconds, so a time younger than this says nothing yet.
-const DOUBTFUL: Duration = Duration::from_secs(3);
 /// Have OpenCapture choose an area, for a picture or for a recording. It is started when it is not running, and started
 /// again when it does not answer.
 pub fn ask(record: bool) {
@@ -53,57 +52,55 @@ pub fn folders() -> [PathBuf; 2] {
             .unwrap_or_else(|| base[i].clone())
     })
 }
-/// The pictures and videos in it, if it can be read.
-fn files(folder: &PathBuf) -> Option<HashSet<PathBuf>> {
-    let all = fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .map(|d| d.path())
-        .filter(|p| {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            ["png", "jpg", "jpeg", "avi", "mp4", "webm", "mov"].contains(&ext.as_str())
-        })
-        .collect();
+/// The pictures and videos in a folder, and when each was made.
+type Files = HashMap<PathBuf, Option<SystemTime>>;
+/// Nothing if it cannot be read to the end: with half of it, the other half would be new the next time.
+fn files(folder: &Path) -> Option<Files> {
+    let mut all = Files::new();
+    for file in fs::read_dir(folder).ok()? {
+        let file = file.ok()?;
+        let path = file.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ["png", "jpg", "jpeg", "avi", "mp4", "webm", "mov"].contains(&ext.as_str()) {
+            // Windows tells this along with the name, and no file has to be opened for it.
+            all.insert(path, file.metadata().and_then(|m| m.created()).ok());
+        }
+    }
     Some(all)
 }
 /// A folder with captures, and what is known of it.
 struct Watched {
     path: PathBuf,
-    known: HashSet<PathBuf>,
-    /// When it was changed, as far as `known` goes.
-    changed: Option<SystemTime>,
-    /// Since when it cannot be read.
-    gone: Option<SystemTime>,
+    bell: Option<Bell>,
+    known: Files,
+    /// When the folder itself was made. There may be another one under its name, such as on the next stick.
+    born: Option<SystemTime>,
+    /// When it was read, or since when it was not to be read.
+    seen: SystemTime,
 }
 impl Watched {
     /// What is in it now is not new.
     fn new(path: PathBuf) -> Self {
-        let mut all = Self { path, known: HashSet::new(), changed: None, gone: None };
-        all.look();
+        let mut all = Self { path, bell: None, known: Files::new(), born: None, seen: SystemTime::now() };
+        all.look(true);
         all
     }
-    /// The pictures and videos that came into it since the last look.
-    fn look(&mut self) -> Vec<PathBuf> {
-        let changed = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if changed.is_some() && changed == self.changed {
-            return vec![];
+    /// The pictures and videos that came into it since the last look. With a new bell if there is none, or `anew`: it
+    /// belongs to the folder and not to its name, and goes along with one that is moved away without a sound.
+    fn look(&mut self, anew: bool) -> Vec<PathBuf> {
+        // Before the look, so that nothing is missed.
+        if anew || self.bell.is_none() {
+            self.bell = Bell::new(&self.path)
         }
-        let Some(all) = files(&self.path) else {
-            // Its files stay known: they are not new when it is back.
-            self.changed = None;
-            self.gone.get_or_insert_with(SystemTime::now);
-            return vec![];
-        };
-        // Of those that it brings along, only what was made in the meantime is new.
-        let gone = self.gone.take();
-        let made = |p: &Path| fs::metadata(p).and_then(|m| m.created()).ok();
-        let new = all.difference(&self.known).filter(|p| gone.is_none() || made(p) >= gone).cloned().collect();
-        self.known = all;
-        self.changed = changed.filter(|t| t.elapsed().is_ok_and(|e| e > DOUBTFUL));
+        let now = SystemTime::now();
+        let born = fs::metadata(&self.path).and_then(|m| m.created()).ok();
+        // Its files stay known while it cannot be read: they are not new when it is back.
+        let Some(all) = files(&self.path) else { return vec![] };
+        // Another one brings its files along. Of those, only what was made in the meantime is new.
+        let other = born.is_none() || born != self.born;
+        let new = |(path, made): &(&PathBuf, &Option<SystemTime>)| !self.known.contains_key(*path) && (!other || **made >= Some(self.seen));
+        let new = all.iter().filter(new).map(|(path, _)| path.clone()).collect();
+        (self.known, self.born, self.seen) = (all, born, now);
         new
     }
 }
@@ -122,7 +119,7 @@ impl Bell {
             thread::sleep(most);
             return None;
         }
-        match unsafe { WaitForMultipleObjects(&all, false, most.as_millis() as u32) } {
+        match unsafe { WaitForMultipleObjects(&all, false, most.as_millis() as u32 + 1) } {
             WAIT_TIMEOUT => None,
             first => {
                 // Set again before anybody looks, so that nothing is missed. A folder that was deleted does not ring.
@@ -141,69 +138,54 @@ pub fn watch() -> Receiver<String> {
     let (tx, rx) = mpsc::channel();
     livepixel_platform::util::thread("captures", move || {
         let notes = livepixel::capture_data();
-        let (mut said, mut bells) = (Bell::new(&notes), folders().map(|dir| Bell::new(&dir)));
+        let mut said = Bell::new(&notes);
         let mut dirs = folders().map(Watched::new);
-        let mut waiting: Vec<(PathBuf, u64, SystemTime)> = vec![];
-        let mut last_look = Instant::now();
+        let mut waiting: Vec<(PathBuf, u64, Instant)> = vec![];
+        let (mut last_look, mut last_round) = (Instant::now(), Instant::now());
         loop {
             let most = if !waiting.is_empty() {
                 GROWING.saturating_sub(last_look.elapsed())
-            } else if bells.iter().all(Option::is_some) {
-                ANYWAY
+            } else if dirs.iter().all(|d| d.bell.is_some()) {
+                ANYWAY.saturating_sub(last_round.elapsed())
             } else {
                 MISSING
             };
-            let rung = Bell::wait(bells.iter().chain([&said]).flatten(), most);
-            // They belong to the folders and not to their names, and go with one that is moved away without a sound.
-            if rung == Some(false) || (rung.is_none() && waiting.is_empty()) {
-                (said, bells) = (None, [None, None])
-            }
+            let rung = Bell::wait(dirs.iter().filter_map(|d| d.bell.as_ref()).chain(&said), most);
             // A file that is written makes itself heard with every piece, and a thousand of them may come or go at once.
             // Two looks lie further apart than that, which also gives a file the time to grow.
             if rung.is_some() {
                 thread::sleep(GROWING.saturating_sub(last_look.elapsed()))
             }
             last_look = Instant::now();
-            for ((dir, bell), path) in dirs.iter_mut().zip(&mut bells).zip(folders()) {
-                if dir.path != path {
-                    *dir = Watched::new(path);
-                    *bell = None
-                }
-                if bell.is_none() {
-                    *bell = Bell::new(&dir.path)
-                }
+            let anew = rung == Some(false) || last_round.elapsed() >= ANYWAY;
+            if anew {
+                last_round = last_look
             }
-            if said.is_none() {
+            if anew || said.is_none() {
                 said = Bell::new(&notes)
             }
-            for dir in &mut dirs {
-                waiting.extend(dir.look().into_iter().map(|path| (path, 0, SystemTime::now())))
+            for (dir, path) in dirs.iter_mut().zip(folders()) {
+                if dir.path != path {
+                    *dir = Watched::new(path)
+                } else if anew || rung.is_some() || dir.bell.is_none() {
+                    waiting.extend(dir.look(anew).into_iter().map(|path| (path, 0, last_look)))
+                }
             }
             waiting.retain_mut(|(path, size, since)| {
-                if since.elapsed().unwrap_or_default().as_secs() > 120 {
+                let now = path.metadata().map_or(0, |m| m.len());
+                if now > 0 && now == *size {
+                    let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                    let prefs = livepixel::Prefs::load();
+                    if if matches!(ext.as_str(), "png" | "jpg" | "jpeg") { prefs.import_images } else { prefs.import_videos } {
+                        let _ = tx.send(path.to_string_lossy().into_owned());
+                        crate::shell::news()
+                    }
                     return false;
                 }
-                if let Ok(meta) = path.metadata() {
-                    if meta.len() > 0 && meta.len() == *size {
-                        let ext = path
-                            .extension()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_ascii_lowercase();
-                        let prefs = livepixel::Prefs::load();
-                        if if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
-                            prefs.import_images
-                        } else {
-                            prefs.import_videos
-                        } {
-                            let _ = tx.send(path.to_string_lossy().into_owned());
-                            crate::shell::news()
-                        }
-                        return false;
-                    }
-                    *size = meta.len();
+                if now != *size {
+                    (*size, *since) = (now, last_look)
                 }
-                true
+                since.elapsed() < GIVEN_UP
             });
         }
     });
@@ -242,6 +224,14 @@ mod tests {
         fs::rename(home.join("Later"), &there).unwrap();
         assert!(shot("four.png") < Duration::from_secs(3));
         assert!(new.recv_timeout(GROWING * 3).is_err(), "the others are known");
+        // Written under another name, which is changed at any moment before or after a look.
+        for i in 0..8 {
+            let whole = there.join(format!("named {i}.png"));
+            fs::write(there.join("part"), "picture").unwrap();
+            thread::sleep(GROWING / 2 + GROWING * i / 8);
+            fs::rename(there.join("part"), &whole).unwrap();
+            assert_eq!(new.recv_timeout(Duration::from_secs(3)).map(PathBuf::from).as_ref(), Ok(&whole));
+        }
         let _ = fs::remove_dir_all(&home);
     }
     /// A folder of its own for a test, gone with it.
@@ -270,39 +260,47 @@ mod tests {
         moment();
         // Not there at the start, like one on a drive that is plugged in later.
         let mut w = Watched::new(there.clone());
-        assert!(w.look().is_empty());
+        let mut look = || {
+            let mut new: Vec<_> = w.look(false).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            new.sort();
+            // It rings only where it is, and a folder with a bell in it can still be moved.
+            assert_eq!(w.bell.is_some(), there.exists());
+            w.bell = None;
+            new
+        };
+        assert!(look().is_empty());
         fs::rename(&away, &there).unwrap();
-        assert!(w.look().is_empty(), "it was made before");
+        assert!(look().is_empty(), "it was made before");
         put(&there, "new.png");
         put(&there, "words.txt");
-        assert_eq!(w.look(), [there.join("new.png")]);
-        // Away for a while.
-        fs::rename(&there, &away).unwrap();
-        assert!(w.look().is_empty());
+        assert_eq!(look(), ["new.png"]);
+        // Away for a while. What came right before that, or was made long ago, is new all the same.
+        put(&home.0, "recorded.mp4");
         moment();
+        put(&there, "late.png");
+        fs::rename(home.0.join("recorded.mp4"), there.join("recorded.mp4")).unwrap();
+        fs::rename(&there, &away).unwrap();
+        assert!(look().is_empty());
         put(&away, "meanwhile.png");
         fs::rename(&away, &there).unwrap();
-        assert_eq!(w.look(), [there.join("meanwhile.png")]);
+        assert_eq!(look(), ["late.png", "meanwhile.png", "recorded.mp4"]);
         // The first capture may be what makes the folder.
         fs::remove_dir_all(&there).unwrap();
-        assert!(w.look().is_empty());
+        assert!(look().is_empty());
         moment();
         fs::create_dir(&there).unwrap();
         put(&there, "first.png");
-        assert_eq!(w.look(), [there.join("first.png")]);
-        assert!(w.look().is_empty());
-    }
-    #[test]
-    fn a_file_that_gets_its_name_right_after_a_look_is_found() {
-        let home = Place::new("renamed");
-        let mut w = Watched::new(home.0.clone());
-        for i in 0..40 {
-            let (part, whole) = (home.0.join("part"), home.0.join(format!("{i}.png")));
-            fs::write(&part, "picture").unwrap();
-            assert!(w.look().is_empty());
-            fs::rename(&part, &whole).unwrap();
-            assert_eq!(w.look(), [whole]);
-        }
+        assert_eq!(look(), ["first.png"]);
+        assert!(look().is_empty());
+        // Another folder in its place, with files of its own.
+        fs::create_dir(&away).unwrap();
+        put(&away, "another.png");
+        moment();
+        assert!(look().is_empty());
+        fs::rename(&there, home.0.join("Before")).unwrap();
+        fs::rename(&away, &there).unwrap();
+        put(&there, "its first.png");
+        assert_eq!(look(), ["its first.png"]);
     }
     #[test]
     fn rings_for_a_new_file_and_only_then() {
