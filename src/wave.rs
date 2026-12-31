@@ -9,7 +9,7 @@ use std::{
 };
 use windows::{
     core::{Interface, Result},
-    Win32::{Media::Audio::*, System::Com::*},
+    Win32::{Media::Audio::{Endpoints::*, *}, System::Com::*},
 };
 pub const BARS: usize = 13;
 /// Samples looked at together: about 43 ms.
@@ -233,6 +233,8 @@ struct Tap {
     id: String,
     client: IAudioClient,
     stream: IAudioCaptureClient,
+    /// Of an output that leaves this to Windows. Then the copy is as much softer as the output is.
+    volume: Option<IAudioEndpointVolume>,
     channels: usize,
     bits: u16,
     rate: f32,
@@ -257,10 +259,13 @@ impl Tap {
         ready?;
         let stream: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
+        let volume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+        let volume = volume.filter(|v| v.QueryHardwareSupport().is_ok_and(|does| does & ENDPOINT_HARDWARE_SUPPORT_VOLUME == 0));
         Ok(Self {
             id,
             client,
             stream,
+            volume,
             channels: f.nChannels.max(1) as usize,
             bits: f.wBitsPerSample,
             rate: f.nSamplesPerSec as f32,
@@ -268,11 +273,17 @@ impl Tap {
             samples: std::iter::repeat_n(0., N).collect(),
         })
     }
+    /// What makes the copy as loud as the music is. At a low volume the treble would count as silence otherwise.
+    unsafe fn gain(&self) -> f32 {
+        let level = self.volume.as_ref().and_then(|v| v.GetMasterVolumeLevel().ok()).unwrap_or(0.);
+        10f32.powf(-level / 20.)
+    }
     fn add(&mut self, v: f32) {
         self.samples.pop_front();
         self.samples.push_back(if v.is_finite() { v } else { 0. })
     }
     unsafe fn pump(&mut self) -> Result<()> {
+        let gain = self.gain();
         while self.stream.GetNextPacketSize()? > 0 {
             let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
             self.stream
@@ -292,7 +303,7 @@ impl Tap {
                         }
                     }
                 }
-                self.add(sum / count as f32)
+                self.add(sum * gain / count as f32)
             }
             self.stream.ReleaseBuffer(frames)?;
             self.heard = Instant::now()
@@ -482,10 +493,13 @@ mod tests {
                 let mut tap = Tap::open(&device, id).unwrap();
                 let mut bars = Bars::new();
                 let (mut low, mut high) = ([1f32; BARS], [0f32; BARS]);
+                let (meter, mut loud): (IAudioMeterInformation, _) = (device.Activate(CLSCTX_ALL, None).unwrap(), [0f32; 2]);
                 for i in 0..70 {
                     thread::sleep(STEP);
                     tap.pump().unwrap();
                     let l = bars.look(&tap.samples, tap.rate);
+                    // Windows measures before the volume. With both sides of the sound in one it can only be softer here.
+                    loud = [loud[0].max(meter.GetPeakValue().unwrap()), tap.samples.iter().fold(loud[1], |m, v| m.max(v.abs()))];
                     assert!(l.iter().all(|v| (0. ..=1.).contains(v)));
                     if i > 10 {
                         for k in 0..BARS {
@@ -496,6 +510,10 @@ mod tests {
                 }
                 println!("{} Hz, {} channels, {} bits", tap.rate, tap.channels, tap.bits);
                 println!("lowest  {low:.2?}\nhighest {high:.2?}");
+                println!("raised {:.1} times; loudest {:.3} here, {:.3} by Windows", tap.gain(), loud[1], loud[0]);
+                crate::cost::time("asking for the volume", 100, || { std::hint::black_box(tap.gain()); });
+                // The meter tells of every third moment only. A wrong idea of the volume would be off by far more.
+                assert!(loud[1] < loud[0] * 4. + 0.01 && loud[1] > loud[0] / 20. - 0.01, "{loud:?}");
             }
             CoUninitialize();
         }
