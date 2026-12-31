@@ -32,8 +32,8 @@ pub struct Wheel {
     choice: Option<usize>,
     /// Its pictures and what moves them, kept from one time to the next.
     spiral: Option<Spiral>,
-    /// The glass and the pictures for the scale of another screen. The pointer goes there and back all the time.
-    other: Option<(f32, crate::backing::Backing, Option<Spiral>)>,
+    /// The glass and the pictures for the scales of other screens. The pointer goes there and back all the time.
+    others: Vec<(f32, crate::backing::Backing, Option<Spiral>)>,
     /// What is behind it, as long as that is not known.
     looking: Option<Later<Behind>>,
     /// Closed, but still fading away.
@@ -62,14 +62,12 @@ impl Wheel {
             scale: 1.,
             choice: None,
             spiral: None,
-            other: None,
+            others: vec![],
             looking: None,
             fading: false,
         }
     }
-    pub fn start(&mut self, paint: &Painter, b: &Bindings) {
-        self.start_at(shell::cursor(), &Prefs::load(), paint, b)
-    }
+
     /// Where it goes around this point, how large and how it moves.
     fn aim_at(&mut self, p: POINT, prefs: &Prefs) -> bool {
         unsafe {
@@ -105,9 +103,13 @@ impl Wheel {
         if std::mem::take(&mut self.fading) {
             self.back.hide()
         }
-        let (_, back, spiral) = self.other.take().filter(|o| o.0 == scale).unwrap_or_default();
-        self.other = Some((self.scale, std::mem::replace(&mut self.back, back), std::mem::replace(&mut self.spiral, spiral)));
+        let (_, back, spiral) = self.others.iter().position(|o| o.0 == scale).map(|i| self.others.swap_remove(i)).unwrap_or_default();
+        self.others.push((self.scale, std::mem::replace(&mut self.back, back), std::mem::replace(&mut self.spiral, spiral)));
         self.scale = scale
+    }
+    /// The screens or the settings are others now. What was made for the ones before may never be needed again.
+    pub fn forget(&mut self) {
+        self.others.clear()
     }
     /// Its upper left corner on the desktop.
     fn corner(&self) -> POINT {
@@ -116,10 +118,7 @@ impl Wheel {
     }
     /// Make and paint it for the screen `p` is on before anybody asks for it: that takes longest, and somebody would
     /// have to wait. Not a thing happens when all of it is there already.
-    pub fn ready(&mut self, p: POINT, paint: &Painter, b: &Bindings) {
-        self.ready_at(p, &Prefs::load(), paint, b)
-    }
-    pub fn ready_at(&mut self, p: POINT, prefs: &Prefs, paint: &Painter, b: &Bindings) {
+    pub fn ready(&mut self, p: POINT, prefs: &Prefs, paint: &Painter, b: &Bindings) {
         if self.active || self.fading || !self.aim_at(p, prefs) {
             return;
         }
@@ -127,7 +126,7 @@ impl Wheel {
             self.spiral = Spiral::new(&self.back, paint, &b.wheel, self.scale)
         }
     }
-    pub fn start_at(&mut self, p: POINT, prefs: &Prefs, paint: &Painter, b: &Bindings) {
+    pub fn start(&mut self, p: POINT, prefs: &Prefs, paint: &Painter, b: &Bindings) {
         if self.active || !self.aim_at(p, prefs) {
             return;
         }
@@ -344,6 +343,33 @@ mod tests {
             }
         }
     }
+    /// The pointer goes from screen to screen, and what was made for one of them is there when it comes back.
+    #[test]
+    #[ignore = "Makes a few windows that are not shown"]
+    fn it_is_made_once_for_every_screen() {
+        crate::ui::outside(|paint, _, _| {
+            let b = Bindings::sample(sample());
+            let mut w = Wheel::new(unsafe { shell::window(0, 0) }.unwrap());
+            let round = |w: &mut Wheel| {
+                [100, 80, 120, 80].map(|wheel_scale| {
+                    w.ready(POINT { x: 700, y: 700 }, &Prefs { wheel_scale, ..Prefs::default() }, paint, &b);
+                    assert!(w.spiral.is_some());
+                    w.back.window().unwrap().0
+                })
+            };
+            let first = round(&mut w);
+            assert_eq!(first[1], first[3]);
+            assert!(first[0] != first[1] && first[1] != first[2] && first[2] != first[0]);
+            assert_eq!(round(&mut w), first);
+            // Other screens: only the one the pointer is on is still made.
+            w.forget();
+            let again = round(&mut w);
+            assert!(again[1] == first[1] && again[0] != first[0] && again[2] != first[2]);
+            unsafe {
+                let _ = DestroyWindow(w.hwnd);
+            }
+        })
+    }
     /// Its pictures are kept, and nothing of the last time may be seen on them.
     #[test]
     #[ignore = "Opens the radial menu some 20 times, half a minute"]
@@ -354,7 +380,7 @@ mod tests {
             let (near, far) = (POINT { x: screen.center - 300, y: screen.top + 500 }, POINT { x: screen.center + 340, y: screen.top + 640 });
             // Open it, choose something and take a picture when all has come to rest.
             let look = |w: &mut Wheel, p: POINT, prefs: &Prefs, light: f32, picks: &[usize]| {
-                w.start_at(p, prefs, paint, &b);
+                w.start(p, prefs, paint, &b);
                 let (at, wide) = (w.corner(), (SIZE * w.scale) as i32);
                 let area = RECT { left: at.x, top: at.y, right: at.x + wide, bottom: at.y + wide };
                 w.looking = Some(Later::ask(move || Some(Behind::plain(area, light))));
@@ -381,7 +407,7 @@ mod tests {
             let small = Prefs { wheel_scale: 80, ..Prefs::default() };
             let new = || Wheel::new(unsafe { shell::window(0, 0) }.unwrap());
             let mut kept = new();
-            kept.ready(near, paint, &b);
+            kept.ready(near, &spins, paint, &b);
             look(&mut kept, near, &spins, 1., &[3]);
             for (i, (p, prefs, light, picks)) in [
                 (far, &spins, 1., &[][..]),

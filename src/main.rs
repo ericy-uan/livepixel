@@ -269,7 +269,7 @@ unsafe fn run() -> Result<()> {
             && !livepixel::companion::frozen()
         {
             fill.stop();
-            wheel.start(&paint, &bindings);
+            wheel.start(shell::cursor(), &m.prefs, &paint, &bindings);
             SetTimer(Some(owner), 1, 15, None);
             next = 15;
         }
@@ -507,6 +507,7 @@ unsafe fn run() -> Result<()> {
         }
         if layout {
             refresh(&mut views)?;
+            wheel.forget();
             layout = false;
         }
         // What concerns none of ours can wait for the next beat.
@@ -581,8 +582,8 @@ unsafe fn run() -> Result<()> {
         prev = cursor;
         // Every few seconds, and when another window comes to the front. It takes a moment only if something is new:
         // after the start, with other settings, on a screen with another scale.
-        if retop && bindings.opens() && views.iter().all(|v| !v.opened) {
-            wheel.ready(cursor, &paint, &bindings)
+        if retop && bindings.opens() && (m.hidden || views.iter().all(|v| !v.opened)) {
+            wheel.ready(cursor, &m.prefs, &paint, &bindings)
         }
         let ms = if fill.active() || wheel.active {
             15

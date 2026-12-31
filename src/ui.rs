@@ -2224,13 +2224,13 @@ fn cost_of_the_menu() {
         let small = livepixel::Prefs { wheel_scale: 80, ..livepixel::Prefs::default() };
         for (what, prefs) in [("getting ready", &prefs), ("  a second time", &prefs), ("  for another scale", &small), ("  and back", &prefs), ("  and there again", &small), ("  and back", &prefs)] {
             let t = Instant::now();
-            wheel.ready_at(middle, prefs, paint, &bindings);
+            wheel.ready(middle, prefs, paint, &bindings);
             println!("{what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
             pump(300, &mut || {});
         }
         for i in 0..8 {
             let (t, before) = (Instant::now(), cycles());
-            wheel.start_at(middle, &prefs, paint, &bindings);
+            wheel.start(middle, &prefs, paint, &bindings);
             let (took, after) = (t.elapsed().as_secs_f64() * 1e3, cycles());
             print!("press {i}: on its way after {took:5.1} ms, {:5.1} M cycles, {:5.1} in all | along the ring", (after[0] - before[0]) as f64 / 1e6, (after[1] - before[1]) as f64 / 1e6);
             pump(700, &mut || {});
@@ -2319,7 +2319,7 @@ fn live_motion() {
                 let mut wheel = crate::wheel::Wheel::new(shell::window(0, 0).unwrap());
                 let middle = POINT { x: at.x + w / 2, y: at.y + h / 2 };
                 let t = Instant::now();
-                wheel.start_at(middle, &m.prefs, &paint, &bindings);
+                wheel.start(middle, &m.prefs, &paint, &bindings);
                 println!("{name}: radial menu set off in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
                 for ms in [70u64, 140, 220, 330, 1000] {
                     pump(t + Duration::from_millis(ms), &mut || wheel.update(middle, &paint, &bindings));
