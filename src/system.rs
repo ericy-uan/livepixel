@@ -353,10 +353,10 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
             todo.clear();
             if all || song || look {
                 song |= best != shown;
+                let track = best.as_ref().and_then(|s| read_track(s, &old, song).ok()).unwrap_or_default();
                 if song {
                     asked = Instant::now()
                 }
-                let track = best.as_ref().and_then(|s| read_track(s, &old, song).ok()).unwrap_or_default();
                 // Without a title it was not read, and the next time has to try again.
                 shown = best.clone().filter(|_| !track.title.is_empty());
                 if old != track {
