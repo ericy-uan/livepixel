@@ -32,6 +32,8 @@ pub struct Wheel {
     choice: Option<usize>,
     /// Its pictures and what moves them, kept from one time to the next.
     spiral: Option<Spiral>,
+    /// The glass and the pictures for the scale of another screen. The pointer goes there and back all the time.
+    other: Option<(f32, crate::backing::Backing, Option<Spiral>)>,
     /// What is behind it, as long as that is not known.
     looking: Option<Later<Behind>>,
     /// Closed, but still fading away.
@@ -60,6 +62,7 @@ impl Wheel {
             scale: 1.,
             choice: None,
             spiral: None,
+            other: None,
             looking: None,
             fading: false,
         }
@@ -83,8 +86,8 @@ impl Wheel {
             let r = info.rcMonitor;
             self.moves = prefs.motion;
             self.spin = (prefs.motion && prefs.wheel_motion).then(|| Spin::from(prefs));
-            self.scale = (dx as f32 / 96. * prefs.wheel_scale as f32 / 100.)
-                .min(((r.right - r.left).min(r.bottom - r.top) - 4) as f32 / SIZE);
+            let most = ((r.right - r.left).min(r.bottom - r.top) - 4) as f32 / SIZE;
+            self.turn_to((dx as f32 / 96. * prefs.wheel_scale as f32 / 100.).min(most));
             let half = (SIZE / 2. * self.scale).ceil() as i32;
             self.center = POINT {
                 x: p.x.clamp(r.left + half, r.right - half),
@@ -94,6 +97,18 @@ impl Wheel {
         }
         true
     }
+    /// Take the glass and the pictures that were made for this scale, if there are any, and keep the others.
+    fn turn_to(&mut self, scale: f32) {
+        if self.scale == scale {
+            return;
+        }
+        if std::mem::take(&mut self.fading) {
+            self.back.hide()
+        }
+        let (_, back, spiral) = self.other.take().filter(|o| o.0 == scale).unwrap_or_default();
+        self.other = Some((self.scale, std::mem::replace(&mut self.back, back), std::mem::replace(&mut self.spiral, spiral)));
+        self.scale = scale
+    }
     /// Its upper left corner on the desktop.
     fn corner(&self) -> POINT {
         let radius = (SIZE / 2. * self.scale).round() as i32;
@@ -102,7 +117,10 @@ impl Wheel {
     /// Make and paint it for the screen `p` is on before anybody asks for it: that takes longest, and somebody would
     /// have to wait. Not a thing happens when all of it is there already.
     pub fn ready(&mut self, p: POINT, paint: &Painter, b: &Bindings) {
-        if self.active || self.fading || !self.aim_at(p, &Prefs::load()) {
+        self.ready_at(p, &Prefs::load(), paint, b)
+    }
+    pub fn ready_at(&mut self, p: POINT, prefs: &Prefs, paint: &Painter, b: &Bindings) {
+        if self.active || self.fading || !self.aim_at(p, prefs) {
             return;
         }
         if self.back.ready(self.hwnd, self.corner(), (SIZE, SIZE), SIZE / 2., self.scale) && !self.spiral.as_ref().is_some_and(|s| s.fits(&self.back, &b.wheel, self.scale)) {
@@ -360,6 +378,7 @@ mod tests {
             let calm = Prefs { motion: false, ..Prefs::default() };
             let plain = Prefs { wheel_motion: false, ..Prefs::default() };
             let spins = Prefs::default();
+            let small = Prefs { wheel_scale: 80, ..Prefs::default() };
             let new = || Wheel::new(unsafe { shell::window(0, 0) }.unwrap());
             let mut kept = new();
             kept.ready(near, paint, &b);
@@ -367,7 +386,9 @@ mod tests {
             for (i, (p, prefs, light, picks)) in [
                 (far, &spins, 1., &[][..]),
                 (far, &spins, 0., &[2]),
+                (near, &small, 1., &[4]),
                 (near, &spins, 1., &[1, 7]),
+                (far, &small, 0., &[]),
                 (near, &calm, 0., &[]),
                 (far, &plain, 1., &[5]),
                 (near, &spins, 0., &[]),

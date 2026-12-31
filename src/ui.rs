@@ -2221,9 +2221,10 @@ fn cost_of_the_menu() {
             v.opened = i == 1;
             pump(400, &mut || { v.update(Instant::now(), POINT { x: p, y: FAR + 10 }, m, paint); v.shown = true });
         }
-        for what in ["getting ready", "  a second time"] {
+        let small = livepixel::Prefs { wheel_scale: 80, ..livepixel::Prefs::default() };
+        for (what, prefs) in [("getting ready", &prefs), ("  a second time", &prefs), ("  for another scale", &small), ("  and back", &prefs), ("  and there again", &small), ("  and back", &prefs)] {
             let t = Instant::now();
-            wheel.ready(middle, paint, &bindings);
+            wheel.ready_at(middle, prefs, paint, &bindings);
             println!("{what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
             pump(300, &mut || {});
         }
