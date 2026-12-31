@@ -110,11 +110,21 @@ impl Engines {
             let cards = cards();
             let there: Vec<LUID> = cards.iter().map(|c| c.0).collect();
             if self.all.is_empty() || self.cards != there {
-                // The second number is how many engines a card has.
-                let of = |l: LUID| ask(l, CARD, 0).map_or(0, |r| (r[0] >> 32) as u32).min(200);
                 let main = cards.iter().max_by_key(|c| c.1).map(|c| c.0);
-                self.all = cards.iter().flat_map(|c| (0..of(c.0)).filter_map(move |i| Engine::new(c.0, i, i == 0 && Some(c.0) == main))).collect();
-                (self.cards, self.asked) = (there, Some(now));
+                self.all.clear();
+                let mut told = true;
+                for card in &there {
+                    // The second number is how many engines a card has.
+                    let n = ask(*card, CARD, 0).map(|r| ((r[0] >> 32) as u32).min(200));
+                    let found = (0..n.unwrap_or(0)).filter_map(|i| Engine::new(*card, i, i == 0 && Some(*card) == main));
+                    let before = self.all.len();
+                    self.all.extend(found);
+                    told &= n.is_some_and(|n| self.all.len() - before == n as usize);
+                }
+                // What does not answer yet is asked again at the next look.
+                self.cards = if told { there } else { vec![] };
+                // Next time all of them are asked, for nobody knows yet which are at work.
+                self.asked = None;
                 return None;
             }
         }
@@ -438,14 +448,19 @@ mod tests {
         kernel.sample();
         counters.count();
         println!("\n{} engines", kernel.all.len());
+        assert_eq!(kernel.cards.len(), cards().len(), "every card has told");
         let mut apart = 0f32;
-        for _ in 0..12 {
+        for turn in 0..12 {
             std::thread::sleep(Duration::from_millis(800));
+            let rested: Vec<bool> = kernel.all.iter().map(Engine::rests).collect();
             let (a, b) = (kernel.sample(), counters.count());
+            // Its first load is one of all the time since it had its turn.
+            let woke = kernel.all.iter().zip(&rested).any(|(e, r)| *r && !e.rests());
             let asked = kernel.all.iter().filter(|e| e.at.elapsed().as_millis() < 100).count();
             assert!(kernel.all.iter().all(|e| e.at.elapsed().as_millis() < 3700), "each has its turn");
-            println!("kernel {:>6.2} %, {asked:>2} asked   counters {:>6.2} %", a.unwrap_or(-0.01) * 100.0, b.unwrap_or(-0.01) * 100.0);
-            if let (Some(a), Some(b)) = (a, b) {
+            assert!(turn > 0 || asked == kernel.all.len(), "all of them at first");
+            println!("kernel {:>6.2} %, {asked:>2} asked   counters {:>6.2} %{}", a.unwrap_or(-0.01) * 100.0, b.unwrap_or(-0.01) * 100.0, if woke { "   one woke up" } else { "" });
+            if let (Some(a), Some(b), false) = (a, b, woke) {
                 apart = apart.max((a - b).abs());
             }
         }
