@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 use windows::UI::Composition::*;
-use windows_numerics::{Vector2, Vector3};
+use windows_numerics::{Vector2, Vector3, Vector4};
 
 fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
@@ -233,14 +233,21 @@ pub struct Wave {
     props: CompositionPropertySet,
     shapes: Vec<CompositionSpriteShape>,
 }
-const BAR: [&HSTRING; 13] = [h!("a"), h!("b"), h!("c"), h!("d"), h!("e"), h!("f"), h!("g"), h!("h"), h!("i"), h!("j"), h!("k"), h!("l"), h!("m")];
+/// The loudness of four bars at a time: a value for each of them would be handed over on its own, many times a second.
+const FOURS: [&HSTRING; 4] = [h!("a"), h!("b"), h!("c"), h!("d")];
+fn fours(levels: &[f32]) -> impl Iterator<Item = (&HSTRING, Vector4)> {
+    FOURS.iter().zip(levels.chunks(4)).map(|(name, v)| {
+        let at = |i: usize| v.get(i).map_or(0.0, |v| v.clamp(0.0, 1.0));
+        (*name, Vector4 { X: at(0), Y: at(1), Z: at(2), W: at(3) })
+    })
+}
 
 impl Wave {
     pub fn new(gfx: &Gfx, r: Rect, col: Color) -> Result<Wave> {
         let step = r.w / 5.0;
         Self::bars(gfx, r, 5, step, (step * 0.62).round().max(2.0), col)
     }
-    /// `n` bars (13 at most), `step` apart and `w` wide.
+    /// `n` bars (16 at most), `step` apart and `w` wide.
     pub fn bars(gfx: &Gfx, r: Rect, n: usize, step: f32, w: f32, col: Color) -> Result<Wave> {
         let c = &gfx.compositor;
         let visual = c.CreateShapeVisual()?;
@@ -248,12 +255,14 @@ impl Wave {
         visual.SetOffset(v3(r.x, r.y))?;
         let props = c.CreatePropertySet()?;
         let mut shapes = vec![];
-        for (i, n) in BAR.iter().take(n).enumerate() {
-            props.InsertScalar(n, 0.0)?;
+        for (name, v) in fours(&[0.0; 16][..n]) {
+            props.InsertVector4(name, v)?;
+        }
+        for i in 0..n {
             let geo = c.CreateRoundedRectangleGeometry()?;
             geo.SetCornerRadius(v2(w / 2.0, w / 2.0))?;
             let x = (i as f32 * step + (step - w) / 2.0).round();
-            let tall = format!("({w} + ({} - {w}) * p.{n})", r.h);
+            let tall = format!("({w} + ({} - {w}) * p.{}.{})", r.h, FOURS[i / 4], ["X", "Y", "Z", "W"][i % 4]);
             for (name, e) in [(h!("Size"), format!("Vector2({w}, {tall})")), (h!("Offset"), format!("Vector2({x}, ({} - {tall}) / 2)", r.h))] {
                 let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
                 e.SetReferenceParameter(h!("p"), &props)?;
@@ -279,17 +288,17 @@ impl Wave {
     /// Loudness of each bar, 0–1; it is reached in `time`.
     pub fn set(&self, levels: &[f32], time: Duration) -> Result<()> {
         let c = self.props.Compositor()?;
-        for (n, v) in BAR.iter().take(self.shapes.len()).zip(levels) {
-            let a = c.CreateScalarKeyFrameAnimation()?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v.clamp(0.0, 1.0), &c.CreateLinearEasingFunction()?)?;
+        for (name, v) in fours(levels) {
+            let a = c.CreateVector4KeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, v, &c.CreateLinearEasingFunction()?)?;
             a.SetDuration(span(time))?;
-            self.props.StartAnimation(n, &a)?;
+            self.props.StartAnimation(name, &a)?;
         }
         Ok(())
     }
     /// The same at once, for somebody who does the moving. Not to be mixed with `set`.
     pub fn put(&self, levels: &[f32]) -> Result<()> {
-        BAR.iter().take(self.shapes.len()).zip(levels).try_for_each(|(n, v)| self.props.InsertScalar(n, v.clamp(0.0, 1.0)))
+        fours(levels).try_for_each(|(name, v)| self.props.InsertVector4(name, v))
     }
 }
 
