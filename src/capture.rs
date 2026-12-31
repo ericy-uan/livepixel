@@ -17,8 +17,10 @@ const GROWING: Duration = Duration::from_millis(600);
 const GIVEN_UP: Duration = Duration::from_secs(120);
 /// Looked at that often even if Windows says nothing, in case it cannot tell of some folder.
 const ANYWAY: Duration = Duration::from_secs(30);
-/// The same for a folder that is not there, or of which Windows never tells.
+/// The same for a folder that is not there or not to be read, or of which Windows never tells.
 const MISSING: Duration = Duration::from_secs(2);
+/// The time on a file lags behind the clock, by up to 16 ms.
+const TICK: Duration = Duration::from_millis(20);
 /// Have OpenCapture choose an area, for a picture or for a recording. It is started when it is not running, and started
 /// again when it does not answer.
 pub fn ask(record: bool) {
@@ -92,10 +94,13 @@ impl Watched {
         if anew || self.bell.is_none() {
             self.bell = Bell::new(&self.path)
         }
-        let now = SystemTime::now();
+        let now = SystemTime::now() - TICK;
         let born = fs::metadata(&self.path).and_then(|m| m.created()).ok();
-        // Its files stay known while it cannot be read: they are not new when it is back.
-        let Some(all) = files(&self.path) else { return vec![] };
+        let Some(all) = files(&self.path) else {
+            // Try again soon. Its files stay known, so that they are not new when it is back.
+            self.bell = None;
+            return vec![];
+        };
         // Another one brings its files along. Of those, only what was made in the meantime is new.
         let other = born.is_none() || born != self.born;
         let new = |(path, made): &(&PathBuf, &Option<SystemTime>)| !self.known.contains_key(*path) && (!other || **made >= Some(self.seen));
@@ -253,8 +258,8 @@ mod tests {
         let home = Place::new("back");
         let (there, away) = (home.0.join("Captures"), home.0.join("Away"));
         let put = |dir: &Path, name: &str| fs::write(dir.join(name), "picture").unwrap();
-        // The time of a file is a little coarser than the clock.
-        let moment = || thread::sleep(Duration::from_millis(40));
+        // Two things made right after each other can have the same time.
+        let moment = || thread::sleep(TICK * 2);
         fs::create_dir(&away).unwrap();
         put(&away, "old.png");
         moment();
@@ -293,6 +298,7 @@ mod tests {
         assert_eq!(look(), ["first.png"]);
         assert!(look().is_empty());
         // Another folder in its place, with files of its own.
+        moment();
         fs::create_dir(&away).unwrap();
         put(&away, "another.png");
         moment();
