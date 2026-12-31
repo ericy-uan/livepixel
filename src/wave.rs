@@ -323,12 +323,18 @@ impl Wave {
             let mut last = String::new();
             let mut next = Instant::now();
             loop {
-                if mine.0.lock().unwrap().source.is_empty() {
-                    tap = None;
-                    last.clear()
+                let mut s = mine.0.lock().unwrap();
+                // Until there is music. The sound is let go first, and then this is asked again: it may have come meanwhile.
+                while s.source.is_empty() && !s.over {
+                    last.clear();
+                    s = if let Some(t) = tap.take() {
+                        drop(s);
+                        drop(t);
+                        mine.0.lock().unwrap()
+                    } else {
+                        mine.1.wait(s).unwrap()
+                    }
                 }
-                // Until there is music.
-                let s = mine.1.wait_while(mine.0.lock().unwrap(), |s| s.source.is_empty() && !s.over).unwrap();
                 if s.over {
                     return;
                 }
