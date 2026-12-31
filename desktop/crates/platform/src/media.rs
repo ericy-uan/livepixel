@@ -3,11 +3,12 @@ use crate::image::{self, Pixels};
 use crate::Post;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
 use windows::Storage::Streams::*;
+use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
 
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
@@ -154,14 +155,32 @@ impl Drop for Transport {
 
 const TICKS: f64 = 1e7;
 
+/// Players answer from their own program. One that hangs must not keep the others waiting for good.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// What a player answers, if it does so in time.
+pub fn answer<T: RuntimeType>(asked: IAsyncOperation<T>) -> Result<T> {
+    within(PATIENCE, asked)
+}
+fn within<T: RuntimeType>(patience: Duration, asked: IAsyncOperation<T>) -> Result<T> {
+    let (tell, told) = channel();
+    asked.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+        let _ = tell.send(());
+        Ok(())
+    }))?;
+    if told.recv_timeout(patience).is_err() {
+        let _ = asked.Cancel();
+    }
+    asked.GetResults()
+}
+
 fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
-    let s = r.OpenReadAsync().ok()?.join().ok()?;
+    let s = answer(r.OpenReadAsync().ok()?).ok()?;
     let n = s.Size().ok()?;
     if n == 0 || n > 20_000_000 {
         return None;
     }
     let rd = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
-    rd.LoadAsync(n as u32).ok()?.join().ok()?;
+    answer(rd.LoadAsync(n as u32).ok()?).ok()?;
     let mut b = vec![0u8; n as usize];
     rd.ReadBytes(&mut b).ok()?;
     image::decode(&b, 400).ok()
@@ -304,6 +323,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
                 if !same {
                     watch = chosen.and_then(|c| Watch::new(c, &own, Cmd::Song, Cmd::Changed).ok());
+                    // Not under the title of another one, if this one does not tell its own.
+                    song = Default::default();
                     cmd = Cmd::Song;
                 }
             }
@@ -317,7 +338,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     _ => Ok(()),
                 };
                 if cmd == Cmd::Song {
-                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
+                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(answer) {
                         let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
                         let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
                         let new = p.Thumbnail().ok().and_then(|t| cover(&t));
@@ -350,4 +371,26 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         }
     });
     tx
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_player_that_hangs_is_not_waited_for() {
+        let soon = Duration::from_millis(50);
+        assert_eq!(answer(IAsyncOperation::spawn(|| Ok(7))), Ok(7));
+        // Answered before anybody asks for it.
+        let quick = IAsyncOperation::spawn(|| Ok(8));
+        std::thread::sleep(soon);
+        assert_eq!(answer(quick), Ok(8));
+        let (go, wait) = channel::<()>();
+        let begun = Instant::now();
+        let hangs = IAsyncOperation::spawn(move || {
+            let _ = wait.recv();
+            Ok(9)
+        });
+        assert!(within(soon, hangs).is_err());
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        drop(go);
+    }
 }

@@ -1,7 +1,7 @@
 use crate::shell::news;
 use livepixel_platform::{
     audio::Output,
-    media::{Players, Watch},
+    media::{answer, Players, Watch},
     power::panel,
     util::thread,
 };
@@ -167,13 +167,13 @@ fn smooth(last: Option<u32>, new: u32) -> u32 {
     last.map_or(new, |last| (last + new + 1) / 2)
 }
 fn thumbnail(p: &Properties) -> Result<Option<Arc<Vec<u8>>>> {
-    let stream = p.Thumbnail()?.OpenReadAsync()?.join()?;
+    let stream = answer(p.Thumbnail()?.OpenReadAsync()?)?;
     let size = stream.Size()?;
     if size == 0 || size > 5_000_000 {
         return Ok(None);
     }
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
-    let count = reader.LoadAsync(size as u32)?.join()?;
+    let count = answer(reader.LoadAsync(size as u32)?)?;
     let mut bytes = vec![0; count as usize];
     reader.ReadBytes(&mut bytes)?;
     Ok(Some(Arc::new(bytes)))
@@ -215,7 +215,7 @@ fn read_track(session: &Session, old: &Track, song: bool) -> Result<Track> {
         ..old.clone()
     };
     if song {
-        let p = session.TryGetMediaPropertiesAsync()?.join()?;
+        let p = answer(session.TryGetMediaPropertiesAsync()?)?;
         t.title = p.Title()?.to_string();
         t.artist = p.Artist()?.to_string();
         t.source = session.SourceAppUserModelId().unwrap_or_default().to_string();
@@ -247,14 +247,13 @@ fn read_track(session: &Session, old: &Track, song: bool) -> Result<Track> {
     Ok(t)
 }
 fn transport(session: &Session, c: Command) -> Result<()> {
-    match c {
+    answer(match c {
         Command::Play => session.TryTogglePlayPauseAsync()?,
         Command::Previous => session.TrySkipPreviousAsync()?,
         Command::Next => session.TrySkipNextAsync()?,
         Command::Seek(pos) => session.TryChangePlaybackPositionAsync(pos)?,
         _ => return Ok(()),
-    }
-    .join()?;
+    })?;
     Ok(())
 }
 fn audio(end: &IAudioEndpointVolume, todo: &[Command]) -> Result<Audio> {
@@ -352,7 +351,8 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
             }
             todo.clear();
             if all || song || look {
-                song |= best != shown;
+                // Another player, or one that did not tell its title. That one is not asked at every word of any player.
+                song |= best != shown && (best != tried || asked.elapsed() >= ROUND);
                 let track = best.as_ref().and_then(|s| read_track(s, &old, song).ok()).unwrap_or_default();
                 if song {
                     asked = Instant::now()
