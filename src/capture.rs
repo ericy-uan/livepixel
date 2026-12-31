@@ -50,10 +50,10 @@ pub fn folders() -> [PathBuf; 2] {
             .unwrap_or_else(|| base[i].clone())
     })
 }
-fn files(folder: &PathBuf) -> HashSet<PathBuf> {
-    fs::read_dir(folder)
-        .into_iter()
-        .flatten()
+/// The pictures and videos in it, if it can be read.
+fn files(folder: &PathBuf) -> Option<HashSet<PathBuf>> {
+    let all = fs::read_dir(folder)
+        .ok()?
         .flatten()
         .map(|d| d.path())
         .filter(|p| {
@@ -64,7 +64,8 @@ fn files(folder: &PathBuf) -> HashSet<PathBuf> {
                 .to_ascii_lowercase();
             ["png", "jpg", "jpeg", "avi", "mp4", "webm", "mov"].contains(&ext.as_str())
         })
-        .collect()
+        .collect();
+    Some(all)
 }
 /// Rings when a file in a folder is made, renamed or written.
 struct Bell(HANDLE);
@@ -103,7 +104,7 @@ pub fn watch() -> Receiver<String> {
         let (mut said, mut bells) = (Bell::new(&notes), folders().map(|dir| Bell::new(&dir)));
         let mut dirs = folders().map(|dir| {
             let time = dir.metadata().and_then(|m| m.modified()).ok();
-            let old = files(&dir);
+            let old = files(&dir).unwrap_or_default();
             (dir, old, time)
         });
         let mut waiting: Vec<(PathBuf, u64, SystemTime)> = vec![];
@@ -117,22 +118,20 @@ pub fn watch() -> Receiver<String> {
                 MISSING
             };
             let rung = Bell::wait(bells.iter().chain([&said]).flatten(), most);
-            if rung == Some(false) {
-                thread::sleep(GROWING)
-            }
             // They belong to the folders and not to their names, and go with one that is moved away without a sound.
             if rung == Some(false) || (rung.is_none() && waiting.is_empty()) {
                 (said, bells) = (None, [None, None])
             }
-            // One that is written makes itself heard with every piece. Two looks at its size lie further apart.
-            if rung.is_some() && !waiting.is_empty() && last_look.elapsed() < GROWING {
-                continue;
+            // A file that is written makes itself heard with every piece, and a thousand of them may come or go at once.
+            // Two looks lie further apart than that, which also gives a file the time to grow.
+            if rung.is_some() {
+                thread::sleep(GROWING.saturating_sub(last_look.elapsed()))
             }
             last_look = Instant::now();
             for (((dir, old, last), bell), new) in dirs.iter_mut().zip(&mut bells).zip(folders()) {
                 if *dir != new {
                     *dir = new;
-                    *old = files(dir);
+                    *old = files(dir).unwrap_or_default();
                     *last = fs::metadata(&*dir).and_then(|m| m.modified()).ok();
                     *bell = None
                 }
@@ -146,7 +145,11 @@ pub fn watch() -> Receiver<String> {
             for (dir, old, last) in &mut dirs {
                 let changed = fs::metadata(&dir).and_then(|m| m.modified()).ok();
                 if changed != *last {
-                    let new = files(dir);
+                    // While it cannot be read its files stay known: they are not new when it is back.
+                    let Some(new) = files(dir) else {
+                        *last = None;
+                        continue;
+                    };
                     for path in new.difference(old) {
                         waiting.push((path.clone(), 0u64, SystemTime::now()))
                     }
@@ -210,6 +213,13 @@ mod tests {
         fs::create_dir_all(&there).unwrap();
         shot("two.png");
         assert!(shot("three.png") < Duration::from_secs(3));
+        // Seen to be gone, because something happens in the other one. Back again, only what is new in it counts.
+        fs::rename(&there, home.join("Later")).unwrap();
+        fs::write(home.join("Videos").join("note.txt"), "rings").unwrap();
+        thread::sleep(GROWING * 3);
+        fs::rename(home.join("Later"), &there).unwrap();
+        assert!(shot("four.png") < Duration::from_secs(3));
+        assert!(new.recv_timeout(GROWING * 3).is_err(), "the others are known");
         let _ = fs::remove_dir_all(&home);
     }
     #[test]
