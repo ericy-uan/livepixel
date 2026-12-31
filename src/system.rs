@@ -353,7 +353,11 @@ fn music(queue: Receiver<Note>, own: Sender<Note>, out: Sender<Update>) {
             if all || song || look {
                 // Another player, or one that did not tell its title. That one is not asked at every word of any player.
                 song |= best != shown && (best != tried || asked.elapsed() >= ROUND);
-                let track = best.as_ref().and_then(|s| read_track(s, &old, song).ok()).unwrap_or_default();
+                let track = match &best {
+                    Some(s) if song || best == shown => read_track(s, &old, song).unwrap_or_default(),
+                    // Nothing to show of a player whose title is not known.
+                    _ => Track::default(),
+                };
                 if song {
                     asked = Instant::now()
                 }
