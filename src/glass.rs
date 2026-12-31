@@ -99,6 +99,25 @@ pub fn neutral(color: u32) -> u32 {
         ((a * 36 / 100) << 24) | (l * 0x010101)
     }
 }
+/// A curve that is looked up instead of worked out again for every pixel. Its steps are finer than a pixel can show.
+struct Curve {
+    from: f32,
+    steps: f32,
+    points: Vec<f32>,
+}
+impl Curve {
+    const N: usize = 512;
+    fn new(from: f32, to: f32, f: impl Fn(f32) -> f32) -> Self {
+        let steps = Self::N as f32 / (to - from);
+        Self { from, steps, points: (0..Self::N + 2).map(|i| f(from + i as f32 / steps)).collect() }
+    }
+    /// Beyond its ends it stays as it is there.
+    fn at(&self, x: f32) -> f32 {
+        let x = ((x - self.from) * self.steps).clamp(0., Self::N as f32);
+        let i = x as usize;
+        self.points[i] + (self.points[i + 1] - self.points[i]) * (x - i as f32)
+    }
+}
 /// Premultiplied BGRA for a whole piece of glass. `opaque` paints a body for places without a backdrop.
 pub fn sheet(w: usize, h: usize, scale: f32, radius: f32, opaque: bool) -> Vec<u32> {
     let (tint, edge, dark, _) = MATERIAL.get();
@@ -118,7 +137,18 @@ pub fn sheet(w: usize, h: usize, scale: f32, radius: f32, opaque: bool) -> Vec<u
         (0.955, 0.74 + tint as f32 * 0.0024)
     };
     let mut out = vec![0u32; w * h];
-    let gauss = |x: f32, at: f32, width: f32| (-((x - at) / width).powi(2)).exp();
+    // Never so small a number that the processor needs a hundred times as long for it.
+    let gauss = |x: f32, at: f32, width: f32| (-((x - at) / width).powi(2).min(80.)).exp();
+    // By the distance from the edge. Further in than that nothing of them is left.
+    let inside = bevel * 1.6;
+    let rim = Curve::new(-1., 7., |d| edge * (0.82 * gauss(d, 0.7, 0.75) + 0.20 * gauss(d, 3.1, 0.9)));
+    let line_below = Curve::new(-1., 7., |d| 0.035 * gauss(d, 1.9, 0.8));
+    let band = Curve::new(-1., inside, |d| 0.17 * calm * gauss(d, bevel * 0.62, bevel * 0.24));
+    // Both ends of the light's path through the glass shine; the sides stay quiet.
+    let glint = Curve::new(0., 1., |facing| 0.30 + 0.70 * facing.powf(1.6));
+    // A curved sky reflected in the upper half, and two faint streaks across.
+    let sky = Curve::new(0., 1., |up| 0.13 * calm * up.powf(1.35));
+    let streaks = Curve::new(0., 1., |x| calm * (0.055 * gauss(x, 0.24, 0.045) + 0.035 * gauss(x, 0.335, 0.018) + 0.03 * gauss(x, 0.80, 0.07)));
     for (j, line) in out.chunks_exact_mut(w).enumerate() {
         let y = (j as f32 + 0.5) / scale;
         let py = y - fh / 2.;
@@ -126,36 +156,38 @@ pub fn sheet(w: usize, h: usize, scale: f32, radius: f32, opaque: bool) -> Vec<u
             let x = (i as f32 + 0.5) / scale;
             let pxx = x - fw / 2.;
             let (qx, qy) = (pxx.abs() - fw / 2. + radius, py.abs() - fh / 2. + radius);
-            let outside = qx.max(0.).hypot(qy.max(0.));
+            let (ox, oy) = (qx.max(0.), qy.max(0.));
+            let outside = (ox * ox + oy * oy).sqrt();
             let depth = radius - outside - qx.max(qy).min(0.);
             let cover = (depth * scale + 0.5).clamp(0., 1.);
             if cover <= 0. {
                 continue;
             }
-            // Which way the surface faces near the edge.
-            let (nx, ny) = if outside > 0. {
-                (qx.max(0.) / outside * pxx.signum(), qy.max(0.) / outside * py.signum())
-            } else if qx > qy {
-                (pxx.signum(), 0.)
-            } else {
-                (0., py.signum())
-            };
-            let facing = nx * lx + ny * ly;
-            let t = (1. - depth / bevel).clamp(0., 1.);
-            let (lit, shade) = (facing.max(0.), (-facing).max(0.));
-            // Both ends of the light's path through the glass shine; the sides stay quiet.
-            let glint = 0.30 + 0.70 * facing.abs().powf(1.6);
-            let mut white = 0.82 * glint * edge * gauss(depth, 0.7, 0.75);
-            white += 0.20 * edge * glint * gauss(depth, 3.1, 0.9);
-            white += t.powi(3) * (0.07 + 0.26 * lit) * calm;
-            white += 0.17 * shade * calm * gauss(depth, bevel * 0.62, bevel * 0.24);
-            // A curved sky reflected in the upper half, and two faint streaks across.
-            let horizon = fh * (0.46 - 0.10 * (pxx / fw * 2.).powi(2));
-            white += 0.13 * calm * ((horizon - y) / horizon).clamp(0., 1.).powf(1.35);
-            let along = (x + y * 0.62) / (fw + fh * 0.62);
-            white += calm * (0.055 * gauss(along, 0.24, 0.045) + 0.035 * gauss(along, 0.335, 0.018) + 0.03 * gauss(along, 0.80, 0.07));
-            let mut black = 0.035 * gauss(depth, 1.9, 0.8) * (0.4 + 0.6 * shade);
-            black += t.powi(2) * shade * 0.025;
+            let (mut white, mut black) = (0., 0.);
+            if depth < inside {
+                // Which way the surface faces near the edge.
+                let (nx, ny) = if outside > 0. {
+                    (ox / outside * pxx.signum(), oy / outside * py.signum())
+                } else if qx > qy {
+                    (pxx.signum(), 0.)
+                } else {
+                    (0., py.signum())
+                };
+                let facing = nx * lx + ny * ly;
+                let t = (1. - depth / bevel).clamp(0., 1.);
+                let (lit, shade) = (facing.max(0.), (-facing).max(0.));
+                white += rim.at(depth) * glint.at(facing.abs());
+                white += t * t * t * (0.07 + 0.26 * lit) * calm;
+                white += band.at(depth) * shade;
+                black += line_below.at(depth) * (0.4 + 0.6 * shade);
+                black += t * t * shade * 0.025
+            }
+            let bend = pxx / fw * 2.;
+            let horizon = fh * (0.46 - 0.10 * bend * bend);
+            if y < horizon {
+                white += sky.at((horizon - y) / horizon)
+            }
+            white += streaks.at((x + y * 0.62) / (fw + fh * 0.62));
             // Fine grain keeps wide gradients from showing bands.
             let mut n = (i as u32).wrapping_mul(0x9E37_79B1) ^ (j as u32).wrapping_mul(0x85EB_CA77);
             n = (n ^ (n >> 15)).wrapping_mul(0x2C1B_3C6D);
