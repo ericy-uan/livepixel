@@ -298,7 +298,7 @@ impl Model {
         }
         if now.duration_since(self.sampled) >= Duration::from_secs(1) {
             self.sampled = now;
-            self.monitor.list(if self.away { &[] } else { &self.prefs.stats });
+            self.monitor.list(&self.prefs.stats);
             if mixing {
                 let rows = mixer::rows().unwrap_or_default();
                 if rows != self.rows {
