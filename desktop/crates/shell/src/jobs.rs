@@ -254,6 +254,8 @@ pub fn stats(link: &Link) -> Sender<Option<StatsAsk>> {
             }
             let list = match ask.top {
                 Some(m) if listed.is_some_and(|l| l.1 == m && l.0.elapsed() < os::stats::SLOW) => None,
+                // What each program takes of the graphics card is known with the second reading.
+                Some(m @ os::stats::By::Gpu) if listed.is_none_or(|l| l.1 != m) && gpu.as_ref().is_some_and(|g| !g.counted()) => None,
                 Some(m) => {
                     listed = Some((Instant::now(), m));
                     if m == os::stats::By::Memory {

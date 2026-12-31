@@ -7,8 +7,11 @@ use windows::Win32::System::Performance::*;
 
 /// Readings a passing failure is covered for: two seconds at five a second.
 const KEPT: u32 = 10;
-/// How long missing counters are left alone.
+/// How long missing counters are left alone, and how often the graphics cards are looked for: one may come or go, and
+/// has another number when it comes back.
 pub(crate) const RETRY: Duration = Duration::from_secs(30);
+/// How often an engine at rest is asked whether it has woken up.
+const TURN: Duration = Duration::from_secs(2);
 /// How often a list that grew between two calls is asked for again.
 const TRIES: u32 = 4;
 /// `PDH_FMT_NOCAP100`, which the bindings leave out.
@@ -78,16 +81,8 @@ impl Engine {
     fn new(card: LUID, index: u32, first: bool) -> Option<Self> {
         Some(Self { card, index, first, ran: ask(card, ENGINE, index)?[0], at: Instant::now(), load: 0.0 })
     }
-    /// The driver looks up more than is wanted here whenever it is asked. So only the first one and those at work are
-    /// asked every time. The others are when they may have woken up.
-    fn due(&self, now: Instant) -> bool {
-        let wait = match (self.index, self.ran) {
-            _ if self.first || self.load > 0.001 => 0,
-            (0, _) => 1,
-            (_, 0) => 20,
-            _ => 2,
-        };
-        now.duration_since(self.at) >= Duration::from_secs(wait)
+    fn rests(&self) -> bool {
+        !self.first && self.load <= 0.001
     }
     /// The share of the time since it was last asked that it was at work.
     fn look(&mut self) -> Option<()> {
@@ -102,30 +97,44 @@ impl Engine {
 #[derive(Default)]
 struct Engines {
     all: Vec<Engine>,
+    cards: Vec<LUID>,
     looked: Option<Instant>,
+    asked: Option<Instant>,
 }
 impl Engines {
     /// 0-1, the busiest one. `None` at first, and without a card that tells.
     fn sample(&mut self) -> Option<f32> {
-        if self.all.is_empty() {
-            if self.looked.is_none_or(|at| at.elapsed() >= RETRY) {
-                self.looked = Some(Instant::now());
+        let now = Instant::now();
+        if self.looked.is_none_or(|at| now.duration_since(at) >= RETRY) {
+            self.looked = Some(now);
+            let cards = cards();
+            let there: Vec<LUID> = cards.iter().map(|c| c.0).collect();
+            if self.all.is_empty() || self.cards != there {
                 // The second number is how many engines a card has.
                 let of = |l: LUID| ask(l, CARD, 0).map_or(0, |r| (r[0] >> 32) as u32).min(200);
-                let cards = cards();
                 let main = cards.iter().max_by_key(|c| c.1).map(|c| c.0);
                 self.all = cards.iter().flat_map(|c| (0..of(c.0)).filter_map(move |i| Engine::new(c.0, i, i == 0 && Some(c.0) == main))).collect();
+                (self.cards, self.asked) = (there, Some(now));
+                return None;
             }
-            return None;
         }
-        let now = Instant::now();
-        if self.all.iter_mut().filter(|e| e.due(now)).any(|e| e.look().is_none()) {
-            // A card was taken away, or its driver started anew.
-            self.all.clear();
+        // The driver looks up more than is wanted here whenever it is asked. So only the first one and those at work
+        // are asked every time, and the others in turn.
+        let (mut rest, mut due): (Vec<_>, Vec<_>) = self.all.iter_mut().partition(|e| e.rests());
+        let some = turns(rest.len(), self.asked.replace(now).map_or(TURN, |at| now.duration_since(at)));
+        rest.sort_by_key(|e| e.at);
+        due.extend(rest.into_iter().take(some));
+        if due.into_iter().any(|e| e.look().is_none()) {
+            // A card was taken away, or its driver started anew. The counters have to do until it may be back.
+            (self.all, self.looked) = (vec![], Some(now));
             return None;
         }
         self.all.iter().map(|e| e.load).reduce(f32::max)
     }
+}
+/// How many of the engines at rest are asked this long after the last time, for each to have its turn.
+fn turns(rest: usize, passed: Duration) -> usize {
+    ((rest as f32 * passed.as_secs_f32() / TURN.as_secs_f32()).ceil() as usize).min(rest)
 }
 #[derive(Default)]
 pub struct Sampler {
@@ -153,10 +162,9 @@ impl Sampler {
         let mut reading = self.engines.sample();
         let blind = self.engines.all.is_empty();
         if programs || blind {
+            // Next to the list of programs it must not say less than that.
             let counted = self.count();
-            if blind {
-                reading = counted
-            }
+            reading = reading.into_iter().chain(counted).reduce(f32::max)
         } else if self.query.is_some() {
             self.query = None;
             self.each.clear();
@@ -173,6 +181,11 @@ impl Sampler {
             return None;
         };
         self.read(query, counter)
+    }
+
+    /// Whether there is anything to take: the first reading only starts to count.
+    pub fn counted(&self) -> bool {
+        self.readings > 0
     }
 
     /// 0-1 per process, on average since this was last asked.
@@ -283,15 +296,15 @@ impl Memory {
     }
     /// Bytes in use by all programs, and in total. `None` without memory of its own.
     pub fn sample(&mut self) -> Option<(u64, u64)> {
-        if self.card.is_none() && self.looked.is_none_or(|at| at.elapsed() >= RETRY) {
+        if self.looked.is_none_or(|at| at.elapsed() >= RETRY) {
             self.looked = Some(Instant::now());
             self.card = largest();
         }
         let (card, total) = self.card?;
         let used = taken(card);
         if used.is_none() {
-            // It was taken away, or its driver started anew.
-            self.card = None;
+            // It was taken away, or its driver started anew. Another one does not stand in for it at once.
+            (self.card, self.looked) = (None, Some(Instant::now()));
         }
         Some((used?.min(total), total))
     }
@@ -430,12 +443,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(800));
             let (a, b) = (kernel.sample(), counters.count());
             let asked = kernel.all.iter().filter(|e| e.at.elapsed().as_millis() < 100).count();
+            assert!(kernel.all.iter().all(|e| e.at.elapsed().as_millis() < 3700), "each has its turn");
             println!("kernel {:>6.2} %, {asked:>2} asked   counters {:>6.2} %", a.unwrap_or(-0.01) * 100.0, b.unwrap_or(-0.01) * 100.0);
             if let (Some(a), Some(b)) = (a, b) {
                 apart = apart.max((a - b).abs());
             }
         }
         assert!(apart < 0.06, "{apart}");
+    }
+
+    #[test]
+    fn every_engine_at_rest_has_its_turn() {
+        // Five readings a second, or one.
+        assert_eq!((turns(25, Duration::from_millis(200)), turns(25, Duration::from_secs(1))), (3, 13));
+        assert_eq!((turns(25, Duration::from_secs(60)), turns(1, Duration::from_millis(200)), turns(0, TURN)), (25, 1, 0));
     }
 
     #[test]
