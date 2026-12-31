@@ -208,6 +208,27 @@ pub struct StatsAsk {
     pub top: Option<os::stats::By>,
 }
 
+/// When to read next. A rate is the change since the reading before, so some time has to lie between two of them.
+struct Beat {
+    due: Instant,
+    /// When the last reading was done.
+    read: Instant,
+}
+impl Beat {
+    const APART: Duration = Duration::from_millis(crate::state::STATS_MS);
+    fn new(now: Instant) -> Self {
+        Self { due: now, read: now }
+    }
+    /// Something else is on show. It should not have to wait for its first numbers longer than they need.
+    fn hurry(&mut self) {
+        self.due = self.due.min(self.read + Self::APART / 2);
+    }
+    /// A reading is done. After the computer slept nothing is made up for.
+    fn done(&mut self, now: Instant) {
+        (self.read, self.due) = (now, (self.due + Self::APART).max(now + Self::APART / 2));
+    }
+}
+
 /// Measures the computer over and over as last asked, and lists the programs that take the most of something. It keeps
 /// the time itself: were it asked for every reading, the interface would wake up twice for each.
 pub fn stats(link: &Link) -> Sender<Option<StatsAsk>> {
@@ -221,19 +242,19 @@ pub fn stats(link: &Link) -> Sender<Option<StatsAsk>> {
         // When the programs were listed, and by what.
         let mut listed: Option<(Instant, os::stats::By)> = None;
         let mut wanted = None;
-        let mut due = Instant::now();
+        let mut beat = Beat::new(Instant::now());
         loop {
-            let wait = if wanted.is_some() { due.saturating_duration_since(Instant::now()) } else { Duration::MAX };
+            let wait = if wanted.is_some() { beat.due.saturating_duration_since(Instant::now()) } else { Duration::MAX };
             match rx.recv_timeout(wait) {
-                // Something else is on show. It should not have to wait for its first numbers.
-                Ok(ask) => (wanted, due) = (rx.try_iter().last().unwrap_or(ask), Instant::now()),
+                Ok(ask) => {
+                    wanted = rx.try_iter().last().unwrap_or(ask);
+                    beat.hurry();
+                    continue;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             let Some(ask) = wanted else { continue };
-            // After the computer slept nothing is made up for.
-            let apart = Duration::from_millis(crate::state::STATS_MS);
-            due = (due + apart).max(Instant::now() + apart / 2);
             let mut now = s.sample(ask.disks, ask.disk_activity);
             if ask.gpu {
                 now.gpu = gpu.get_or_insert_with(os::gpu::Sampler::default).sample(ask.top == Some(os::stats::By::Gpu));
@@ -252,6 +273,7 @@ pub fn stats(link: &Link) -> Sender<Option<StatsAsk>> {
             } else {
                 vram = None;
             }
+            beat.done(Instant::now());
             let list = match ask.top {
                 Some(m) if listed.is_some_and(|l| l.1 == m && l.0.elapsed() < os::stats::SLOW) => None,
                 // What each program takes of the graphics card is known with the second reading.
@@ -617,4 +639,31 @@ pub fn choose_icon(link: &Link, id: String) {
             link.send(Msg::ChosenIcon(id, p));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readings_keep_their_distance() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut beat = Beat::new(start);
+        // Five a second, however long each of them takes.
+        for (done, due) in [(3, 200), (208, 400), (402, 600)] {
+            beat.done(at(done));
+            assert_eq!(beat.due, at(due));
+        }
+        // A panel opens right after a reading, and opening what it needs takes a while.
+        beat.hurry();
+        assert_eq!(beat.due, at(502));
+        beat.done(at(710));
+        assert_eq!(beat.due, at(810));
+        // The computer slept, and later something is on show again.
+        beat.done(at(90_000));
+        assert_eq!(beat.due, at(90_100));
+        beat.hurry();
+        assert_eq!(beat.due, at(90_100));
+    }
 }

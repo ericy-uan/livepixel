@@ -64,6 +64,7 @@ impl Monitor {
             let mut rest = stats::Sampler::default();
             let mut asleep = true;
             let mut processor = Usage::default();
+            let mut read = Instant::now();
             loop {
                 let (list, open) = {
                     let watched = |s: &Inner| s.wanted.is_some_and(|at| at.elapsed() < REST);
@@ -77,6 +78,8 @@ impl Monitor {
                     (s.stats.clone(), watched(&s))
                 };
                 let has = |name: &str| list.iter().any(|s| s == name);
+                // A rate is the change since the last reading, and that may just have been one of those for the graphs.
+                thread::sleep((STEP / 2).saturating_sub(read.elapsed()));
                 let start = Instant::now();
                 let last = mine.0.lock().unwrap().now.clone();
                 let mut r = Reading {
@@ -121,6 +124,7 @@ impl Monitor {
                     }
                     s.now = r
                 }
+                read = Instant::now();
                 if !open {
                     continue;
                 }
