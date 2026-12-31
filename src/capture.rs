@@ -17,6 +17,9 @@ const GROWING: Duration = Duration::from_millis(600);
 const ANYWAY: Duration = Duration::from_secs(30);
 /// The same while one of the folders is not there.
 const MISSING: Duration = Duration::from_secs(2);
+/// A folder notes when it was changed. Two changes in a row can leave the same time behind, on some drives for two
+/// seconds, so a time younger than this says nothing yet.
+const DOUBTFUL: Duration = Duration::from_secs(3);
 /// Have OpenCapture choose an area, for a picture or for a recording. It is started when it is not running, and started
 /// again when it does not answer.
 pub fn ask(record: bool) {
@@ -67,6 +70,43 @@ fn files(folder: &PathBuf) -> Option<HashSet<PathBuf>> {
         .collect();
     Some(all)
 }
+/// A folder with captures, and what is known of it.
+struct Watched {
+    path: PathBuf,
+    known: HashSet<PathBuf>,
+    /// When it was changed, as far as `known` goes.
+    changed: Option<SystemTime>,
+    /// Since when it cannot be read.
+    gone: Option<SystemTime>,
+}
+impl Watched {
+    /// What is in it now is not new.
+    fn new(path: PathBuf) -> Self {
+        let mut all = Self { path, known: HashSet::new(), changed: None, gone: None };
+        all.look();
+        all
+    }
+    /// The pictures and videos that came into it since the last look.
+    fn look(&mut self) -> Vec<PathBuf> {
+        let changed = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if changed.is_some() && changed == self.changed {
+            return vec![];
+        }
+        let Some(all) = files(&self.path) else {
+            // Its files stay known: they are not new when it is back.
+            self.changed = None;
+            self.gone.get_or_insert_with(SystemTime::now);
+            return vec![];
+        };
+        // Of those that it brings along, only what was made in the meantime is new.
+        let gone = self.gone.take();
+        let made = |p: &Path| fs::metadata(p).and_then(|m| m.created()).ok();
+        let new = all.difference(&self.known).filter(|p| gone.is_none() || made(p) >= gone).cloned().collect();
+        self.known = all;
+        self.changed = changed.filter(|t| t.elapsed().is_ok_and(|e| e > DOUBTFUL));
+        new
+    }
+}
 /// Rings when a file in a folder is made, renamed or written.
 struct Bell(HANDLE);
 impl Bell {
@@ -102,11 +142,7 @@ pub fn watch() -> Receiver<String> {
     livepixel_platform::util::thread("captures", move || {
         let notes = livepixel::capture_data();
         let (mut said, mut bells) = (Bell::new(&notes), folders().map(|dir| Bell::new(&dir)));
-        let mut dirs = folders().map(|dir| {
-            let time = dir.metadata().and_then(|m| m.modified()).ok();
-            let old = files(&dir).unwrap_or_default();
-            (dir, old, time)
-        });
+        let mut dirs = folders().map(Watched::new);
         let mut waiting: Vec<(PathBuf, u64, SystemTime)> = vec![];
         let mut last_look = Instant::now();
         loop {
@@ -128,34 +164,20 @@ pub fn watch() -> Receiver<String> {
                 thread::sleep(GROWING.saturating_sub(last_look.elapsed()))
             }
             last_look = Instant::now();
-            for (((dir, old, last), bell), new) in dirs.iter_mut().zip(&mut bells).zip(folders()) {
-                if *dir != new {
-                    *dir = new;
-                    *old = files(dir).unwrap_or_default();
-                    *last = fs::metadata(&*dir).and_then(|m| m.modified()).ok();
+            for ((dir, bell), path) in dirs.iter_mut().zip(&mut bells).zip(folders()) {
+                if dir.path != path {
+                    *dir = Watched::new(path);
                     *bell = None
                 }
                 if bell.is_none() {
-                    *bell = Bell::new(dir)
+                    *bell = Bell::new(&dir.path)
                 }
             }
             if said.is_none() {
                 said = Bell::new(&notes)
             }
-            for (dir, old, last) in &mut dirs {
-                let changed = fs::metadata(&dir).and_then(|m| m.modified()).ok();
-                if changed != *last {
-                    // While it cannot be read its files stay known: they are not new when it is back.
-                    let Some(new) = files(dir) else {
-                        *last = None;
-                        continue;
-                    };
-                    for path in new.difference(old) {
-                        waiting.push((path.clone(), 0u64, SystemTime::now()))
-                    }
-                    *old = new;
-                    *last = changed;
-                }
+            for dir in &mut dirs {
+                waiting.extend(dir.look().into_iter().map(|path| (path, 0, SystemTime::now())))
             }
             waiting.retain_mut(|(path, size, since)| {
                 if since.elapsed().unwrap_or_default().as_secs() > 120 {
@@ -221,6 +243,66 @@ mod tests {
         assert!(shot("four.png") < Duration::from_secs(3));
         assert!(new.recv_timeout(GROWING * 3).is_err(), "the others are known");
         let _ = fs::remove_dir_all(&home);
+    }
+    /// A folder of its own for a test, gone with it.
+    struct Place(PathBuf);
+    impl Place {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("livepixel-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn a_folder_that_comes_back_brings_nothing_new_along() {
+        let home = Place::new("back");
+        let (there, away) = (home.0.join("Captures"), home.0.join("Away"));
+        let put = |dir: &Path, name: &str| fs::write(dir.join(name), "picture").unwrap();
+        // The time of a file is a little coarser than the clock.
+        let moment = || thread::sleep(Duration::from_millis(40));
+        fs::create_dir(&away).unwrap();
+        put(&away, "old.png");
+        moment();
+        // Not there at the start, like one on a drive that is plugged in later.
+        let mut w = Watched::new(there.clone());
+        assert!(w.look().is_empty());
+        fs::rename(&away, &there).unwrap();
+        assert!(w.look().is_empty(), "it was made before");
+        put(&there, "new.png");
+        put(&there, "words.txt");
+        assert_eq!(w.look(), [there.join("new.png")]);
+        // Away for a while.
+        fs::rename(&there, &away).unwrap();
+        assert!(w.look().is_empty());
+        moment();
+        put(&away, "meanwhile.png");
+        fs::rename(&away, &there).unwrap();
+        assert_eq!(w.look(), [there.join("meanwhile.png")]);
+        // The first capture may be what makes the folder.
+        fs::remove_dir_all(&there).unwrap();
+        assert!(w.look().is_empty());
+        moment();
+        fs::create_dir(&there).unwrap();
+        put(&there, "first.png");
+        assert_eq!(w.look(), [there.join("first.png")]);
+        assert!(w.look().is_empty());
+    }
+    #[test]
+    fn a_file_that_gets_its_name_right_after_a_look_is_found() {
+        let home = Place::new("renamed");
+        let mut w = Watched::new(home.0.clone());
+        for i in 0..40 {
+            let (part, whole) = (home.0.join("part"), home.0.join(format!("{i}.png")));
+            fs::write(&part, "picture").unwrap();
+            assert!(w.look().is_empty());
+            fs::rename(&part, &whole).unwrap();
+            assert_eq!(w.look(), [whole]);
+        }
     }
     #[test]
     fn rings_for_a_new_file_and_only_then() {
