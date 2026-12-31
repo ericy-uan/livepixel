@@ -276,6 +276,10 @@ impl Stage {
         p.title = Some(title);
         Ok(())
     }
+    /// Is there a long title, on a layer of its own?
+    pub fn has_title(&self) -> bool {
+        self.pages.last().and_then(|p| p.bodies.last()).is_some_and(|b| b.title.is_some())
+    }
     /// Move the title along. False when there is none on the page.
     pub fn roll(&self, by: f32) -> bool {
         self.pages.last().and_then(|p| p.bodies.last()?.title.as_ref()).is_some_and(|t| t.at(by).is_ok())

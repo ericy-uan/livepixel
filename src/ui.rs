@@ -843,10 +843,12 @@ impl View {
         let fresh = anew || self.goal != Some(goal);
         let lit = self.look_behind(now, fresh);
         let scale = self.screen.scale;
-        // The bars move by themselves, and so does a long title: along with them, or some 20 times a second.
+        // The bars move by themselves, and so does a long title on a layer of its own: along with them, or some 20
+        // times a second like one that has to be painted.
         let elapsed = now.duration_since(m.track_time).as_secs_f32();
         let rolled = |t: Option<(f32, f32)>| t.map_or(0., |(full, wide)| (crate::draw::title_offset(full, wide, elapsed) * scale).round());
-        let due = active && (self.dances || now.duration_since(self.last_roll).as_millis() >= 48) && rolled(self.title) != self.rolled;
+        let along = self.dances && self.stage.as_ref().is_some_and(Stage::has_title);
+        let due = active && (along || now.duration_since(self.last_roll).as_millis() >= 48) && rolled(self.title) != self.rolled;
         if due {
             (self.rolled, self.last_roll) = (rolled(self.title), now)
         }
