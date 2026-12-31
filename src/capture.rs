@@ -15,6 +15,8 @@ use windows::{
 const GROWING: Duration = Duration::from_millis(600);
 /// Looked at that often even if Windows says nothing, in case it cannot tell of some folder.
 const ANYWAY: Duration = Duration::from_secs(30);
+/// The same while one of the folders is not there.
+const MISSING: Duration = Duration::from_secs(2);
 /// Have OpenCapture choose an area, for a picture or for a recording. It is started when it is not running, and started
 /// again when it does not answer.
 pub fn ask(record: bool) {
@@ -107,10 +109,19 @@ pub fn watch() -> Receiver<String> {
         let mut waiting: Vec<(PathBuf, u64, SystemTime)> = vec![];
         let mut last_look = Instant::now();
         loop {
-            let most = if waiting.is_empty() { ANYWAY } else { GROWING.saturating_sub(last_look.elapsed()) };
+            let most = if !waiting.is_empty() {
+                GROWING.saturating_sub(last_look.elapsed())
+            } else if bells.iter().all(Option::is_some) {
+                ANYWAY
+            } else {
+                MISSING
+            };
             let rung = Bell::wait(bells.iter().chain([&said]).flatten(), most);
             if rung == Some(false) {
-                thread::sleep(GROWING);
+                thread::sleep(GROWING)
+            }
+            // They belong to the folders and not to their names, and go with one that is moved away without a sound.
+            if rung == Some(false) || (rung.is_none() && waiting.is_empty()) {
                 (said, bells) = (None, [None, None])
             }
             // One that is written makes itself heard with every piece. Two looks at its size lie further apart.
@@ -176,6 +187,31 @@ pub fn watch() -> Receiver<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Waits for the look that comes anyway, half a minute"]
+    fn a_folder_that_was_moved_away_and_made_anew_is_followed() {
+        let home = std::env::temp_dir().join(format!("livepixel-moved-{}", std::process::id()));
+        let there = home.join("Captures");
+        fs::create_dir_all(&there).unwrap();
+        fs::create_dir_all(home.join("Videos")).unwrap();
+        std::env::set_var("OPENCAPTURE_HOME", &home);
+        let new = watch();
+        let shot = |name: &str| {
+            fs::write(there.join(name), "picture").unwrap();
+            let begun = Instant::now();
+            let told = new.recv_timeout(ANYWAY + Duration::from_secs(5)).unwrap();
+            assert!(told.ends_with(name), "{told}");
+            println!("{name} after {:?}", begun.elapsed());
+            begun.elapsed()
+        };
+        thread::sleep(Duration::from_millis(300));
+        assert!(shot("one.png") < Duration::from_secs(3));
+        fs::rename(&there, home.join("Away")).unwrap();
+        fs::create_dir_all(&there).unwrap();
+        shot("two.png");
+        assert!(shot("three.png") < Duration::from_secs(3));
+        let _ = fs::remove_dir_all(&home);
+    }
     #[test]
     fn rings_for_a_new_file_and_only_then() {
         let dirs = ["one", "two"].map(|n| std::env::temp_dir().join(format!("livepixel-bell-{n}-{}", std::process::id())));
