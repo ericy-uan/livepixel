@@ -527,7 +527,7 @@ unsafe fn run() -> Result<()> {
             continue;
         }
         // Faded away or not, its glass goes, also when nobody sees it.
-        let leaving = wheel.leaving();
+        let leaving = wheel.leaving(&paint);
         // Nothing is shown to nobody. What is due meanwhile, such as the end of the timer, still happens.
         if m.away {
             prev = cursor;
@@ -579,6 +579,11 @@ unsafe fn run() -> Result<()> {
             }
         }
         prev = cursor;
+        // Every few seconds, and when another window comes to the front. It takes a moment only if something is new:
+        // after the start, with other settings, on a screen with another scale.
+        if retop && bindings.opens() && views.iter().all(|v| !v.opened) {
+            wheel.ready(cursor, &paint, &bindings)
+        }
         let ms = if fill.active() || wheel.active {
             15
         } else if m.hidden {

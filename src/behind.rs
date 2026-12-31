@@ -1,7 +1,34 @@
 //! How bright the screen is behind something that is about to be shown. A few averaged pixels, in memory only.
+use std::sync::{mpsc::*, OnceLock};
 use windows::Win32::{Foundation::*, Graphics::Gdi::*};
 
 const N: i32 = 32;
+/// Something a helper finds out meanwhile. Windows takes 5 to 10 ms to hand over what is on the screen, and nothing
+/// that moves should stand still for that.
+pub struct Later<T>(Receiver<Option<T>>);
+impl<T: Send + 'static> Later<T> {
+    pub fn ask(look: impl FnOnce() -> Option<T> + Send + 'static) -> Self {
+        type Job = Box<dyn FnOnce() + Send>;
+        static HELPER: OnceLock<Sender<Job>> = OnceLock::new();
+        let helper = HELPER.get_or_init(|| {
+            let (tx, jobs) = channel::<Job>();
+            livepixel_platform::util::thread("behind", move || jobs.into_iter().for_each(|job| job()));
+            tx
+        });
+        let (tx, rx) = channel();
+        let _ = helper.send(Box::new(move || {
+            let _ = tx.send(look());
+        }));
+        Self(rx)
+    }
+    /// `None` as long as there is no answer. That nothing could be seen is one.
+    pub fn get(&self) -> Option<Option<T>> {
+        match self.0.try_recv() {
+            Err(TryRecvError::Empty) => None,
+            answer => Some(answer.ok().flatten()),
+        }
+    }
+}
 pub struct Behind {
     area: RECT,
     light: Vec<f32>,
@@ -84,9 +111,40 @@ pub fn need(light: f32, dark_glass: bool) -> f32 {
     let t = ((bad - 0.42) / 0.30).clamp(0., 1.);
     0.78 * t * t * (3. - 2. * t)
 }
+/// Whether anybody would notice that a glow of `was` should be one of `now`.
+pub fn differs(was: f32, now: f32) -> bool {
+    (now - was).abs() > 0.08 || (now == 0.) != (was == 0.)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_look_on_the_side_is_answered_even_if_nothing_was_seen() {
+        use std::time::{Duration, Instant};
+        fn wait<T: Send + 'static>(l: &Later<T>) -> Option<T> {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                match l.get() {
+                    Some(answer) => return answer,
+                    None => assert!(Instant::now() < until, "no answer"),
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let (go, held) = channel::<()>();
+        let slow = Later::ask(move || held.recv().ok().map(|_| 7));
+        // Whoever is not interested any more does not stop the next one.
+        drop(Later::ask(|| Some("nobody")));
+        let next = Later::<u8>::ask(|| None);
+        assert!(slow.get().is_none() && next.get().is_none(), "nothing yet");
+        go.send(()).unwrap();
+        assert_eq!((wait(&slow), wait(&next)), (Some(7), None));
+    }
+    #[test]
+    fn only_a_visible_change_counts() {
+        assert!(!differs(0.4, 0.45) && !differs(0., 0.) && !differs(0.78, 0.71));
+        assert!(differs(0., 0.02) && differs(0.02, 0.) && differs(0.4, 0.5) && differs(0.5, 0.4));
+    }
     #[test]
     fn only_when_necessary() {
         assert_eq!(need(0.1, true), 0.);
@@ -122,17 +180,39 @@ fn cost_of_looking() {
     }
     println!("after a pause: {:.3} M cycles, {:.3} in all, up to {most:.1} ms", own as f64 / 1e7, all as f64 / 1e7);
 }
+#[cfg(test)]
+impl Behind {
+    pub fn plain(area: RECT, light: f32) -> Self {
+        Self { area, light: vec![light; (N * N) as usize] }
+    }
+}
 /// A picture of a part of the screen, for looking at our own windows.
 #[cfg(test)]
 pub fn shoot(area: RECT, name: &str) {
-    picture(area, None, name)
+    keep(area, picture(area, None), name)
 }
 /// Of one window alone, which also works while the computer is locked.
 #[cfg(test)]
 pub fn shoot_window(window: HWND, name: &str) {
+    let (area, px) = window_picture(window);
+    keep(area, px, name)
+}
+/// Where it is, and its pixels from the top.
+#[cfg(test)]
+pub fn window_picture(window: HWND) -> (RECT, Vec<[u8; 4]>) {
     let mut area = RECT::default();
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut area).unwrap() };
-    picture(area, Some(window), name)
+    (area, picture(area, Some(window)))
+}
+#[cfg(test)]
+pub fn keep(area: RECT, px: Vec<[u8; 4]>, name: &str) {
+    let (w, h, n) = (area.right - area.left, area.bottom - area.top, 4 * px.len() as u32);
+    let mut file = vec![b'B', b'M'];
+    for v in [54 + n, 0, 54, 40, w as u32, (-h) as u32, 1 | (32 << 16), 0, n, 0, 0, 0, 0] {
+        file.extend_from_slice(&v.to_le_bytes())
+    }
+    file.extend(px.into_iter().flatten());
+    std::fs::write(name, file).unwrap()
 }
 #[cfg(test)]
 #[link(name = "user32")]
@@ -140,7 +220,7 @@ extern "system" {
     fn PrintWindow(window: HWND, dc: HDC, flags: u32) -> i32;
 }
 #[cfg(test)]
-fn picture(area: RECT, window: Option<HWND>, name: &str) {
+fn picture(area: RECT, window: Option<HWND>) -> Vec<[u8; 4]> {
     unsafe {
         let (w, h) = (area.right - area.left, area.bottom - area.top);
         let screen = GetDC(None);
@@ -158,16 +238,11 @@ fn picture(area: RECT, window: Option<HWND>, name: &str) {
             None => BitBlt(dc, 0, 0, w, h, Some(screen), area.left, area.top, SRCCOPY).unwrap(),
         }
         let _ = GdiFlush();
-        let n = (w * h * 4) as usize;
-        let mut file = vec![b'B', b'M'];
-        for v in [54 + n as u32, 0, 54, 40, w as u32, (-h) as u32, 1 | (32 << 16), 0, n as u32, 0, 0, 0, 0] {
-            file.extend_from_slice(&v.to_le_bytes())
-        }
-        file.extend_from_slice(std::slice::from_raw_parts(bits.cast::<u8>(), n));
-        std::fs::write(name, file).unwrap();
+        let px = std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), (w * h) as usize).to_vec();
         SelectObject(dc, old);
         let _ = DeleteObject(dib.into());
         let _ = DeleteDC(dc);
         ReleaseDC(None, screen);
+        px
     }
 }

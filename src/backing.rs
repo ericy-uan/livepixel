@@ -161,6 +161,23 @@ impl Backing {
     pub fn origin(&self) -> (i32, i32) {
         self.pane.as_ref().map_or((0, 0), |p| (p.frame.0, p.frame.1))
     }
+    /// Make the glass now, which takes longest, and show nothing yet. False where there is none.
+    pub fn ready(&mut self, content: HWND, at: POINT, size: (f32, f32), radius: f32, scale: f32) -> bool {
+        if !glass::live() {
+            return false;
+        }
+        let look = (scale.to_bits(), glass::revision());
+        if self.pane.as_ref().is_some_and(|p| p.look != look) {
+            self.pane = None;
+            self.visible = false;
+        }
+        if self.pane.is_none() {
+            let px = |v: f32| (v * scale).round() as i32;
+            self.pane = unsafe { Self::create(content, (at.x, at.y, px(size.0), px(size.1), px(radius)), scale, look) }.ok();
+            self.made += 1;
+        }
+        self.pane.is_some()
+    }
     /// As `place`, but the compositor does the moving, at the rate of the screen.
     #[allow(clippy::too_many_arguments)]
     pub fn glide(&mut self, content: HWND, at: POINT, size: (f32, f32), radius: f32, scale: f32, way: Way) -> bool {

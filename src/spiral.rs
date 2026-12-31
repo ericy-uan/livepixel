@@ -1,8 +1,9 @@
 //! The radial menu on live glass: it bounces out of the pointer, its actions spiral outwards and settle in a ring.
 //! Everything here is set off once and then moved by the compositor, at the rate of the screen.
+//! It is painted once, too, and kept for the next time: whoever presses the button wants to see the menu, not wait for it.
 use crate::{
     backing::{gfx, picture, repaint, Backing},
-    behind::{need, Behind},
+    behind::{differs, need, Behind},
     draw::*,
     wheel::{SEAT, SIZE},
 };
@@ -78,22 +79,46 @@ fn path(spin: &Spin, start: (f32, f32), angle: f32, t: f32) -> (f32, f32) {
     let rest = 1. - round;
     (start.0 * rest + c * SEAT * far, start.1 * rest + s * SEAT * far)
 }
+/// What it was painted for. As long as nothing of that changes, the pictures are the same.
+#[derive(PartialEq)]
+struct Look {
+    glass: u64,
+    colors: u64,
+    device: u64,
+    scale: f32,
+    items: Vec<(String, String)>,
+}
+impl Look {
+    fn of(back: &Backing, items: &[(String, String)], scale: f32) -> Option<Self> {
+        Some(Self { glass: back.made(), colors: crate::glass::revision(), device: gfx()?.generation(), scale, items: items.to_vec() })
+    }
+}
+/// The picture of an action, the glow it needs on what is behind, and the one it was painted with.
+struct Seat {
+    layer: Layer,
+    needs: f32,
+    has: f32,
+}
 pub struct Spiral {
+    look: Look,
     root: ContainerVisual,
-    items: Vec<(Layer, f32)>,
+    items: Vec<Seat>,
     wedge: Layer,
     hub: Layer,
-    _lines: Layer,
+    lines: Layer,
     _light: Layer,
-    scale: f32,
-    hub_glow: f32,
+    /// The middle of the menu on the desktop.
+    desk: (f32, f32),
+    hub_needs: f32,
+    /// What is on the hub, with how much glow.
+    hub_has: (String, f32),
     turn: f32,
     motion: Motion,
 }
 fn seat(i: usize, n: usize) -> f32 {
     i as f32 * TAU / n as f32 - FRAC_PI_2
 }
-fn item(paint: &Painter, scale: f32, (name, action): &(String, String), n: usize, active: bool, glow_by: f32) -> Option<(u32, u32, Vec<u8>)> {
+fn item(paint: &Painter, scale: f32, (name, action): &(String, String), n: usize, glow: f32) -> Option<(u32, u32, Vec<u8>)> {
     let c = paint.surface(BOX.0, BOX.1, scale)?;
     let (x, y) = (BOX.0 / 2., BOX.1 / 2.);
     let color = INK;
@@ -104,8 +129,7 @@ fn item(paint: &Painter, scale: f32, (name, action): &(String, String), n: usize
         c.icon(glyph, x, y - 9., 20., color);
         c.text(name, x - 45., y + 13., 90., 11., BOLD, color, true);
     }
-    // The light under a chosen one takes away contrast.
-    Some(c.lit(if active { (glow_by * 1.3).min(1.) } else { glow_by }))
+    Some(c.lit(glow))
 }
 fn hub(paint: &Painter, scale: f32, name: &str, by: f32) -> Option<(u32, u32, Vec<u8>)> {
     let words = paint.surface(HUB, HUB, scale)?;
@@ -125,16 +149,10 @@ fn hub(paint: &Painter, scale: f32, name: &str, by: f32) -> Option<(u32, u32, Ve
     Some(top)
 }
 impl Spiral {
-    /// Set it off; without `spin` it is there at once.
-    /// `at` is the menu's upper left corner and `from` the pointer, both on the desktop.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start(back: &Backing, paint: &Painter, items: &[(String, String)], at: POINT, from: POINT, scale: f32, behind: Option<&Behind>, motion: Motion, spin: Option<Spin>) -> Option<Self> {
-        let (gfx, glass) = (gfx()?, back.glass()?);
+    /// Paint all of it.
+    pub fn new(back: &Backing, paint: &Painter, items: &[(String, String)], scale: f32) -> Option<Self> {
+        let (gfx, glass, look) = (gfx()?, back.glass()?, Look::of(back, items, scale)?);
         let n = items.len();
-        let middle = SIZE / 2. * scale;
-        let desk = (at.x as f32 + middle, at.y as f32 + middle);
-        let dark = crate::glass::dark();
-        let wants = |x: f32, y: f32, reach: f32| behind.map_or(0., |b| need(b.at(desk.0 + x, desk.1 + y, reach * scale), dark));
         let light = {
             let c = paint.surface(SIZE, SIZE, scale)?;
             c.pill(SIZE, SIZE);
@@ -153,13 +171,9 @@ impl Spiral {
             c.wedge(0, n);
             c.pixels()
         };
-        let hub_glow = wants(0., 0., 50.);
-        let start = ((from.x as f32 - desk.0), (from.y as f32 - desk.1));
-        let made = (|| -> Result<Self> {
+        (|| -> Result<Self> {
             let root = gfx.compositor.CreateContainerVisual()?;
-            let origin = back.origin();
-            root.SetOffset(Vector3 { X: (at.x - origin.0) as f32, Y: (at.y - origin.1) as f32, Z: 0. })?;
-            let whole = Vector3 { X: middle, Y: middle, Z: 0. };
+            let half = |v: f32| v * scale / 2.;
             let kids = root.Children()?;
             let light = picture(&gfx, &light)?;
             light.stretch()?;
@@ -167,29 +181,88 @@ impl Spiral {
             let lines = picture(&gfx, &lines)?;
             let wedge = picture(&gfx, &wedge)?;
             for l in [&lines, &wedge] {
-                l.visual.SetCenterPoint(whole)?;
+                l.visual.SetCenterPoint(Vector3 { X: half(SIZE), Y: half(SIZE), Z: 0. })?;
                 l.visual.SetOpacity(0.)?;
                 kids.InsertAtTop(&l.visual)?;
             }
-            let hub = picture(&gfx, &hub(paint, scale, "Cancel", hub_glow).ok_or_else(windows::core::Error::empty)?)?;
+            let hub = picture(&gfx, &hub(paint, scale, "Cancel", 0.).ok_or_else(windows::core::Error::empty)?)?;
+            hub.visual.SetCenterPoint(Vector3 { X: half(HUB), Y: half(HUB), Z: 0. })?;
             let mut seats = vec![];
-            for (i, it) in items.iter().enumerate() {
-                let angle = seat(i, n);
-                let by = wants(angle.cos() * SEAT * scale, angle.sin() * SEAT * scale, 46.);
-                let l = picture(&gfx, &item(paint, scale, it, n, false, by).ok_or_else(windows::core::Error::empty)?)?;
-                kids.InsertAtTop(&l.visual)?;
-                seats.push((l, by));
+            for it in items {
+                let layer = picture(&gfx, &item(paint, scale, it, n, 0.).ok_or_else(windows::core::Error::empty)?)?;
+                layer.visual.SetCenterPoint(Vector3 { X: half(BOX.0), Y: half(BOX.1), Z: 0. })?;
+                kids.InsertAtTop(&layer.visual)?;
+                seats.push(Seat { layer, needs: 0., has: 0. });
             }
             kids.InsertAtTop(&hub.visual)?;
             let all = glass.content.Children()?;
             all.RemoveAll()?;
             all.InsertAtTop(&light.visual)?;
             all.InsertAtTop(&root)?;
-            let me = Self { root, items: seats, wedge, hub, _lines: lines, _light: light, scale, hub_glow, turn: 0., motion };
-            me.go((start.0 / scale, start.1 / scale), spin)?;
-            Ok(me)
-        })();
-        made.ok()
+            Ok(Self { look, root, items: seats, wedge, hub, lines, _light: light, desk: (0., 0.), hub_needs: 0., hub_has: ("Cancel".into(), 0.), turn: 0., motion: Motion::default() })
+        })()
+        .ok()
+    }
+    /// Whether it still is what would be painted now.
+    pub fn fits(&self, back: &Backing, items: &[(String, String)], scale: f32) -> bool {
+        Look::of(back, items, scale).is_some_and(|l| l == self.look)
+    }
+    /// Set it off; without `spin` it is there at once.
+    /// `at` is the menu's upper left corner and `from` the pointer, both on the desktop.
+    pub fn start(&mut self, back: &Backing, paint: &Painter, at: POINT, from: POINT, motion: Motion, spin: Option<Spin>) -> Result<()> {
+        let (scale, origin) = (self.look.scale, back.origin());
+        let middle = SIZE / 2. * scale;
+        self.root.SetOffset(Vector3 { X: (at.x - origin.0) as f32, Y: (at.y - origin.1) as f32, Z: 0. })?;
+        self.desk = (at.x as f32 + middle, at.y as f32 + middle);
+        self.motion = motion;
+        // The last time something may have been chosen in the end.
+        for l in [&self.wedge, &self.lines] {
+            fade(&l.visual, None, 0., Duration::ZERO, Duration::ZERO)?;
+        }
+        self.rest(paint)?;
+        self.go(((from.x as f32 - self.desk.0) / scale, (from.y as f32 - self.desk.1) / scale), spin)
+    }
+    /// Nothing is chosen any more. Best done while nobody sees it, or the next opening has to.
+    pub fn rest(&mut self, paint: &Painter) -> Result<()> {
+        self.dress(paint, None)
+    }
+    /// Give everything the glow it needs on what is behind.
+    pub fn shine(&mut self, paint: &Painter, behind: &Behind, chosen: Option<usize>) -> Result<()> {
+        let (dark, scale, desk, n) = (crate::glass::dark(), self.look.scale, self.desk, self.items.len());
+        let look = |needs: &mut f32, x: f32, y: f32, reach: f32| {
+            let now = need(behind.at(desk.0 + x * scale, desk.1 + y * scale, reach * scale), dark);
+            if differs(*needs, now) {
+                *needs = now
+            }
+        };
+        look(&mut self.hub_needs, 0., 0., 50.);
+        for (i, s) in self.items.iter_mut().enumerate() {
+            let (y, x) = seat(i, n).sin_cos();
+            look(&mut s.needs, x * SEAT, y * SEAT, 46.)
+        }
+        self.dress(paint, chosen)
+    }
+    /// Paint again what does not look as it should.
+    fn dress(&mut self, paint: &Painter, chosen: Option<usize>) -> Result<()> {
+        let (scale, n) = (self.look.scale, self.items.len());
+        for (i, s) in self.items.iter_mut().enumerate() {
+            // The light under a chosen one takes away contrast.
+            let glow = if chosen == Some(i) { (s.needs * 1.3).min(1.) } else { s.needs };
+            if s.has != glow {
+                if let Some(px) = item(paint, scale, &self.look.items[i], n, glow) {
+                    repaint(&s.layer, &px)?;
+                    s.has = glow
+                }
+            }
+        }
+        let name = chosen.and_then(|i| self.look.items.get(i)).map_or("Cancel", |i| i.0.as_str());
+        if self.hub_has.0 != name || self.hub_has.1 != self.hub_needs {
+            if let Some(px) = hub(paint, scale, name, self.hub_needs) {
+                repaint(&self.hub, &px)?;
+                self.hub_has = (name.into(), self.hub_needs)
+            }
+        }
+        Ok(())
     }
     fn go(&self, start: (f32, f32), spin: Option<Spin>) -> Result<()> {
         let c = self.root.Compositor()?;
@@ -199,32 +272,42 @@ impl Spiral {
         // The top left corner of a picture whose middle is at (x, y) from the middle of the menu, on whole pixels.
         let corner = |(x, y): (f32, f32), size: (f32, f32), end: bool| {
             let p = |v: f32, s: f32| {
-                let v = (middle + v - s / 2.) * self.scale;
+                let v = (middle + v - s / 2.) * self.look.scale;
                 if end { v.round() } else { v }
             };
             Vector3 { X: p(x, size.0), Y: p(y, size.1), Z: 0. }
         };
-        let half = |size: (f32, f32)| Vector3 { X: size.0 * self.scale / 2., Y: size.1 * self.scale / 2., Z: 0. };
-        self.hub.visual.SetCenterPoint(half((HUB, HUB)))?;
-        for (l, _) in &self.items {
-            l.visual.SetCenterPoint(half(BOX))?;
-        }
+
         let ring = |i: usize| {
             let (s, c) = seat(i, n).sin_cos();
             (c * SEAT, s * SEAT)
         };
         let Some(spin) = spin else {
-            self.hub.visual.SetOffset(corner((0., 0.), (HUB, HUB), true))?;
-            self._lines.visual.SetOpacity(1.)?;
-            for (i, (l, _)) in self.items.iter().enumerate() {
-                l.visual.SetOffset(corner(ring(i), BOX, true))?;
+            // The last time it may have come in a spin. What moved it then gives way only to its like.
+            let there = |v: &SpriteVisual| {
+                zoom(v, None, 1., None, Duration::ZERO)?;
+                fade(v, None, 1., Duration::ZERO, Duration::ZERO)
+            };
+            for (i, s) in self.items.iter().enumerate() {
+                let a = c.CreateVector3KeyFrameAnimation()?;
+                for f in [0., 1.] {
+                    a.InsertKeyFrame(f, corner(ring(i), BOX, true))?;
+                }
+                a.SetDuration(span(Duration::from_millis(1)))?;
+                s.layer.visual.StartAnimation(h!("Offset"), &a)?;
+                there(&s.layer.visual)?;
             }
-            return Ok(());
+            let at = corner((0., 0.), (HUB, HUB), true);
+            go(&self.hub.visual, h!("Offset.X"), None, at.X, None, Duration::ZERO)?;
+            go(&self.hub.visual, h!("Offset.Y"), None, at.Y, None, Duration::ZERO)?;
+            there(&self.hub.visual)?;
+            go(&self.lines.visual, h!("RotationAngleInDegrees"), None, 0., None, Duration::ZERO)?;
+            return fade(&self.lines.visual, None, 1., Duration::ZERO, Duration::ZERO);
         };
         let quick = spin.after(110.);
         let time = spin.time();
         let steps = ((time * 92.) as usize).clamp(48, 180);
-        for (i, (l, _)) in self.items.iter().enumerate() {
+        for (i, l) in self.items.iter().map(|s| &s.layer).enumerate() {
             let a = c.CreateVector3KeyFrameAnimation()?;
             for k in 0..=steps {
                 let f = k as f32 / steps as f32;
@@ -251,24 +334,23 @@ impl Spiral {
         // The lines between them turn into place behind the actions.
         let late = spin.after(170.);
         let back = -(21. * spin.turn).clamp(-180., 180.);
-        go(&self._lines.visual, h!("RotationAngleInDegrees"), Some(back), 0., Some(spin.spring(15., spin.calm + 0.18)), late)?;
-        fade(&self._lines.visual, Some(0.), 1., spin.after(220.), late)
+        go(&self.lines.visual, h!("RotationAngleInDegrees"), Some(back), 0., Some(spin.spring(15., spin.calm + 0.18)), late)?;
+        fade(&self.lines.visual, Some(0.), 1., spin.after(220.), late)
+    }
+    /// The glow of each action, what is on the hub, and the glow there.
+    #[cfg(test)]
+    pub fn painted(&self) -> (Vec<f32>, (String, f32)) {
+        (self.items.iter().map(|s| s.has).collect(), self.hub_has.clone())
     }
     /// Another action is chosen, or none. The light glides there the short way round.
-    pub fn choose(&mut self, paint: &Painter, items: &[(String, String)], was: Option<usize>, now: Option<usize>) {
-        let n = items.len();
+    pub fn choose(&mut self, paint: &Painter, was: Option<usize>, now: Option<usize>) {
+        let n = self.items.len();
         let _ = (|| -> Result<()> {
             for (i, on) in [(was, false), (now, true)].into_iter().filter_map(|(i, on)| i.map(|i| (i, on))) {
-                let Some((l, by)) = self.items.get(i) else { continue };
-                if let Some(px) = item(paint, self.scale, &items[i], n, on, *by) {
-                    repaint(l, &px)?;
-                }
-                zoom(&l.visual, None, if on { 1.1 } else { 1. }, self.motion.follow(), Duration::ZERO)?;
+                let Some(s) = self.items.get(i) else { continue };
+                zoom(&s.layer.visual, None, if on { 1.1 } else { 1. }, self.motion.follow(), Duration::ZERO)?;
             }
-            let name = now.map_or("Cancel", |i| items[i].0.as_str());
-            if let Some(px) = hub(paint, self.scale, name, self.hub_glow) {
-                repaint(&self.hub, &px)?;
-            }
+            self.dress(paint, now)?;
             let v = &self.wedge.visual;
             let Some(i) = now else {
                 return fade(v, None, 0., self.motion.content_out(), Duration::ZERO);

@@ -250,6 +250,10 @@ fn path() -> PathBuf {
         .with_file_name("LivePixel.shortcuts.txt")
 }
 impl Bindings {
+    /// Whether anything opens the radial menu here and now.
+    pub fn opens(&self) -> bool {
+        (self.side || self.trigger.is_some()) && self.allowed(1)
+    }
     pub fn allowed(&self, id: usize) -> bool {
         if id == 1 {
             return !excluded("radial");

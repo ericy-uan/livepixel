@@ -1,4 +1,4 @@
-use crate::{backing::Way, stage::{Bars, Entry, Paper, Stage}};
+use crate::{backing::Way, behind::{around, differs, Later}, stage::{Bars, Entry, Paper, Stage}};
 use livepixel_motion::{Motion, Spring};
 use livepixel_shapes::color;
 use windows::Win32::Foundation::RECT;
@@ -569,6 +569,7 @@ pub struct View {
     /// How much glow the ink needs on what is behind, and when that was looked at.
     glow: f32,
     looked: Option<Instant>,
+    looking: Option<Later<f32>>,
     /// A title too long for its place, how far it was moved, and when.
     title: Option<(f32, f32)>,
     rolled: f32,
@@ -638,6 +639,7 @@ impl View {
             goal: None,
             glow: 0.,
             looked: None,
+            looking: None,
             title: None,
             rolled: 0.,
             last_roll: now,
@@ -804,33 +806,44 @@ impl View {
         }
         moving
     }
+    /// What it covers on the desktop when it is this large.
+    fn room(&self, (w, h): (f32, f32)) -> RECT {
+        let (s, k) = (self.screen, self.screen.scale);
+        let half = (w * k / 2.) as i32;
+        RECT { left: s.center - half, top: s.top, right: s.center + half, bottom: s.top + (h * k) as i32 }
+    }
     /// Look at what is behind now and then, and just before opening. True when the glow has to change.
-    fn look_behind(&mut self, now: Instant, fresh: bool) -> bool {
+    /// Something that `moves` does not wait for the answer: it sets out with the glow it has, and is hardly there yet
+    /// when that changes.
+    fn look_behind(&mut self, now: Instant, fresh: bool, moves: bool) -> bool {
         let was_open = self.goal.is_some_and(|g| g.0);
         let opening = self.opened && !was_open && fresh;
         // Without a hand on the mouse or the keyboard hardly anything changes there but a film.
-        let due = self.looked.is_none_or(|t| {
+        let due = self.looking.is_none() && self.looked.is_none_or(|t| {
             let since = now.duration_since(t).as_secs_f32();
             since > 1.2 && (since > 5. || livepixel_platform::util::idle_seconds() as f32 <= since)
         });
         // Open it covers what it would have to look at, and so does the glass while it still gets smaller.
         let there = || self.back.glass().is_none_or(|g| g.settled(now));
-        if !(opening || (!self.opened && !fresh && due && there())) {
-            return false;
+        let mut light = None;
+        if opening || (!self.opened && !fresh && due && there()) {
+            let size = (self.w, self.h);
+            let (small, whole) = if opening { (self.room(self.goal.map_or((IDLE, 36.), |g| g.2)), Some(self.room(size))) } else { (self.room(size), None) };
+            self.looked = Some(now);
+            if opening && !moves {
+                self.looking = None;
+                light = Some(around(small, whole))
+            } else {
+                self.looking = Some(Later::ask(move || around(small, whole)))
+            }
         }
-        let k = self.screen.scale;
-        let block = |(w, h): (f32, f32)| {
-            let half = (w * k / 2.) as i32;
-            RECT { left: self.screen.center - half, top: self.screen.top, right: self.screen.center + half, bottom: self.screen.top + (h * k) as i32 }
-        };
-        let light = if opening {
-            crate::behind::around(block(self.goal.map_or((IDLE, 36.), |g| g.2)), Some(block((self.w, self.h))))
-        } else {
-            crate::behind::around(block((self.w, self.h)), None)
-        };
-        self.looked = Some(now);
+        if let Some(answer) = self.looking.as_ref().and_then(Later::get) {
+            self.looking = None;
+            light = Some(answer)
+        }
+        let Some(light) = light else { return false };
         let want = light.map_or(0., |l| crate::behind::need(l, crate::glass::dark()));
-        let change = (want - self.glow).abs() > 0.08 || (want == 0.) != (self.glow == 0.);
+        let change = differs(self.glow, want);
         if change {
             self.glow = want
         }
@@ -842,7 +855,7 @@ impl View {
         let goal = (self.opened, if self.opened { self.page } else { 0 }, (self.w, self.h));
         let anew = self.look != look || !self.shown || self.stage.is_none();
         let fresh = anew || self.goal != Some(goal);
-        let lit = self.look_behind(now, fresh);
+        let lit = self.look_behind(now, fresh, m.prefs.motion);
         let scale = self.screen.scale;
         // The bars move by themselves, and so does a long title on a layer of its own: along with them, or some 20
         // times a second like one that has to be painted.
@@ -2008,7 +2021,7 @@ fn cost_of_painting() {
 #[cfg(test)]
 const FAR: i32 = -20_000;
 #[cfg(test)]
-fn outside(act: impl FnOnce(&Painter, &mut View, &mut Model)) {
+pub fn outside(act: impl FnOnce(&Painter, &mut View, &mut Model)) {
     unsafe {
         use windows::Win32::{Graphics::GdiPlus::*, System::Ole::*};
         std::env::set_var("LIVEPIXEL_TEST", "1");
@@ -2037,6 +2050,21 @@ fn outside(act: impl FnOnce(&Painter, &mut View, &mut Model)) {
         crate::backing::finish();
         GdiplusShutdown(token);
         OleUninitialize();
+    }
+}
+/// Lets the windows do their work for that long.
+#[cfg(test)]
+pub fn pump(ms: u64, each: &mut dyn FnMut()) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let (until, mut msg) = (Instant::now() + Duration::from_millis(ms), MSG::default());
+    while Instant::now() < until {
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        each();
+        std::thread::sleep(Duration::from_millis(3));
     }
 }
 /// What each thing costs that happens again and again while nothing changes.
@@ -2147,6 +2175,87 @@ fn cost_of_showing() {
             run("opening and closing every half second", 15, None, "Blue hour", &|t| if (t * 2.) as usize % 2 == 0 { inside } else { out });
     });
 }
+/// The island sets out with the glow it has, and what it needs on the way comes a moment later.
+#[test]
+#[ignore = "Opens an island a few times"]
+fn the_glow_catches_up() {
+    use crate::behind::need;
+    outside(|paint, _, m| unsafe {
+        let screen = shell::screens()[0];
+        let mut v = View::new(shell::window(screen.center, screen.top).unwrap(), screen);
+        let (away, inside) = (POINT { x: screen.center, y: screen.top + 1200 }, POINT { x: screen.center, y: screen.top + 20 });
+        for motion in [true, false] {
+            m.prefs.motion = motion;
+            for wrong in [0., 0.78] {
+                pump(700, &mut || { v.update(Instant::now(), away, m, paint); v.shown = true });
+                assert!(!v.opened);
+                let small = v.room(v.goal.unwrap().2);
+                let want = need(around(small, Some(v.room((WIDTH, HEIGHT)))).unwrap(), crate::glass::dark());
+                v.glow = wrong;
+                let (t, mut right) = (Instant::now(), None);
+                pump(400, &mut || {
+                    v.update(Instant::now(), inside, m, paint);
+                    if v.opened && !differs(v.glow, want) {
+                        right.get_or_insert(t.elapsed());
+                    }
+                });
+                println!("needs {want:.2}, had {wrong:.2}, right after {right:.0?}");
+                assert!(right.is_some_and(|t| t < Duration::from_millis(150)), "the glow stays {}", v.glow);
+            }
+        }
+        v.hide();
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(v.hwnd);
+    });
+}
+/// The radial menu from the press until it is on its way, and from one action to the next.
+#[test]
+#[ignore = "Opens the radial menu a few times"]
+fn cost_of_the_menu() {
+    outside(|paint, v, m| unsafe {
+        use crate::cost::{cycles, time};
+        let bindings = crate::shortcuts::Bindings::sample(crate::wheel::sample());
+        let mut wheel = crate::wheel::Wheel::new(shell::window(0, 0).unwrap());
+        let (middle, prefs) = (POINT { x: 900, y: 700 }, livepixel::Prefs::default());
+        // By the time it gets ready, the island has been there for a while.
+        for (i, p) in [FAR - 5000, FAR].into_iter().enumerate() {
+            v.opened = i == 1;
+            pump(400, &mut || { v.update(Instant::now(), POINT { x: p, y: FAR + 10 }, m, paint); v.shown = true });
+        }
+        for what in ["getting ready", "  a second time"] {
+            let t = Instant::now();
+            wheel.ready(middle, paint, &bindings);
+            println!("{what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            pump(300, &mut || {});
+        }
+        for i in 0..8 {
+            let (t, before) = (Instant::now(), cycles());
+            wheel.start_at(middle, &prefs, paint, &bindings);
+            let (took, after) = (t.elapsed().as_secs_f64() * 1e3, cycles());
+            print!("press {i}: on its way after {took:5.1} ms, {:5.1} M cycles, {:5.1} in all | along the ring", (after[0] - before[0]) as f64 / 1e6, (after[1] - before[1]) as f64 / 1e6);
+            pump(700, &mut || {});
+            for k in 1..5 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2;
+                let t = Instant::now();
+                wheel.update(POINT { x: middle.x + (a.cos() * 150.) as i32, y: middle.y + (a.sin() * 150.) as i32 }, paint, &bindings);
+                print!(" {:4.1}", t.elapsed().as_secs_f64() * 1e3);
+                pump(60, &mut || {});
+            }
+            let t = Instant::now();
+            wheel.close(&bindings, false);
+            println!(" ms, closed in {:3.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            pump(400, &mut || { wheel.leaving(paint); });
+            std::thread::sleep(Duration::from_secs(std::env::var("PAUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)));
+        }
+        time("the settings", 20, || drop(livepixel::Prefs::load()));
+        time("the screen behind", 10, || drop(crate::behind::Behind::look(RECT { left: 660, top: 460, right: 1140, bottom: 940 })));
+        time("a page as large as the menu", 20, || drop(paint.surface(320., 320., 1.5)));
+        time("  with the light on it", 20, || { let c = paint.surface(320., 320., 1.5).unwrap(); c.pill(320., 320.); drop(c.pixels()) });
+        time("  its pixels", 20, || drop(paint.surface(320., 320., 1.5).unwrap().pixels()));
+        time("  the wedge", 20, || { let c = paint.surface(320., 320., 1.5).unwrap(); c.wedge(0, 8); drop(c.pixels()) });
+        time("  putting it on a layer", 20, || { let gfx = crate::backing::gfx().unwrap(); let c = paint.surface(320., 320., 1.5).unwrap(); let px = c.pixels(); drop(crate::backing::picture(&gfx, &px)) });
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(wheel.hwnd);
+    });
+}
 /// 64 × 64, more teal than orange.
 #[cfg(test)]
 fn two_coloured_bmp() -> Vec<u8> {
@@ -2190,14 +2299,7 @@ fn live_motion() {
                 }
             };
             let ground = shell::window(at.x, at.y).unwrap();
-            let items: Vec<(String, String)> = include_str!("../LivePixel.shortcuts.txt")
-                .lines()
-                .filter(|v| v.contains(" = ") && !v.starts_with('#'))
-                .skip(1)
-                .take(8)
-                .filter_map(|l| l.split_once(" = ").map(|(a, b)| (a.into(), b.into())))
-                .collect();
-            let bindings = crate::shortcuts::Bindings::sample(items);
+            let bindings = crate::shortcuts::Bindings::sample(crate::wheel::sample());
             let mut m = Model::new();
             m.prefs = livepixel::Prefs { opacity: 10, ..Default::default() };
             crate::glass::apply(&m.prefs);
@@ -2216,10 +2318,10 @@ fn live_motion() {
                 let mut wheel = crate::wheel::Wheel::new(shell::window(0, 0).unwrap());
                 let middle = POINT { x: at.x + w / 2, y: at.y + h / 2 };
                 let t = Instant::now();
-                wheel.start_at(middle, &paint, &bindings);
+                wheel.start_at(middle, &m.prefs, &paint, &bindings);
                 println!("{name}: radial menu set off in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
                 for ms in [70u64, 140, 220, 330, 1000] {
-                    pump(t + Duration::from_millis(ms), &mut || {});
+                    pump(t + Duration::from_millis(ms), &mut || wheel.update(middle, &paint, &bindings));
                     crate::behind::shoot(area, &format!("live-wheel-{name}-{ms:04}.bmp"));
                 }
                 wheel.update(POINT { x: middle.x + (110. * k) as i32, y: middle.y }, &paint, &bindings);
@@ -2227,7 +2329,7 @@ fn live_motion() {
                 crate::behind::shoot(area, &format!("live-wheel-{name}-pick.bmp"));
                 wheel.close(&bindings, false);
                 pump(Instant::now() + Duration::from_millis(250), &mut || {
-                    wheel.leaving();
+                    wheel.leaving(&paint);
                 });
                 let _ = DestroyWindow(wheel.hwnd);
                 let mut v = View::new(shell::window(at.x, at.y).unwrap(), shell::Screen { center: middle.x, top: at.y + (20. * k) as i32, scale: k });
